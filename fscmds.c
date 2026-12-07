@@ -52,33 +52,53 @@ static void print_size(uint64_t bytes) {
 }
 
 void cmd_fs_list(const char *args) {
-    (void)args;
     struct fs_info info;
     fs_get_info(&info);
     if (!info.ready) { report(FS_ERR_NOT_READY); return; }
 
-    size_t cursor = 0;
-    char name[FS_NAME_MAX];
-    uint64_t size, total = 0;
-    uint32_t count = 0;
-    while (fs_list(&cursor, name, &size)) {
-        kprint("  ");
-        print_padded(name, 34);
-        print_size(size);
-        kputc('\n');
-        total += size;
-        count++;
+    char path[FS_PATH_MAX] = "";
+    if (*args && !first_word(args, path, sizeof(path), NULL)) { kprint("usage: list [folder]\n"); return; }
+    struct fs_stat st = { false, 0 };
+    enum fs_result r = fs_stat(*path ? path : ".", &st);
+    if (r != FS_OK) { report(r); return; }
+    if (!st.is_dir) { report(FS_ERR_NOT_DIR); return; }
+
+    /* Folders first, then files. */
+    uint32_t folders = 0, files = 0;
+    uint64_t total = 0;
+    struct fs_entry e;
+    for (int pass = 0; pass < 2; pass++) {
+        size_t cursor = 0;
+        while (fs_list(path, &cursor, &e)) {
+            if (e.is_dir != (pass == 0)) continue;
+            kprint("  ");
+            if (e.is_dir) {
+                console_set_color(0x0B);       /* light cyan */
+                kprint(e.name); kputc('/');
+                console_set_color(0x0F);
+                for (size_t n = strlen(e.name) + 1; n < 34; n++) kputc(' ');
+                kprint("folder\n");
+                folders++;
+            } else {
+                print_padded(e.name, 34);
+                print_size(e.size);
+                kputc('\n');
+                total += e.size;
+                files++;
+            }
+        }
     }
-    if (count == 0) kprint("(no files)\n");
-    kprint_dec(count); kprint(count == 1 ? " file, " : " files, ");
-    print_size(total); kprint(" in all. ");
+    if (folders + files == 0) kprint("(empty)\n");
+    if (folders) { kprint_dec(folders); kprint(folders == 1 ? " folder, " : " folders, "); }
+    kprint_dec(files); kprint(files == 1 ? " file, " : " files, ");
+    print_size(total); kprint(" here. ");
     print_size(info.free_bytes); kprint(" free of ");
     print_size(info.total_bytes);
     kprint(info.persistent ? ".\n" : " (RAM disk: lost at power off).\n");
 }
 
 void cmd_fs_show(const char *args) {
-    char name[FS_NAME_MAX];
+    char name[FS_PATH_MAX];
     if (!first_word(args, name, sizeof(name), NULL)) {
         kprint("usage: read <file>\n");
         return;
@@ -101,7 +121,7 @@ void cmd_fs_show(const char *args) {
 /* Shared by author and addon: each adds the text plus a newline, so
    repeated addons build up a file line by line. */
 static void write_or_append(const char *args, bool append, const char *usage) {
-    char name[FS_NAME_MAX];
+    char name[FS_PATH_MAX];
     const char *text;
     if (!first_word(args, name, sizeof(name), &text)) {
         kprint(usage);
@@ -127,7 +147,7 @@ void cmd_fs_append(const char *args) {
 }
 
 void cmd_fs_delete(const char *args) {
-    char name[FS_NAME_MAX];
+    char name[FS_PATH_MAX];
     if (!first_word(args, name, sizeof(name), NULL)) {
         kprint("usage: delete <file>\n");
         return;
@@ -138,11 +158,11 @@ void cmd_fs_delete(const char *args) {
 }
 
 void cmd_fs_rename(const char *args) {
-    char old_name[FS_NAME_MAX], new_name[FS_NAME_MAX];
+    char old_name[FS_PATH_MAX], new_name[FS_PATH_MAX];
     const char *rest;
     if (!first_word(args, old_name, sizeof(old_name), &rest) ||
         !first_word(rest, new_name, sizeof(new_name), NULL)) {
-        kprint("usage: rename <old name> <new name>\n");
+        kprint("usage: rename <old name> <new name or folder>\n");
         return;
     }
     enum fs_result r = fs_rename(old_name, new_name);
@@ -153,7 +173,7 @@ void cmd_fs_rename(const char *args) {
 static uint8_t copy_buf[16384];
 
 void cmd_fs_copy(const char *args) {
-    char from[FS_NAME_MAX], to[FS_NAME_MAX];
+    char from[FS_PATH_MAX], to[FS_PATH_MAX];
     const char *rest;
     if (!first_word(args, from, sizeof(from), &rest) ||
         !first_word(rest, to, sizeof(to), NULL)) {
@@ -163,8 +183,19 @@ void cmd_fs_copy(const char *args) {
     uint64_t size;
     enum fs_result r = fs_size(from, &size);
     if (r != FS_OK) { report(r); return; }
-    uint64_t existing;
-    if (fs_size(to, &existing) == FS_OK) { report(FS_ERR_EXISTS); return; }
+    /* Copying into a folder keeps the name: "copy notes backups" makes
+       backups/notes. */
+    struct fs_stat st = { false, 0 };
+    if (fs_stat(to, &st) == FS_OK) {
+        if (!st.is_dir) { report(FS_ERR_EXISTS); return; }
+        const char *base = from;
+        for (const char *p = from; *p; p++) if (*p == '/' && p[1]) base = p + 1;
+        size_t tl = strlen(to), bl = strlen(base);
+        if (tl + 1 + bl >= sizeof(to)) { report(FS_ERR_BAD_NAME); return; }
+        if (tl == 0 || to[tl - 1] != '/') to[tl++] = '/';
+        memcpy(to + tl, base, bl + 1);
+        if (fs_stat(to, &st) == FS_OK) { report(FS_ERR_EXISTS); return; }
+    }
 
     struct fs_info info;
     fs_get_info(&info);
@@ -260,4 +291,30 @@ void cmd_fs_test(const char *args) {
     fs_get_info(&after);
     if (after.free_bytes != info.free_bytes) ok = false;   /* every block given back? */
     kprint(ok ? "all correct, and the space was freed again.\n" : "MISMATCH: the filesystem has a bug!\n");
+}
+
+void cmd_fs_mkdir(const char *args) {
+    char path[FS_PATH_MAX];
+    if (!first_word(args, path, sizeof(path), NULL)) { kprint("usage: mkdir <folder>\n"); return; }
+    report(fs_mkdir(path));
+}
+
+void cmd_fs_rmdir(const char *args) {
+    char path[FS_PATH_MAX];
+    if (!first_word(args, path, sizeof(path), NULL)) { kprint("usage: rmdir <folder>   (it must be empty)\n"); return; }
+    report(fs_rmdir(path));
+}
+
+void cmd_fs_cd(const char *args) {
+    char path[FS_PATH_MAX] = "/";                 /* plain 'cd' goes back to the top */
+    if (*args && !first_word(args, path, sizeof(path), NULL)) { kprint("usage: cd <folder>\n"); return; }
+    report(fs_chdir(path));
+}
+
+void cmd_fs_pwd(const char *args) {
+    (void)args;
+    char path[FS_PATH_MAX];
+    fs_cwd(path, sizeof(path));
+    kprint(path);
+    kputc('\n');
 }

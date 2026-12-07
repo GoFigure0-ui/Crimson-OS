@@ -123,8 +123,12 @@ static void complete(struct line *l, line_completer completer) {
     memcpy(before, l->buf, start);
     before[start] = '\0';
 
+    char word[LINE_MAX];
+    memcpy(word, typed, typed_len);
+    word[typed_len] = '\0';
+
     const char *all[MAX_CHOICES];
-    size_t n_all = completer(before, all, MAX_CHOICES);
+    size_t n_all = completer(before, word, all, MAX_CHOICES);
 
     /* Keep the ones that start with what's typed (and drop duplicates). */
     const char *choices[MAX_CHOICES];
@@ -138,8 +142,11 @@ static void complete(struct line *l, line_completer completer) {
     if (n == 0) return;
 
     if (n == 1) {
-        /* One choice: finish the word, and add a space unless one follows. */
-        insert(l, choices[0] + typed_len, strlen(choices[0]) - typed_len);
+        /* One choice: finish the word, and add a space unless one follows
+           (or it's a folder, where you'll likely keep typing). */
+        size_t clen = strlen(choices[0]);
+        insert(l, choices[0] + typed_len, clen - typed_len);
+        if (clen > 0 && choices[0][clen - 1] == '/') return;
         if (l->pos >= l->len || l->buf[l->pos] != ' ') insert(l, " ", 1);
         else move_to(l, l->pos + 1);
         return;

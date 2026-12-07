@@ -9,6 +9,7 @@
 #include <stdbool.h>
 
 #define FS_NAME_MAX 60      /* longest name is 59 characters (plus the '\0') */
+#define FS_PATH_MAX 256     /* longest path, like /projects/2026/notes */
 
 enum fs_result {
     FS_OK = 0,
@@ -20,7 +21,15 @@ enum fs_result {
     FS_ERR_EXISTS,      /* the target name is already taken */
     FS_ERR_IO,          /* the disk failed: see fs_io_error() */
     FS_ERR_NOT_READY,   /* no filesystem (no disk, and no memory for a RAM disk) */
+    FS_ERR_NOT_DIR,     /* a folder was needed */
+    FS_ERR_IS_DIR,      /* a file was needed */
+    FS_ERR_NOT_EMPTY,   /* rmdir of a folder with something in it */
+    FS_ERR_BUSY,        /* rmdir of the current folder */
+    FS_ERR_LOOP,        /* moving a folder into itself */
 };
+
+/* Every name below may be a path: "notes", "projects/notes", "/notes",
+   "../notes". Without a leading '/', paths start at the current folder. */
 
 /* At boot: finds the disk and mounts it. Converts a disk saved by older
    MyOS versions, sets up a blank disk, and checks the disk if MyOS wasn't
@@ -32,10 +41,21 @@ enum fs_result fs_append(const char *name, const void *data, size_t len);  /* cr
 enum fs_result fs_read(const char *name, uint64_t offset, void *buf, size_t len, size_t *got);
 enum fs_result fs_size(const char *name, uint64_t *size);
 enum fs_result fs_delete(const char *name);
-enum fs_result fs_rename(const char *old_name, const char *new_name);
+enum fs_result fs_rename(const char *old_name, const char *new_name);   /* also moves */
 
-/* Lists the files: start with *cursor = 0 and call until it returns false. */
-bool fs_list(size_t *cursor, char name[FS_NAME_MAX], uint64_t *size);
+struct fs_stat { bool is_dir; uint64_t size; };
+enum fs_result fs_stat(const char *path, struct fs_stat *st);
+
+/* Folders */
+enum fs_result fs_mkdir(const char *path);
+enum fs_result fs_rmdir(const char *path);       /* only if empty */
+enum fs_result fs_chdir(const char *path);
+void           fs_cwd(char *out, size_t max);    /* e.g. "/projects" */
+
+/* Lists a folder ("" or NULL = the current one): start with *cursor = 0
+   and call until it returns false. */
+struct fs_entry { char name[FS_NAME_MAX]; uint64_t size; bool is_dir; };
+bool fs_list(const char *path, size_t *cursor, struct fs_entry *entry);
 
 enum fs_result fs_sync(void);       /* write every change to the disk now */
 bool           fs_has_changes(void);
@@ -49,7 +69,7 @@ struct fs_info {
     bool        persistent;   /* false for the RAM disk */
     const char *device;
     uint64_t    total_bytes, free_bytes;
-    uint32_t    files, max_files;
+    uint32_t    files, max_files;   /* files and folders */
     uint64_t    max_file_size;
 };
 void fs_get_info(struct fs_info *info);

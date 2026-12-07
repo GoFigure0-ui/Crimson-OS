@@ -14,5 +14,9 @@ void cmd_fs_save(const char *args);
 void cmd_fs_format(const char *args);
 void cmd_fs_check(const char *args);
 void cmd_fs_test(const char *args);
+void cmd_fs_mkdir(const char *args);
+void cmd_fs_rmdir(const char *args);
+void cmd_fs_cd(const char *args);
+void cmd_fs_pwd(const char *args);
 
 #endif

@@ -186,8 +186,8 @@ static void cmd_about(const char *args) {
     (void)args;
     kprint("MyOS: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
-    kprint("          VGA + serial console, heap, PCI, and MyFS 2: files on an IDE disk,\n");
-    kprint("          saved after every command, checked after a crash.\n");
+    kprint("          VGA + serial console, heap, PCI, and MyFS 2: files and folders on an\n");
+    kprint("          IDE disk, saved after every command, checked after a crash.\n");
     kprint("Developed by Nicholas Totev, with a friendly dose of Anthropic's Claude.\n");
 }
 
@@ -214,13 +214,17 @@ static const struct command commands[] = {
     { "Tuff?", "states whether the OS is tuff", cmd_teller},
     { "DATA COMMANDS", NULL, NULL,},
     { "mem",    "show the memory map from GRUB",     cmd_mem    },
-    { "list", "List all files in directory", cmd_fs_list},
-    { "read", "read <file>: print a file out", cmd_fs_show},
+    { "list",   "list [folder]: show the files and folders here", cmd_fs_list},
+    { "read",   "read <file>: print a file out", cmd_fs_show},
     { "author", "author <filename> <text>: write a new text file", cmd_fs_write},
     { "addon", "addon <file> <text>: add a line to the text file", cmd_fs_append},
     { "delete", "delete <file>: delete a file permanently", cmd_fs_delete},
-    { "rename", "rename <oldname> <newname>: rename a file", cmd_fs_rename},
-    { "copy",   "copy <file> <new file>: copy a file", cmd_fs_copy},
+    { "rename", "rename <old> <new or folder>: rename or move", cmd_fs_rename},
+    { "copy",   "copy <file> <new file or folder>: copy a file", cmd_fs_copy},
+    { "mkdir",  "mkdir <folder>: make a folder", cmd_fs_mkdir},
+    { "cd",     "cd <folder>: go into a folder ('cd ..' goes up, 'cd' to the top)", cmd_fs_cd},
+    { "pwd",    "show which folder you're in", cmd_fs_pwd},
+    { "rmdir",  "rmdir <folder>: delete an empty folder", cmd_fs_rmdir},
     { "DISK COMMANDS", NULL, NULL},
     { "save", "save changes to disk now (also done after every command)", cmd_fs_save},
     { "format", "format yes: erase the disk and start an empty filesystem", cmd_fs_format},
@@ -286,7 +290,7 @@ static void run_line(const char *line) {
        name command...
    so they're saved on the disk like any other file, and 'read presets'
    shows them. */
-#define PRESET_FILE     "presets"
+#define PRESET_FILE     "/presets"      /* in the top folder, whatever folder you're in */
 #define PRESET_NAME_MAX 24
 #define MAX_PRESETS     32
 
@@ -550,13 +554,32 @@ static size_t complete_commands(const char **out, size_t max) {
     return n;
 }
 
-static char file_names[64][FS_NAME_MAX];
+/* Completes a path: lists the folder named by everything up to the last
+   '/' of the word (or the current folder), and offers each entry with that
+   folder part in front. Folders get a '/' on the end, so you can keep
+   going with Tab. */
+#define MAX_PATH_CHOICES 64
+static char path_choices[MAX_PATH_CHOICES][LINE_MAX];
 
-static size_t complete_files(const char **out, size_t max) {
+static size_t complete_paths(const char *word, bool folders_only, const char **out, size_t max) {
+    size_t dir_len = 0;
+    for (size_t i = 0; word[i]; i++) if (word[i] == '/') dir_len = i + 1;
+    char dir[LINE_MAX];
+    memcpy(dir, word, dir_len);
+    dir[dir_len] = '\0';
+
     size_t n = 0, cursor = 0;
-    uint64_t size;
-    while (n < max && n < 64 && fs_list(&cursor, file_names[n], &size)) {
-        out[n] = file_names[n];
+    struct fs_entry e;
+    while (n < max && n < MAX_PATH_CHOICES && fs_list(dir_len ? dir : ".", &cursor, &e)) {
+        if (folders_only && !e.is_dir) continue;
+        size_t nl = strlen(e.name);
+        if (dir_len + nl + 2 > LINE_MAX) continue;
+        char *c = path_choices[n];
+        memcpy(c, dir, dir_len);
+        memcpy(c + dir_len, e.name, nl);
+        if (e.is_dir) c[dir_len + nl++] = '/';
+        c[dir_len + nl] = '\0';
+        out[n] = c;
         n++;
     }
     return n;
@@ -568,10 +591,10 @@ static size_t complete_presets(const char **out, size_t max) {
     return n;
 }
 
-/* What can go after `before`: a command name first, then file names, except
-   after 'rerun', where preset names (and what follows 'rerun set <name>':
-   another command) fit. */
-static size_t shell_complete(const char *before, const char **out, size_t max) {
+/* What can go after `before`: a command name first, then paths (only
+   folders after cd, rmdir and list), except after 'rerun', where preset
+   names (and what follows 'rerun set <name>': another command) fit. */
+static size_t shell_complete(const char *before, const char *word, const char **out, size_t max) {
     char words[3][LINE_MAX];
     const char *p = skip_spaces(before);
     size_t count = 0;
@@ -594,17 +617,24 @@ static size_t shell_complete(const char *before, const char **out, size_t max) {
                 while (*q && *q != ' ') q++;
                 q = skip_spaces(q);
             }
-            return shell_complete(q, out, max);
+            return shell_complete(q, word, out, max);
         }
         return 0;
     }
-    return complete_files(out, max);
+    bool folders_only = strcmp(words[0], "cd") == 0 || strcmp(words[0], "rmdir") == 0 ||
+                        strcmp(words[0], "list") == 0;
+    return complete_paths(word, folders_only, out, max);
 }
 
 void shell_run(void) {
     char line[LINE_MAX];
+    char prompt[FS_PATH_MAX + 3];
     for (;;) {
-        line_read("> ", line, sizeof(line), shell_complete);
+        /* The prompt shows the current folder, like "/projects> ". */
+        fs_cwd(prompt, FS_PATH_MAX);
+        size_t pl = strlen(prompt);
+        memcpy(prompt + pl, "> ", 3);
+        line_read(prompt, line, sizeof(line), shell_complete);
         /* Drop trailing spaces (Tab leaves one), so history stays tidy. */
         for (size_t n = strlen(line); n > 0 && line[n - 1] == ' '; n--) line[n - 1] = '\0';
         history_add(line);

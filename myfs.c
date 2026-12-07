@@ -18,8 +18,10 @@
    indirect blocks (the next 4 GiB). Small files stay small on the disk;
    big ones only add pointer blocks as they grow.
 
-   A directory is a file of 64-byte entries: an inode number and a name.
-   There's one directory for now, the root (inode 1); folders are planned.
+   A directory (folder) is a file of 64-byte entries: an inode number and
+   a name. The root folder is inode 1; each folder's inode also records
+   the folder it's in, for "..". Paths like /projects/notes are followed
+   one name at a time from the root, or from the current folder.
 
    Blocks go through a cache in memory. Changes stay in the cache (marked
    "dirty") until fs_sync() writes them, in a safe order: file contents and
@@ -85,7 +87,7 @@ struct superblock {
 struct inode {
     uint16_t type;              /* T_FREE, T_FILE or T_DIR */
     uint16_t reserved;
-    uint32_t reserved2;
+    uint32_t parent;            /* folders: the folder they're in (0 for the root) */
     uint64_t size;              /* in bytes */
     uint32_t direct[NDIRECT];   /* block numbers; 0 = none */
     uint32_t indirect;
@@ -116,6 +118,7 @@ static bool super_changed = false;      /* free counts changed since the last sy
 static bool unclean_on_disk = false;    /* the superblock on the disk says "dirty" */
 static uint32_t block_hint = 0, inode_hint = 0;   /* where to start looking for free ones */
 static enum fs_result err = FS_OK;      /* why the last helper failed */
+static uint32_t cwd = ROOT_INODE;       /* the current folder */
 static const char *io_error = "no error";
 
 static uint32_t checksum(const void *p, size_t n) {
@@ -444,6 +447,7 @@ static enum fs_result inode_write(uint32_t ino, struct inode *ip, uint64_t off, 
 static bool valid_name(const char *name) {
     size_t len = strlen(name);
     if (len == 0 || len >= FS_NAME_MAX) return false;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
     for (size_t i = 0; i < len; i++) {
         char c = name[i];
         if (c <= ' ' || c > '~' || c == '/') return false;  /* printable, no spaces or '/' */
@@ -459,7 +463,7 @@ static bool dir_entry(const struct inode *dir, uint64_t slot, struct dirent *e) 
     return true;
 }
 
-/* Finds `name` in the directory. *ino = 0 if it isn't there. */
+/* Finds `name` in the folder. *ino = 0 if it isn't there. */
 static bool dir_find(uint32_t dir_ino, const char *name, uint32_t *ino, uint64_t *slot) {
     struct inode dir;
     if (!iget(dir_ino, &dir)) return false;
@@ -469,6 +473,31 @@ static bool dir_find(uint32_t dir_ino, const char *name, uint32_t *ino, uint64_t
         struct dirent e;
         if (!dir_entry(&dir, s, &e)) return false;
         if (e.inode && strcmp(e.name, name) == 0) { *ino = e.inode; if (slot) *slot = s; return true; }
+    }
+    return true;
+}
+
+/* The name a folder entry gives to `ino` (for showing the current path). */
+static bool dir_name_of(uint32_t dir_ino, uint32_t ino, char name[FS_NAME_MAX]) {
+    struct inode dir;
+    if (!iget(dir_ino, &dir)) return false;
+    uint64_t entries = dir.size / DIRENT_SIZE;
+    for (uint64_t s = 0; s < entries; s++) {
+        struct dirent e;
+        if (!dir_entry(&dir, s, &e)) return false;
+        if (e.inode == ino) { memcpy(name, e.name, FS_NAME_MAX); return true; }
+    }
+    return false;
+}
+
+static bool dir_is_empty(uint32_t dir_ino, bool *empty) {
+    struct inode dir;
+    if (!iget(dir_ino, &dir)) return false;
+    *empty = true;
+    for (uint64_t s = 0; s < dir.size / DIRENT_SIZE; s++) {
+        struct dirent e;
+        if (!dir_entry(&dir, s, &e)) return false;
+        if (e.inode) { *empty = false; break; }
     }
     return true;
 }
@@ -496,104 +525,289 @@ static enum fs_result dir_add(uint32_t dir_ino, const char *name, uint32_t ino) 
     return dir_put(dir_ino, slot, ino, name);
 }
 
-/* ---------- Public: files ---------- */
-static enum fs_result lookup(const char *name, uint32_t *ino, uint64_t *slot) {
-    if (!mounted) return FS_ERR_NOT_READY;
-    if (!valid_name(name)) return FS_ERR_BAD_NAME;
-    if (!dir_find(ROOT_INODE, name, ino, slot)) return err;
-    return *ino ? FS_OK : FS_ERR_NOT_FOUND;
+static uint32_t parent_of(uint32_t dir_ino, const struct inode *dir) {
+    if (dir_ino == ROOT_INODE || dir->parent == 0 || dir->parent >= sb.inode_count) return ROOT_INODE;
+    return dir->parent;
 }
 
-/* Makes a new, empty file. */
-static enum fs_result create(const char *name, uint32_t *ino_out) {
-    uint32_t ino = alloc_inode(T_FILE);
+/* ---------- Paths ----------
+   Follows `path` one name at a time, from the root if it starts with '/',
+   otherwise from the current folder. "." is the folder itself and ".." its
+   parent. With want_parent, it stops before the last name, returning the
+   folder that should hold it and copying the name into `last`. */
+static enum fs_result walk(const char *path, bool want_parent, uint32_t *out, char last[FS_NAME_MAX]) {
+    if (!mounted) return FS_ERR_NOT_READY;
+    if (strlen(path) >= FS_PATH_MAX) return FS_ERR_BAD_NAME;
+    uint32_t cur = path[0] == '/' ? ROOT_INODE : cwd;
+    const char *p = path;
+    char part[FS_NAME_MAX];
+    for (;;) {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        size_t n = 0;
+        while (p[n] && p[n] != '/') n++;
+        if (n >= FS_NAME_MAX) return FS_ERR_BAD_NAME;
+        memcpy(part, p, n);
+        part[n] = '\0';
+        p += n;
+        const char *q = p;
+        while (*q == '/') q++;
+
+        struct inode dir;
+        if (!iget(cur, &dir)) return err;
+        if (dir.type != T_DIR) return FS_ERR_NOT_DIR;
+
+        if (*q == '\0' && want_parent) {          /* the last name */
+            if (!valid_name(part)) return FS_ERR_BAD_NAME;
+            memcpy(last, part, n + 1);
+            *out = cur;
+            return FS_OK;
+        }
+        if (strcmp(part, ".") == 0) continue;
+        if (strcmp(part, "..") == 0) { cur = parent_of(cur, &dir); continue; }
+        uint32_t next;
+        if (!dir_find(cur, part, &next, NULL)) return err;
+        if (!next) return FS_ERR_NOT_FOUND;
+        cur = next;
+    }
+    if (want_parent) return FS_ERR_BAD_NAME;      /* no last name, like "/" or ".." */
+    *out = cur;
+    return FS_OK;
+}
+
+/* Finds the last name of `path` in its folder. *ino = 0 if it's not there. */
+static enum fs_result locate(const char *path, uint32_t *dir, char last[FS_NAME_MAX],
+                             uint32_t *ino, uint64_t *slot) {
+    enum fs_result r = walk(path, true, dir, last);
+    if (r != FS_OK) return r;
+    return dir_find(*dir, last, ino, slot) ? FS_OK : err;
+}
+
+/* Follows the whole path, which must lead to something of `type`. */
+static enum fs_result open_path(const char *path, uint16_t type, uint32_t *ino, struct inode *in) {
+    enum fs_result r = walk(path, false, ino, NULL);
+    if (r != FS_OK) return r;
+    if (!iget(*ino, in)) return err;
+    if (in->type != type) return type == T_DIR ? FS_ERR_NOT_DIR : FS_ERR_IS_DIR;
+    return FS_OK;
+}
+
+/* ---------- Public: files ---------- */
+
+/* Makes something new and empty in folder `dir`. */
+static enum fs_result create(uint32_t dir, const char *name, uint16_t type, uint32_t *ino_out) {
+    uint32_t ino = alloc_inode(type);
     if (!ino) return err;
-    enum fs_result r = dir_add(ROOT_INODE, name, ino);
+    if (type == T_DIR) {
+        struct inode in;
+        if (!iget(ino, &in)) return err;
+        in.parent = dir;
+        if (!iput(ino, &in)) return err;
+    }
+    enum fs_result r = dir_add(dir, name, ino);
     if (r != FS_OK) { free_inode(ino); return r; }
     *ino_out = ino;
     return FS_OK;
 }
 
-enum fs_result fs_write(const char *name, const void *data, size_t len) {
-    uint32_t ino;
-    enum fs_result r = lookup(name, &ino, NULL);
+enum fs_result fs_write(const char *path, const void *data, size_t len) {
+    uint32_t dir, ino;
+    char name[FS_NAME_MAX];
+    enum fs_result r = locate(path, &dir, name, &ino, NULL);
+    if (r != FS_OK) return r;
     struct inode in;
-    if (r == FS_OK) {
+    if (ino) {
         if (!iget(ino, &in)) return err;
+        if (in.type != T_FILE) return FS_ERR_IS_DIR;
         /* Check for room first, counting the space the old contents free up,
            so a failed write doesn't destroy the old file. */
         if (blocks_to_grow(0, len) > sb.free_blocks + blocks_for(in.size)) return FS_ERR_NO_SPACE;
         truncate(&in);
-    } else if (r == FS_ERR_NOT_FOUND) {
-        if (blocks_to_grow(0, len) > sb.free_blocks) return FS_ERR_NO_SPACE;
-        if ((r = create(name, &ino)) != FS_OK) return r;
-        if (!iget(ino, &in)) return err;
     } else {
-        return r;
+        if (blocks_to_grow(0, len) > sb.free_blocks) return FS_ERR_NO_SPACE;
+        if ((r = create(dir, name, T_FILE, &ino)) != FS_OK) return r;
+        if (!iget(ino, &in)) return err;
     }
     return inode_write(ino, &in, 0, data, len);
 }
 
-enum fs_result fs_append(const char *name, const void *data, size_t len) {
+enum fs_result fs_append(const char *path, const void *data, size_t len) {
     uint32_t ino;
-    enum fs_result r = lookup(name, &ino, NULL);
-    if (r == FS_ERR_NOT_FOUND) return fs_write(name, data, len);
-    if (r != FS_OK) return r;
     struct inode in;
-    if (!iget(ino, &in)) return err;
+    enum fs_result r = open_path(path, T_FILE, &ino, &in);
+    if (r == FS_ERR_NOT_FOUND) return fs_write(path, data, len);
+    if (r != FS_OK) return r;
     return inode_write(ino, &in, in.size, data, len);
 }
 
-enum fs_result fs_read(const char *name, uint64_t offset, void *buf, size_t len, size_t *got) {
+enum fs_result fs_read(const char *path, uint64_t offset, void *buf, size_t len, size_t *got) {
     uint32_t ino;
-    *got = 0;
-    enum fs_result r = lookup(name, &ino, NULL);
-    if (r != FS_OK) return r;
     struct inode in;
-    if (!iget(ino, &in)) return err;
+    *got = 0;
+    enum fs_result r = open_path(path, T_FILE, &ino, &in);
+    if (r != FS_OK) return r;
     return inode_read(&in, offset, buf, len, got);
 }
 
-enum fs_result fs_size(const char *name, uint64_t *size) {
+enum fs_result fs_stat(const char *path, struct fs_stat *st) {
     uint32_t ino;
-    enum fs_result r = lookup(name, &ino, NULL);
+    enum fs_result r = walk(path, false, &ino, NULL);
     if (r != FS_OK) return r;
     struct inode in;
     if (!iget(ino, &in)) return err;
-    *size = in.size;
+    st->is_dir = in.type == T_DIR;
+    st->size = in.size;
     return FS_OK;
 }
 
-enum fs_result fs_delete(const char *name) {
-    uint32_t ino;
-    uint64_t slot;
-    enum fs_result r = lookup(name, &ino, &slot);
+enum fs_result fs_size(const char *path, uint64_t *size) {
+    struct fs_stat st = { false, 0 };
+    enum fs_result r = fs_stat(path, &st);
     if (r != FS_OK) return r;
-    /* Remove the name first, then the file: after a crash in between, the
-       check finds a file with no name and frees it. */
-    if ((r = dir_put(ROOT_INODE, slot, 0, NULL)) != FS_OK) return r;
+    if (st.is_dir) return FS_ERR_IS_DIR;
+    *size = st.size;
+    return FS_OK;
+}
+
+enum fs_result fs_delete(const char *path) {
+    uint32_t dir, ino;
+    uint64_t slot;
+    char name[FS_NAME_MAX];
+    enum fs_result r = locate(path, &dir, name, &ino, &slot);
+    if (r != FS_OK) return r;
+    if (!ino) return FS_ERR_NOT_FOUND;
     struct inode in;
     if (!iget(ino, &in)) return err;
+    if (in.type != T_FILE) return FS_ERR_IS_DIR;
+    /* Remove the name first, then the file: after a crash in between, the
+       check finds a file with no name and frees it. */
+    if ((r = dir_put(dir, slot, 0, NULL)) != FS_OK) return r;
     truncate(&in);
     free_inode(ino);
     return FS_OK;
 }
 
-enum fs_result fs_rename(const char *old_name, const char *new_name) {
-    uint32_t ino, other;
-    uint64_t slot;
-    enum fs_result r = lookup(old_name, &ino, &slot);
+enum fs_result fs_mkdir(const char *path) {
+    uint32_t dir, ino;
+    char name[FS_NAME_MAX];
+    enum fs_result r = locate(path, &dir, name, &ino, NULL);
     if (r != FS_OK) return r;
-    if (!valid_name(new_name)) return FS_ERR_BAD_NAME;
-    if (!dir_find(ROOT_INODE, new_name, &other, NULL)) return err;
-    if (other) return FS_ERR_EXISTS;
-    return dir_put(ROOT_INODE, slot, ino, new_name);
+    if (ino) return FS_ERR_EXISTS;
+    if (sb.free_blocks < 2) return FS_ERR_NO_SPACE;
+    return create(dir, name, T_DIR, &ino);
 }
 
-bool fs_list(size_t *cursor, char name[FS_NAME_MAX], uint64_t *size) {
-    if (!mounted) return false;
+enum fs_result fs_rmdir(const char *path) {
+    uint32_t dir, ino;
+    uint64_t slot;
+    char name[FS_NAME_MAX];
+    enum fs_result r = locate(path, &dir, name, &ino, &slot);
+    if (r != FS_OK) return r;
+    if (!ino) return FS_ERR_NOT_FOUND;
+    struct inode in;
+    if (!iget(ino, &in)) return err;
+    if (in.type != T_DIR) return FS_ERR_NOT_DIR;
+    if (ino == cwd) return FS_ERR_BUSY;
+    bool empty;
+    if (!dir_is_empty(ino, &empty)) return err;
+    if (!empty) return FS_ERR_NOT_EMPTY;
+    if ((r = dir_put(dir, slot, 0, NULL)) != FS_OK) return r;
+    truncate(&in);
+    free_inode(ino);
+    return FS_OK;
+}
+
+/* Renames and/or moves. If `new_path` is an existing folder, the item
+   goes inside it under its current name (like "move into"). */
+enum fs_result fs_rename(const char *old_path, const char *new_path) {
+    uint32_t from_dir, ino;
+    uint64_t from_slot;
+    char name[FS_NAME_MAX];
+    enum fs_result r = locate(old_path, &from_dir, name, &ino, &from_slot);
+    if (r != FS_OK) return r;
+    if (!ino) return FS_ERR_NOT_FOUND;
+    struct inode moving;
+    if (!iget(ino, &moving)) return err;
+
+    uint32_t to_dir, target;
+    char new_name[FS_NAME_MAX];
+    struct fs_stat st = { false, 0 };
+    if (fs_stat(new_path, &st) == FS_OK && st.is_dir) {
+        if ((r = walk(new_path, false, &to_dir, NULL)) != FS_OK) return r;
+        memcpy(new_name, name, FS_NAME_MAX);
+    } else {
+        if ((r = walk(new_path, true, &to_dir, new_name)) != FS_OK) return r;
+    }
+    if (!dir_find(to_dir, new_name, &target, NULL)) return err;
+    if (target == ino) return FS_OK;                  /* already there */
+    if (target) return FS_ERR_EXISTS;
+
+    if (moving.type == T_DIR) {
+        /* A folder can't go inside itself: walk up from the destination. */
+        uint32_t d = to_dir;
+        for (int depth = 0; depth < 1000; depth++) {
+            if (d == ino) return FS_ERR_LOOP;
+            if (d == ROOT_INODE) break;
+            struct inode di;
+            if (!iget(d, &di)) return err;
+            d = parent_of(d, &di);
+        }
+    }
+
+    if (to_dir == from_dir) return dir_put(from_dir, from_slot, ino, new_name);
+
+    /* Add the new name before removing the old one: a crash in between
+       leaves two names, which the check fixes, rather than none. */
+    if ((r = dir_add(to_dir, new_name, ino)) != FS_OK) return r;
+    if ((r = dir_put(from_dir, from_slot, 0, NULL)) != FS_OK) return r;
+    if (moving.type == T_DIR) {
+        if (!iget(ino, &moving)) return err;
+        moving.parent = to_dir;
+        if (!iput(ino, &moving)) return err;
+    }
+    return FS_OK;
+}
+
+enum fs_result fs_chdir(const char *path) {
+    uint32_t ino;
+    struct inode in;
+    enum fs_result r = open_path(path, T_DIR, &ino, &in);
+    if (r == FS_OK) cwd = ino;
+    return r;
+}
+
+/* Builds the current folder's path by walking up through the parents. */
+void fs_cwd(char *out, size_t max) {
+    char names[16][FS_NAME_MAX];
+    int depth = 0;
+    uint32_t d = cwd;
+    bool truncated = false;
+    while (mounted && d != ROOT_INODE) {
+        struct inode in;
+        if (!iget(d, &in)) break;
+        uint32_t parent = parent_of(d, &in);
+        if (depth == 16) { truncated = true; break; }
+        if (!dir_name_of(parent, d, names[depth])) break;
+        depth++;
+        d = parent;
+    }
+    size_t n = 0;
+    if (truncated && max > 4) { memcpy(out, "/...", 4); n = 4; }
+    if (depth == 0 && !truncated && max > 1) out[n++] = '/';
+    for (int i = depth - 1; i >= 0; i--) {
+        size_t len = strlen(names[i]);
+        if (n + 1 + len + 1 > max) break;
+        out[n++] = '/';
+        memcpy(out + n, names[i], len);
+        n += len;
+    }
+    out[n < max ? n : max - 1] = '\0';
+}
+
+bool fs_list(const char *path, size_t *cursor, struct fs_entry *entry) {
+    uint32_t ino;
     struct inode dir;
-    if (!iget(ROOT_INODE, &dir)) return false;
+    if (open_path(path && *path ? path : ".", T_DIR, &ino, &dir) != FS_OK) return false;
     uint64_t entries = dir.size / DIRENT_SIZE;
     while (*cursor < entries) {
         struct dirent e;
@@ -601,8 +815,9 @@ bool fs_list(size_t *cursor, char name[FS_NAME_MAX], uint64_t *size) {
         if (!e.inode) continue;
         struct inode in;
         if (!iget(e.inode, &in)) return false;
-        memcpy(name, e.name, FS_NAME_MAX);
-        *size = in.size;
+        memcpy(entry->name, e.name, FS_NAME_MAX);
+        entry->size = in.size;
+        entry->is_dir = in.type == T_DIR;
         return true;
     }
     return false;
@@ -708,6 +923,7 @@ static enum fs_result format_at(uint32_t start, bool write_superblock) {
 
     sb = s;
     block_hint = inode_hint = 0;
+    cwd = ROOT_INODE;
     super_changed = false;
     mounted = true;
     if (write_superblock) {
@@ -805,10 +1021,13 @@ enum fs_result fs_check(uint32_t *fixed) {
 
     uint32_t bpages = (sb.total_blocks / 8 + PAGE_SIZE) / PAGE_SIZE;
     uint32_t ipages = (sb.inode_count / 8 + PAGE_SIZE) / PAGE_SIZE;
+    uint32_t spages = (sb.inode_count * 4 + PAGE_SIZE - 1) / PAGE_SIZE;
     uint32_t baddr = pmm_alloc_pages(bpages), iaddr = pmm_alloc_pages(ipages);
-    if (!baddr || !iaddr) {
+    uint32_t saddr = pmm_alloc_pages(spages);
+    if (!baddr || !iaddr || !saddr) {
         if (baddr) pmm_free_pages(baddr, bpages);
         if (iaddr) pmm_free_pages(iaddr, ipages);
+        if (saddr) pmm_free_pages(saddr, spages);
         io_error = "not enough memory to check the disk";
         return FS_ERR_IO;
     }
@@ -831,36 +1050,55 @@ enum fs_result fs_check(uint32_t *fixed) {
         if (!iput(ROOT_INODE, &root)) goto done;
         (*fixed)++;
     }
-    if (!check_inode(ROOT_INODE, fixed) || !iget(ROOT_INODE, &root)) goto done;
-    root.size -= root.size % DIRENT_SIZE;
+    if (!check_inode(ROOT_INODE, fixed)) goto done;
 
-    /* 2. Every name must point to a file in use, and each file have one name. */
-    for (uint64_t s = 0; s < root.size / DIRENT_SIZE; s++) {
-        struct dirent e;
-        if (!dir_entry(&root, s, &e)) goto done;
-        if (!e.inode) continue;
-        bool ok = e.inode > ROOT_INODE && e.inode < sb.inode_count && valid_name(e.name) &&
-                  !test_bit(named, e.inode);
-        if (ok) {
+    /* 2. Walk the folder tree from the root. Every name must lead to a file
+          or folder in use, nothing may have two names, and each folder must
+          know its parent. Whatever is reached has its blocks claimed;
+          anything never reached (left by a crash) isn't, so step 3 frees it
+          with its blocks. Folders still to visit wait on `stack`; each inode
+          is pushed at most once, so it can't overflow. */
+    uint32_t *stack = (uint32_t *)(uintptr_t)saddr;
+    size_t depth = 0;
+    stack[depth++] = ROOT_INODE;
+    while (depth > 0) {
+        uint32_t d = stack[--depth];
+        struct inode dir;
+        if (!iget(d, &dir)) goto done;
+        uint64_t entries = dir.size / DIRENT_SIZE;
+        for (uint64_t s = 0; s < entries; s++) {
+            struct dirent e;
+            if (!dir_entry(&dir, s, &e)) goto done;
+            if (!e.inode) continue;
             struct inode in;
+            bool ok = e.inode > ROOT_INODE && e.inode < sb.inode_count && valid_name(e.name) &&
+                      !test_bit(named, e.inode);
             /* The file table decides, not the bitmap: a damaged bitmap is
-               rebuilt in step 4 rather than costing you the file. */
-            if (!iget(e.inode, &in)) goto done;
-            ok = in.type == T_FILE;
+               rebuilt in step 3 rather than costing you the file. */
+            if (ok) {
+                if (!iget(e.inode, &in)) goto done;
+                ok = in.type == T_FILE || in.type == T_DIR;
+            }
+            if (!ok) {
+                if (dir_put(d, s, 0, NULL) != FS_OK) goto done;
+                (*fixed)++;
+                continue;
+            }
+            set_bit(named, e.inode);
+            if (!check_inode(e.inode, fixed)) goto done;
+            if (in.type == T_DIR) {
+                if (!iget(e.inode, &in)) goto done;
+                if (in.parent != d) {
+                    in.parent = d;
+                    if (!iput(e.inode, &in)) goto done;
+                    (*fixed)++;
+                }
+                stack[depth++] = e.inode;
+            }
         }
-        if (ok) { set_bit(named, e.inode); continue; }
-        if (dir_put(ROOT_INODE, s, 0, NULL) != FS_OK || !iget(ROOT_INODE, &root)) goto done;
-        (*fixed)++;
     }
 
-    /* 3. Claim the blocks of every named file. Files with no name (left by
-          a crash) aren't marked, so step 4 frees them and their blocks. */
-    for (uint32_t ino = ROOT_INODE + 1; ino < sb.inode_count; ino++) {
-        if (!test_bit(named, ino)) continue;
-        if (!check_inode(ino, fixed)) goto done;
-    }
-
-    /* 4. Rewrite the bitmaps to match what's really in use. */
+    /* 3. Rewrite the bitmaps to match what's really in use. */
     uint32_t free_blocks, free_inodes;
     if (!fix_bitmap(sb.block_bitmap, sb.total_blocks, seen_blocks, &free_blocks, fixed)) goto done;
     if (!fix_bitmap(sb.inode_bitmap, sb.inode_count, named, &free_inodes, fixed)) goto done;
@@ -874,6 +1112,7 @@ enum fs_result fs_check(uint32_t *fixed) {
 done:
     pmm_free_pages(baddr, bpages);
     pmm_free_pages(iaddr, ipages);
+    pmm_free_pages(saddr, spages);
     return r;
 }
 
@@ -977,7 +1216,7 @@ static void print_ready(void) {
     fs_get_info(&info);
     kprint("Disk ready: ");
     kprint_dec(info.files);
-    kprint(info.files == 1 ? " file, " : " files, ");
+    kprint(info.files == 1 ? " file or folder, " : " files and folders, ");
     print_mb(info.free_bytes);
     kprint(" free.\n");
 }
@@ -1012,6 +1251,7 @@ static bool mount_disk(void) {
     if (primary_ok) {
         sb = s;
         cache_drop_all();
+        cwd = ROOT_INODE;
         mounted = true;
         super_changed = false;
         block_hint = inode_hint = 0;
@@ -1087,7 +1327,7 @@ void fs_get_info(struct fs_info *info) {
     info->total_bytes   = (uint64_t)(sb.total_blocks - sb.data_start) * BLOCK_SIZE;
     info->free_bytes    = (uint64_t)sb.free_blocks * BLOCK_SIZE;
     info->max_files     = sb.inode_count - 2;
-    info->files         = sb.inode_count - 2 - sb.free_inodes;
+    info->files         = sb.inode_count - 2 - sb.free_inodes;   /* files and folders */
     info->max_file_size = MAX_FILE_BLOCKS * BLOCK_SIZE;
 }
 
@@ -1096,14 +1336,19 @@ const char *fs_io_error(void) { return io_error; }
 const char *fs_error_string(enum fs_result r) {
     switch (r) {
         case FS_OK:            return "OK";
-        case FS_ERR_BAD_NAME:  return "invalid name (1-59 characters, no spaces or '/')";
+        case FS_ERR_BAD_NAME:  return "invalid name (1-59 characters, no spaces; '/' separates folders)";
         case FS_ERR_NO_SPACE:  return "the disk is full";
         case FS_ERR_NO_FILES:  return "the file table is full";
         case FS_ERR_TOO_BIG:   return "the file would be too big";
-        case FS_ERR_NOT_FOUND: return "no such file";
-        case FS_ERR_EXISTS:    return "a file with that name already exists";
+        case FS_ERR_NOT_FOUND: return "no such file or folder";
+        case FS_ERR_EXISTS:    return "something with that name already exists";
         case FS_ERR_IO:        return io_error;
         case FS_ERR_NOT_READY: return "no filesystem";
+        case FS_ERR_NOT_DIR:   return "not a folder";
+        case FS_ERR_IS_DIR:    return "that's a folder";
+        case FS_ERR_NOT_EMPTY: return "the folder isn't empty";
+        case FS_ERR_BUSY:      return "you're in that folder (cd somewhere else first)";
+        case FS_ERR_LOOP:      return "a folder can't go inside itself";
         default:               return "unknown error";
     }
 }
