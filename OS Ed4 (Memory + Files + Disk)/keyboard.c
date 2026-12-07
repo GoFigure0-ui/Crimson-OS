@@ -1,0 +1,128 @@
+/* keyboard.c — IRQ 1 fires on every key press/release. The handler turns
+   scancodes into characters and stores them in a small ring buffer, which
+   kbd_getchar() reads from. */
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "keyboard.h"
+#include "isr.h"
+#include "io.h"
+#include "console.h"
+
+#define KBD_DATA    0x60
+#define KBD_STATUS  0x64
+#define KBD_IRQ     1
+
+#define SC_LSHIFT   0x2A
+#define SC_RSHIFT   0x36
+#define SC_EXTENDED 0xE0   /* prefix byte for arrow keys, etc. */
+
+/* Second byte of extended (E0-prefixed) keys we use */
+#define SC_EXT_UP        0x48
+#define SC_EXT_DOWN      0x50
+#define SC_EXT_PAGE_UP   0x49
+#define SC_EXT_PAGE_DOWN 0x51
+
+/* Internal codes for scroll keys. They travel through the same buffer as
+   typed characters but are handled inside kbd_getchar, never returned. */
+#define KEY_PAGE_UP   ((char)0x11)
+#define KEY_PAGE_DOWN ((char)0x12)
+#define KEY_LINE_UP   ((char)0x13)
+#define KEY_LINE_DOWN ((char)0x14)
+
+/* Scancode set 1 -> US layout. 0 = no printable character. */
+static const char keymap[58] = {
+    0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
+    0,   'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
+    0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+    0,   '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
+    '*', 0,   ' '
+};
+static const char keymap_shift[58] = {
+    0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
+    0,   'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
+    0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
+    0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
+    '*', 0,   ' '
+};
+
+/* Ring buffer: the IRQ handler writes at head, kbd_getchar reads at tail. */
+#define BUF_SIZE 128
+static volatile char buffer[BUF_SIZE];
+static volatile uint32_t head = 0, tail = 0;
+
+static bool shift = false;
+static bool extended = false;
+
+static void push_key(char c) {
+    uint32_t next = (head + 1) % BUF_SIZE;
+    if (c && next != tail) {  /* drop the key if the buffer is full */
+        buffer[head] = c;
+        head = next;
+    }
+}
+
+static void keyboard_irq(struct registers *regs) {
+    (void)regs;
+    uint8_t sc = inb(KBD_DATA);  /* must read it, or no further IRQs arrive */
+
+    if (sc == SC_EXTENDED) { extended = true; return; }
+    if (extended) {
+        extended = false;
+        if (sc & 0x80) return;   /* key released */
+        switch (sc) {
+            case SC_EXT_PAGE_UP:   push_key(KEY_PAGE_UP);   break;
+            case SC_EXT_PAGE_DOWN: push_key(KEY_PAGE_DOWN); break;
+            case SC_EXT_UP:        if (shift) push_key(KEY_LINE_UP);   break;
+            case SC_EXT_DOWN:      if (shift) push_key(KEY_LINE_DOWN); break;
+            default: break;      /* other arrows etc.: ignored for now */
+        }
+        return;
+    }
+
+    bool released = sc & 0x80;
+    uint8_t key = sc & 0x7F;
+
+    if (key == SC_LSHIFT || key == SC_RSHIFT) { shift = !released; return; }
+    if (released || key >= sizeof(keymap)) return;
+
+    push_key(shift ? keymap_shift[key] : keymap[key]);
+}
+
+void keyboard_init(void) {
+    /* Throw away any byte left over from before boot (e.g. the Enter you
+       pressed in GRUB); a full controller buffer would block new IRQs. */
+    while (inb(KBD_STATUS) & 1) inb(KBD_DATA);
+    irq_install_handler(KBD_IRQ, keyboard_irq);
+}
+
+/* Waits for the next key from the buffer. */
+static char next_key(void) {
+    for (;;) {
+        /* Check the buffer with interrupts off, so a key can't slip in between
+           "buffer is empty" and "go to sleep". "sti; hlt" is safe because sti
+           only takes effect after the next instruction. */
+        __asm__ volatile ("cli");
+        if (head != tail) {
+            char c = buffer[tail];
+            tail = (tail + 1) % BUF_SIZE;
+            __asm__ volatile ("sti");
+            return c;
+        }
+        __asm__ volatile ("sti; hlt");  /* sleep until the next interrupt */
+    }
+}
+
+char kbd_getchar(void) {
+    for (;;) {
+        char c = next_key();
+        /* Scroll keys move the console's view and are not passed on. */
+        switch (c) {
+            case KEY_PAGE_UP:   console_scroll(CONSOLE_ROWS - 1);    break;
+            case KEY_PAGE_DOWN: console_scroll(-(CONSOLE_ROWS - 1)); break;
+            case KEY_LINE_UP:   console_scroll(1);  break;
+            case KEY_LINE_DOWN: console_scroll(-1); break;
+            default: return c;
+        }
+    }
+}

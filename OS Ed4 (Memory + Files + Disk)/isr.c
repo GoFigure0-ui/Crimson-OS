@@ -1,0 +1,42 @@
+/* isr.c — every interrupt lands in isr_handler(). Exceptions print a
+   crash report and halt; hardware IRQs go to whichever driver registered. */
+
+#include "isr.h"
+#include "pic.h"
+#include "console.h"
+
+static irq_handler_t irq_handlers[16];
+
+static const char *exception_names[32] = {
+    "Divide by zero", "Debug", "Non-maskable interrupt", "Breakpoint",
+    "Overflow", "Bound range exceeded", "Invalid opcode", "Device not available",
+    "Double fault", "Coprocessor segment overrun", "Invalid TSS", "Segment not present",
+    "Stack-segment fault", "General protection fault", "Page fault", "Reserved",
+    "x87 floating-point error", "Alignment check", "Machine check", "SIMD floating-point error",
+    "Virtualization exception", "Control protection exception", "Reserved", "Reserved",
+    "Reserved", "Reserved", "Reserved", "Reserved",
+    "Hypervisor injection exception", "VMM communication exception", "Security exception", "Reserved"
+};
+
+void irq_install_handler(uint8_t irq, irq_handler_t handler) {
+    irq_handlers[irq] = handler;
+    pic_unmask(irq);
+}
+
+void isr_handler(struct registers *r) {
+    if (r->int_no < 32) {
+        console_set_color(0x4F);  /* white on red */
+        kprint("\n*** KERNEL PANIC: ");
+        kprint(exception_names[r->int_no]);
+        kprint(" ***\n");
+        kprint("interrupt="); kprint_dec(r->int_no);
+        kprint("  error=");   kprint_hex(r->err_code);
+        kprint("  eip=");     kprint_hex(r->eip);
+        kprint("\n");
+        for (;;) __asm__ volatile ("cli; hlt");
+    }
+
+    uint8_t irq = (uint8_t)(r->int_no - 32);
+    if (irq_handlers[irq]) irq_handlers[irq](r);
+    pic_send_eoi(irq);
+}

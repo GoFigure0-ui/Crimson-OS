@@ -1,0 +1,13 @@
+/* fscmds.h — shell commands for the RAM filesystem. The command *names*
+   are chosen in the table in shell.c, so you can call them anything. */
+#ifndef FSCMDS_H
+#define FSCMDS_H
+
+void cmd_fs_list(const char *args);
+void cmd_fs_show(const char *args);
+void cmd_fs_write(const char *args);
+void cmd_fs_append(const char *args);
+void cmd_fs_delete(const char *args);
+void cmd_fs_rename(const char *args);
+
+#endif

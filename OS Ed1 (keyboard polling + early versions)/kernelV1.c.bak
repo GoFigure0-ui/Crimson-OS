@@ -1,0 +1,67 @@
+/* kernel.c — prints to the screen (VGA text mode) and to serial port COM1. */
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* ---------- Port I/O ---------- */
+static inline void outb(uint16_t port, uint8_t val) {
+    __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
+}
+static inline uint8_t inb(uint16_t port) {
+    uint8_t ret;
+    __asm__ volatile ("inb %1, %0" : "=a"(ret) : "Nd"(port));
+    return ret;
+}
+
+/* ---------- Serial (COM1) — shows up in UTM's serial console ---------- */
+#define COM1 0x3F8
+
+static void serial_init(void) {
+    outb(COM1 + 1, 0x00);  /* disable interrupts */
+    outb(COM1 + 3, 0x80);  /* enable divisor latch */
+    outb(COM1 + 0, 0x03);  /* divisor 3 -> 38400 baud */
+    outb(COM1 + 1, 0x00);
+    outb(COM1 + 3, 0x03);  /* 8 bits, no parity, 1 stop bit */
+    outb(COM1 + 2, 0xC7);  /* enable FIFO */
+    outb(COM1 + 4, 0x0B);  /* RTS/DSR set */
+}
+static void serial_putc(char c) {
+    while ((inb(COM1 + 5) & 0x20) == 0) { }  /* wait for transmit buffer */
+    outb(COM1, (uint8_t)c);
+}
+
+/* ---------- VGA text mode: 80x25 cells at physical address 0xB8000 ---------- */
+#define VGA_WIDTH  80
+#define VGA_HEIGHT 25
+static volatile uint16_t *const vga = (uint16_t *)0xB8000;
+static size_t row = 0, col = 0;
+static uint8_t color = 0x0F;  /* white on black */
+
+static void vga_clear(void) {
+    for (size_t i = 0; i < VGA_WIDTH * VGA_HEIGHT; i++)
+        vga[i] = (uint16_t)' ' | (uint16_t)color << 8;
+}
+static void vga_putc(char c) {
+    if (c == '\n') { col = 0; if (++row == VGA_HEIGHT) row = 0; return; }
+    vga[row * VGA_WIDTH + col] = (uint16_t)c | (uint16_t)color << 8;
+    if (++col == VGA_WIDTH) { col = 0; if (++row == VGA_HEIGHT) row = 0; }
+}
+
+/* ---------- Print to both outputs ---------- */
+static void print(const char *s) {
+    for (; *s; s++) {
+        vga_putc(*s);
+        if (*s == '\n') serial_putc('\r');
+        serial_putc(*s);
+    }
+}
+
+void kernel_main(void) {
+    serial_init();
+    vga_clear();
+    print("Hello from my kernel!\n");
+    color = 0x0A;  /* light green */
+    print("If you can read this, it booted.\n");
+    color = 0x1E;
+    print("Pretty sweet, huh?");
+}

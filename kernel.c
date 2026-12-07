@@ -1,0 +1,64 @@
+/* kernel.c — sets up the CPU tables, interrupts and drivers, then starts the shell. */
+
+#include "heap.h"
+#include "fspersist.h"
+#include <stdint.h>
+#include <stdbool.h>
+#include "console.h"
+#include "memmap.h"
+#include "gdt.h"
+#include "idt.h"
+#include "pic.h"
+#include "timer.h"
+#include "keyboard.h"
+#include "shell.h"
+#include "pci.h"
+#include "usb.h"
+#include "usbkbd.h"
+
+/* magic and info_addr come from GRUB, via boot.s. */
+void kernel_main(uint32_t magic, uint32_t info_addr) {
+    console_init();
+
+    gdt_init();       /* our own memory segments */
+    idt_init();       /* where to go on each interrupt */
+    pic_remap();      /* move hardware IRQs out of the exception range */
+    timer_init();     /* IRQ 0: 100 ticks per second */
+    bool have_keyboard = keyboard_init();  /* IRQ 1: key presses */
+    bool have_serial = serial_input_init(); /* IRQ 4: typing over the serial port */
+    __asm__ volatile ("sti");  /* interrupts on */
+
+    kprint("Hello from my kernel!\n");
+    console_set_color(0x0A);  /* light green */
+    kprint("If you can read this, it booted.\n");
+    console_set_color(0x0B);  /* light cyan: change to whatever color you used */
+    kprint("Pretty sweet, huh?\n\n");
+
+    console_set_color(0x0F);
+    if (!memmap_init(magic, info_addr)) {
+        console_set_color(0x0E);  /* yellow */
+        kprint("Warning: no valid memory map from the bootloader.\n");
+        console_set_color(0x0F);
+    }
+
+    memory_init();    /* page allocator + kmalloc heap */
+    pci_init();       /* find the devices on the PCI bus */
+    usb_init();       /* USB controllers, hubs and keyboards */
+
+    if (usbkbd_count() > 0) {
+        kprint("USB keyboard ready.\n\n");
+    } else if (!have_keyboard) {
+        console_set_color(0x0E);  /* yellow */
+        kprint("No keyboard found: no PS/2 controller, and no USB keyboard MyOS can use.\n");
+        kprint("  In UTM: turn on 'Force PS/2 controller', or turn on USB support.\n");
+        kprint(have_serial ? "  You can still type over the serial port.\n"
+                           : "  There's no serial port either, so there's no way to type.\n");
+        kputc('\n');
+        console_set_color(0x0F);
+    }
+
+    kprint("Type 'help' to see the available commands.\n\n");
+        fs_autoload();    /* bring back files saved with 'save', if any */
+
+    shell_run();
+}

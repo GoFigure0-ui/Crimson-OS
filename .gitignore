@@ -1,0 +1,14 @@
+# Build output: recreated by `make`, so no need to keep it in git.
+*.o
+myos.bin
+myos.iso
+isodir/
+qemu.log
+
+# Finished ISOs stay in the folder as files, but aren't stored in git:
+# each is 8 MB, and git keeps every version forever. Any version can be
+# rebuilt from its saved source with `make`.
+*.iso
+
+# macOS folder settings
+.DS_Store
