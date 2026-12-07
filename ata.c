@@ -139,10 +139,11 @@ const struct ata_drive *ata_first_disk(void) {
     return NULL;
 }
 
-/* Selects the drive and sector, and sends the command. */
-static enum ata_result start_command(const struct ata_drive *d, uint32_t lba, uint8_t cmd) {
+/* Selects the drive and sectors, and sends the command. */
+static enum ata_result start_command(const struct ata_drive *d, uint32_t lba, uint32_t count, uint8_t cmd) {
     if (!d || !d->present || d->is_atapi) return ATA_ERR_NO_DISK;
-    if (lba >= d->sectors || lba >= (1u << 28)) return ATA_ERR_RANGE;
+    if (count == 0 || count > ATA_MAX_SECTORS) return ATA_ERR_RANGE;
+    if (lba >= d->sectors || count > d->sectors - lba || lba + count > (1u << 28)) return ATA_ERR_RANGE;
 
     uint16_t io = d->io_base;
     enum ata_result r = wait_not_busy(d);
@@ -150,36 +151,69 @@ static enum ata_result start_command(const struct ata_drive *d, uint32_t lba, ui
 
     outb(io + REG_DRIVE, (uint8_t)(0xE0 | (d->slave ? 0x10 : 0) | ((lba >> 24) & 0x0F)));
     delay_400ns(d);
-    outb(io + REG_SECCOUNT, 1);
+    outb(io + REG_SECCOUNT, (uint8_t)count);   /* 1-255 (we never ask for 256, which is sent as 0) */
     outb(io + REG_LBA_LO,  (uint8_t)lba);
     outb(io + REG_LBA_MID, (uint8_t)(lba >> 8));
     outb(io + REG_LBA_HI,  (uint8_t)(lba >> 16));
     outb(io + REG_COMMAND, cmd);
     delay_400ns(d);
-    return wait_data_ready(d);
-}
-
-enum ata_result ata_read(const struct ata_drive *d, uint32_t lba, void *buf) {
-    enum ata_result r = start_command(d, lba, CMD_READ);
-    if (r != ATA_OK) return r;
-    uint16_t *words = buf;
-    for (int i = 0; i < 256; i++) words[i] = inw(d->io_base + REG_DATA);
     return ATA_OK;
 }
 
-enum ata_result ata_write(const struct ata_drive *d, uint32_t lba, const void *buf) {
-    enum ata_result r = start_command(d, lba, CMD_WRITE);
+/* Several sectors in one command: the drive signals "data ready" before
+   each 512-byte sector, and we move it 2 bytes at a time. */
+enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t count, void *buf) {
+    enum ata_result r = start_command(d, lba, count, CMD_READ);
+    if (r != ATA_OK) return r;
+    uint16_t *words = buf;
+    for (uint32_t s = 0; s < count; s++) {
+        r = wait_data_ready(d);
+        if (r != ATA_OK) return r;
+        for (int i = 0; i < 256; i++) *words++ = inw(d->io_base + REG_DATA);
+        delay_400ns(d);
+    }
+    return ATA_OK;
+}
+
+enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t count, const void *buf) {
+    enum ata_result r = start_command(d, lba, count, CMD_WRITE);
     if (r != ATA_OK) return r;
     const uint16_t *words = buf;
-    for (int i = 0; i < 256; i++) outw(d->io_base + REG_DATA, words[i]);
+    for (uint32_t s = 0; s < count; s++) {
+        r = wait_data_ready(d);
+        if (r != ATA_OK) return r;
+        for (int i = 0; i < 256; i++) outw(d->io_base + REG_DATA, *words++);
+        delay_400ns(d);
+    }
+    r = wait_not_busy(d);
+    if (r != ATA_OK) return r;
+    if (inb(d->io_base + REG_STATUS) & (ST_ERR | ST_DF)) return ATA_ERR_DEVICE;
+    return ATA_OK;
+}
 
-    /* Make sure the data actually reaches the disk, not just its cache. */
+/* Makes sure everything written so far has reached the disk itself, not
+   just the drive's own cache. */
+enum ata_result ata_flush(const struct ata_drive *d) {
+    if (!d || !d->present || d->is_atapi) return ATA_ERR_NO_DISK;
+    enum ata_result r = wait_not_busy(d);
+    if (r != ATA_OK) return r;
+    outb(d->io_base + REG_DRIVE, d->slave ? 0xF0 : 0xE0);
+    delay_400ns(d);
     outb(d->io_base + REG_COMMAND, CMD_FLUSH);
     delay_400ns(d);
     r = wait_not_busy(d);
     if (r != ATA_OK) return r;
     if (inb(d->io_base + REG_STATUS) & (ST_ERR | ST_DF)) return ATA_ERR_DEVICE;
     return ATA_OK;
+}
+
+enum ata_result ata_read(const struct ata_drive *d, uint32_t lba, void *buf) {
+    return ata_read_many(d, lba, 1, buf);
+}
+
+enum ata_result ata_write(const struct ata_drive *d, uint32_t lba, const void *buf) {
+    enum ata_result r = ata_write_many(d, lba, 1, buf);
+    return r == ATA_OK ? ata_flush(d) : r;
 }
 
 const char *ata_error_string(enum ata_result r) {

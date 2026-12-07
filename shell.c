@@ -6,7 +6,6 @@
 #include "pcicmds.h"
 #include "usbcmds.h"
 #include "diskcmds.h"
-#include "fspersist.h"
 #include "fscmds.h"
 #include "memmap.h"
 #include <stdint.h>
@@ -18,7 +17,8 @@
 #include "string.h"
 #include "io.h"
 #include "lineedit.h"
-#include "ramfs.h"
+#include "fs.h"
+#include "acpi.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -126,8 +126,37 @@ static void cmd_panic(const char *args) {
     kprint("If you can read this, the kernel failed to commit suicide.\n");
 }
 
+/* Writes any unsaved changes, saying so if that fails. */
+static void save_files(void) {
+    enum fs_result r = fs_sync();
+    if (r != FS_OK && r != FS_ERR_NOT_READY) {
+        console_set_color(0x0E);
+        kprint("Warning: couldn't save files to the disk: ");
+        kprint(fs_error_string(r));
+        kputc('\n');
+        console_set_color(0x0F);
+    }
+}
+
+static void cmd_shutdown(const char *args) {
+    if (strcmp(args, "now") != 0) {
+        kprint("Type 'shutdown now' to save everything and switch off.\n");
+        return;
+    }
+    kprint("Saving files...\n");
+    save_files();
+    kprint("Switching off.\n");
+    acpi_power_off();
+    /* Only reached if nothing could switch the machine off. */
+    console_set_color(0x0A);
+    kprint("Couldn't switch off by myself, but it's now safe to turn off the computer.\n");
+    __asm__ volatile ("cli");
+    for (;;) __asm__ volatile ("hlt");
+}
+
 static void cmd_reboot(const char *args) {
     (void)args;
+    save_files();
     kprint("Rebooting...\n");
     __asm__ volatile ("cli");
 
@@ -157,7 +186,8 @@ static void cmd_about(const char *args) {
     (void)args;
     kprint("MyOS: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
-    kprint("          VGA + serial console, heap, PCI, RAM files saved to an IDE disk.\n");
+    kprint("          VGA + serial console, heap, PCI, and MyFS 2: files on an IDE disk,\n");
+    kprint("          saved after every command, checked after a crash.\n");
     kprint("Developed by Nicholas Totev, with a friendly dose of Anthropic's Claude.\n");
 }
 
@@ -179,7 +209,8 @@ static const struct command commands[] = {
     { "color",  "color <1-f>: change text color",    cmd_color  },
     { "about",  "about this OS",                     cmd_about  },
     { "panic",  "trigger a crash to test the exception handler", cmd_panic },
-    { "reboot", "restart the machine",               cmd_reboot },
+    { "reboot", "save files and restart the machine", cmd_reboot },
+    { "shutdown", "shutdown now: save files and switch off", cmd_shutdown },
     { "Tuff?", "states whether the OS is tuff", cmd_teller},
     { "DATA COMMANDS", NULL, NULL,},
     { "mem",    "show the memory map from GRUB",     cmd_mem    },
@@ -189,9 +220,12 @@ static const struct command commands[] = {
     { "addon", "addon <file> <text>: add a line to the text file", cmd_fs_append},
     { "delete", "delete <file>: delete a file permanently", cmd_fs_delete},
     { "rename", "rename <oldname> <newname>: rename a file", cmd_fs_rename},
+    { "copy",   "copy <file> <new file>: copy a file", cmd_fs_copy},
     { "DISK COMMANDS", NULL, NULL},
-    { "save", "save files from RAM to disk. ITS NOT AUTOMATIC!!!", cmd_fs_save},
-    { "load", "load files from disk into RAM. Overwrites files in RAM.", cmd_fs_load},
+    { "save", "save changes to disk now (also done after every command)", cmd_fs_save},
+    { "format", "format yes: erase the disk and start an empty filesystem", cmd_fs_format},
+    { "fscheck", "check the filesystem for damage and repair it", cmd_fs_check},
+    { "fstest", "self-test the filesystem with a 6 MB file", cmd_fs_test},
     { "disks", "list IDE drives", cmd_disk_list},
     { "seccheck", "   seccheck <n> [1|2]: check a disc sector", cmd_disk_read},
     { "secwrite", "   secwrite <n> <text>: overwrite a sector", cmd_disk_write},
@@ -216,7 +250,8 @@ static void cmd_help(const char *args) {
         }
         kprint("  ");
         kprint(commands[i].name);
-        for (size_t pad = strlen(commands[i].name); pad < 8; pad++) kputc(' ');
+        size_t pad = strlen(commands[i].name);
+        do kputc(' '); while (++pad < 8);    /* at least one space */
         kprint(commands[i].help);
         kputc('\n');
     }
@@ -249,7 +284,7 @@ static void run_line(const char *line) {
 /* ---------- Presets for rerun ----------
    Kept in an ordinary file called "presets", one per line:
        name command...
-   so 'save' keeps them on disk with the other files, and 'read presets'
+   so they're saved on the disk like any other file, and 'read presets'
    shows them. */
 #define PRESET_FILE     "presets"
 #define PRESET_NAME_MAX 24
@@ -261,20 +296,24 @@ static void run_line(const char *line) {
 typedef bool (*preset_fn)(const char *name, size_t name_len,
                           const char *cmd, size_t cmd_len, void *ctx);
 
+#define PRESET_FILE_MAX 4096
+static char preset_text[PRESET_FILE_MAX];
+
 static void preset_each(preset_fn fn, void *ctx) {
-    const struct fs_file *f = fs_find(PRESET_FILE);
-    if (!f) return;
+    size_t size = 0;
+    if (fs_read(PRESET_FILE, 0, preset_text, sizeof(preset_text), &size) != FS_OK) return;
+    const char *d = preset_text;
     size_t i = 0;
-    while (i < f->size) {
+    while (i < size) {
         size_t end = i;
-        while (end < f->size && f->data[end] != '\n') end++;
+        while (end < size && d[end] != '\n') end++;
         size_t a = i;
-        while (a < end && f->data[a] == ' ') a++;
+        while (a < end && d[a] == ' ') a++;
         size_t b = a;
-        while (b < end && f->data[b] != ' ') b++;
+        while (b < end && d[b] != ' ') b++;
         size_t c = b;
-        while (c < end && f->data[c] == ' ') c++;
-        if (b > a && !fn(f->data + a, b - a, f->data + c, end - c, ctx)) return;
+        while (c < end && d[c] == ' ') c++;
+        if (b > a && !fn(d + a, b - a, d + c, end - c, ctx)) return;
         i = end + 1;
     }
 }
@@ -308,7 +347,7 @@ struct preset_rebuild { const char *skip; char *buf; size_t len; bool skipped; }
 static bool keep_one(const char *name, size_t nl, const char *cmd, size_t cl, void *ctx) {
     struct preset_rebuild *r = ctx;
     if (same_name(name, nl, r->skip)) { r->skipped = true; return true; }
-    if (r->len + nl + 1 + cl + 1 > FS_FILE_MAX) return true;   /* can't happen: it fitted before */
+    if (r->len + nl + 1 + cl + 1 > PRESET_FILE_MAX) return true;   /* can't happen: it fitted before */
     memcpy(r->buf + r->len, name, nl); r->len += nl;
     r->buf[r->len++] = ' ';
     memcpy(r->buf + r->len, cmd, cl);  r->len += cl;
@@ -324,13 +363,13 @@ static void print_fs_error(enum fs_result r) {
 
 /* Adds or replaces a preset. */
 static bool preset_set(const char *name, const char *cmd) {
-    static char buf[FS_FILE_MAX];
+    static char buf[PRESET_FILE_MAX];
     struct preset_rebuild r = { name, buf, 0, false };
     preset_each(keep_one, &r);
     size_t nl = strlen(name), cl = strlen(cmd);
-    if (r.len + nl + 1 + cl + 1 > FS_FILE_MAX) {
-        kprint("The presets file is full (it holds ");
-        kprint_dec(FS_FILE_MAX);
+    if (r.len + nl + 1 + cl + 1 > PRESET_FILE_MAX) {
+        kprint("The presets file is full (it holds up to ");
+        kprint_dec(PRESET_FILE_MAX);
         kprint(" bytes). Delete a preset first.\n");
         return false;
     }
@@ -344,7 +383,7 @@ static bool preset_set(const char *name, const char *cmd) {
 }
 
 static bool preset_delete(const char *name) {
-    static char buf[FS_FILE_MAX];
+    static char buf[PRESET_FILE_MAX];
     struct preset_rebuild r = { name, buf, 0, false };
     preset_each(keep_one, &r);
     if (!r.skipped) return false;
@@ -434,7 +473,7 @@ static void cmd_rerun(const char *args) {
         kprint("Presets:\n");
         preset_each(print_preset, &count);
         if (count == 0) kprint("  (none yet)\n");
-        else kprint("They're kept in the file 'presets'; type 'save' to keep them after a restart.\n");
+        else kprint("They're kept in the file 'presets'.\n");
         return;
     }
 
@@ -459,7 +498,6 @@ static void cmd_rerun(const char *args) {
         memcpy(copy, cmd, strlen(cmd) + 1);
         if (preset_set(name, copy)) {
             kprint("Preset '"); kprint(name); kprint("' = "); kprint(copy); kputc('\n');
-            kprint("(Type 'save' to keep it after a restart.)\n");
         }
         return;
     }
@@ -512,11 +550,14 @@ static size_t complete_commands(const char **out, size_t max) {
     return n;
 }
 
+static char file_names[64][FS_NAME_MAX];
+
 static size_t complete_files(const char **out, size_t max) {
-    size_t n = 0;
-    for (size_t i = 0; i < FS_MAX_FILES && n < max; i++) {
-        const struct fs_file *f = fs_slot(i);
-        if (f) out[n++] = f->name;
+    size_t n = 0, cursor = 0;
+    uint64_t size;
+    while (n < max && n < 64 && fs_list(&cursor, file_names[n], &size)) {
+        out[n] = file_names[n];
+        n++;
     }
     return n;
 }
@@ -569,5 +610,7 @@ void shell_run(void) {
         history_add(line);
         current_line = line;
         run_line(line);
+        /* Automatic saving: whatever the command changed goes to the disk now. */
+        if (fs_has_changes()) save_files();
     }
 }

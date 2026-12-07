@@ -1,14 +1,15 @@
-/* fscmds.c — shell commands for the RAM filesystem. Each one receives the
-   text typed after the command name, e.g. for "write notes hello there"
-   args is "notes hello there". */
+/* fscmds.c — shell commands for files. Each one receives the text typed
+   after the command name, e.g. for "author notes hello there" args is
+   "notes hello there". */
 
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include "fscmds.h"
-#include "ramfs.h"
+#include "fs.h"
 #include "console.h"
 #include "string.h"
+#include "timer.h"
 
 /* Copies the first word of args into out and points *rest at what follows.
    Returns false if there is no word or it's too long to be a file name. */
@@ -36,39 +37,69 @@ static void print_padded(const char *s, size_t width) {
     for (size_t n = strlen(s); n < width; n++) kputc(' ');
 }
 
+/* Sizes as "512 bytes", "12.5 KB", "3.2 MB" or "1.5 GB". */
+static void print_size(uint64_t bytes) {
+    if (bytes < 1024) { kprint_dec((uint32_t)bytes); kprint(bytes == 1 ? " byte" : " bytes"); return; }
+    const char *unit = " KB";
+    uint64_t div = 1024;
+    if (bytes >= 1024ull * 1024 * 1024) { unit = " GB"; div = 1024ull * 1024 * 1024; }
+    else if (bytes >= 1024 * 1024)      { unit = " MB"; div = 1024 * 1024; }
+    uint64_t tenths = bytes * 10 / div;
+    kprint_dec((uint32_t)(tenths / 10));
+    kputc('.');
+    kprint_dec((uint32_t)(tenths % 10));
+    kprint(unit);
+}
+
 void cmd_fs_list(const char *args) {
     (void)args;
-    if (fs_file_count() == 0) {
-        kprint("(no files)\n");
-        return;
-    }
-    for (size_t i = 0; i < FS_MAX_FILES; i++) {
-        const struct fs_file *f = fs_slot(i);
-        if (!f) continue;
+    struct fs_info info;
+    fs_get_info(&info);
+    if (!info.ready) { report(FS_ERR_NOT_READY); return; }
+
+    size_t cursor = 0;
+    char name[FS_NAME_MAX];
+    uint64_t size, total = 0;
+    uint32_t count = 0;
+    while (fs_list(&cursor, name, &size)) {
         kprint("  ");
-        print_padded(f->name, FS_NAME_MAX + 1);
-        kprint_dec((uint32_t)f->size);
-        kprint(" bytes\n");
+        print_padded(name, 34);
+        print_size(size);
+        kputc('\n');
+        total += size;
+        count++;
     }
-    kprint_dec((uint32_t)fs_file_count()); kprint(" of ");
-    kprint_dec(FS_MAX_FILES);              kprint(" files, ");
-    kprint_dec((uint32_t)fs_bytes_used()); kprint(" bytes used\n");
+    if (count == 0) kprint("(no files)\n");
+    kprint_dec(count); kprint(count == 1 ? " file, " : " files, ");
+    print_size(total); kprint(" in all. ");
+    print_size(info.free_bytes); kprint(" free of ");
+    print_size(info.total_bytes);
+    kprint(info.persistent ? ".\n" : " (RAM disk: lost at power off).\n");
 }
 
 void cmd_fs_show(const char *args) {
     char name[FS_NAME_MAX];
     if (!first_word(args, name, sizeof(name), NULL)) {
-        kprint("usage: show <file>\n");
+        kprint("usage: read <file>\n");
         return;
     }
-    const struct fs_file *f = fs_find(name);
-    if (!f) { report(FS_ERR_NOT_FOUND); return; }
-    for (size_t i = 0; i < f->size; i++) kputc(f->data[i]);
-    if (f->size > 0 && f->data[f->size - 1] != '\n') kputc('\n');
+    static char buf[512];
+    uint64_t offset = 0;
+    char last = '\n';
+    for (;;) {
+        size_t got;
+        enum fs_result r = fs_read(name, offset, buf, sizeof(buf), &got);
+        if (r != FS_OK) { report(r); return; }
+        if (got == 0) break;
+        for (size_t i = 0; i < got; i++) kputc(buf[i]);
+        last = buf[got - 1];
+        offset += got;
+    }
+    if (last != '\n') kputc('\n');
 }
 
-/* Shared by write and append: each adds the text plus a newline, so
-   repeated appends build up a file line by line. */
+/* Shared by author and addon: each adds the text plus a newline, so
+   repeated addons build up a file line by line. */
 static void write_or_append(const char *args, bool append, const char *usage) {
     char name[FS_NAME_MAX];
     const char *text;
@@ -76,9 +107,9 @@ static void write_or_append(const char *args, bool append, const char *usage) {
         kprint(usage);
         return;
     }
-    char line[FS_FILE_MAX];
+    char line[256];
     size_t len = strlen(text);
-    if (len + 1 > sizeof(line)) { report(FS_ERR_TOO_BIG); return; }
+    if (len + 1 > sizeof(line)) len = sizeof(line) - 1;   /* can't happen: lines are shorter */
     memcpy(line, text, len);
     line[len++] = '\n';
 
@@ -88,11 +119,11 @@ static void write_or_append(const char *args, bool append, const char *usage) {
 }
 
 void cmd_fs_write(const char *args) {
-    write_or_append(args, false, "usage: write <file> <text>   (replaces the file)\n");
+    write_or_append(args, false, "usage: author <file> <text>   (replaces the file)\n");
 }
 
 void cmd_fs_append(const char *args) {
-    write_or_append(args, true, "usage: append <file> <text>   (adds a line)\n");
+    write_or_append(args, true, "usage: addon <file> <text>   (adds a line)\n");
 }
 
 void cmd_fs_delete(const char *args) {
@@ -117,4 +148,116 @@ void cmd_fs_rename(const char *args) {
     enum fs_result r = fs_rename(old_name, new_name);
     if (r == FS_OK) kprint("Renamed.\n");
     else report(r);
+}
+
+static uint8_t copy_buf[16384];
+
+void cmd_fs_copy(const char *args) {
+    char from[FS_NAME_MAX], to[FS_NAME_MAX];
+    const char *rest;
+    if (!first_word(args, from, sizeof(from), &rest) ||
+        !first_word(rest, to, sizeof(to), NULL)) {
+        kprint("usage: copy <file> <new file>\n");
+        return;
+    }
+    uint64_t size;
+    enum fs_result r = fs_size(from, &size);
+    if (r != FS_OK) { report(r); return; }
+    uint64_t existing;
+    if (fs_size(to, &existing) == FS_OK) { report(FS_ERR_EXISTS); return; }
+
+    struct fs_info info;
+    fs_get_info(&info);
+    if (size > info.free_bytes) { report(FS_ERR_NO_SPACE); return; }
+
+    if ((r = fs_write(to, "", 0)) != FS_OK) { report(r); return; }
+    for (uint64_t off = 0; off < size; ) {
+        size_t got;
+        if ((r = fs_read(from, off, copy_buf, sizeof(copy_buf), &got)) != FS_OK) break;
+        if (got == 0) break;
+        if ((r = fs_append(to, copy_buf, got)) != FS_OK) break;
+        off += got;
+    }
+    if (r != FS_OK) { report(r); fs_delete(to); return; }
+    kprint("Copied ("); print_size(size); kprint(").\n");
+}
+
+void cmd_fs_save(const char *args) {
+    (void)args;
+    struct fs_info info;
+    fs_get_info(&info);
+    enum fs_result r = fs_sync();
+    if (r != FS_OK) { report(r); return; }
+    if (info.persistent) kprint("Everything is saved on the disk. (MyOS also does this after every command.)\n");
+    else kprint("Files are on a RAM disk: there's no hard disk to save them to.\n");
+}
+
+void cmd_fs_format(const char *args) {
+    if (strcmp(args, "yes") != 0) {
+        kprint("This erases every file on the disk. Type 'format yes' to go ahead.\n");
+        return;
+    }
+    enum fs_result r = fs_format();
+    if (r != FS_OK) { report(r); return; }
+    struct fs_info info;
+    fs_get_info(&info);
+    kprint("Formatted: "); print_size(info.total_bytes);
+    kprint(" for up to "); kprint_dec(info.max_files); kprint(" files.\n");
+}
+
+void cmd_fs_check(const char *args) {
+    (void)args;
+    kprint("Checking the disk... ");
+    uint32_t fixed;
+    enum fs_result r = fs_check(&fixed);
+    if (r != FS_OK) { kputc('\n'); report(r); return; }
+    if (fixed == 0) kprint("no problems found.\n");
+    else { kprint("fixed "); kprint_dec(fixed); kprint(fixed == 1 ? " problem.\n" : " problems.\n"); }
+}
+
+/* Writes a big file in pieces, reads it back, and checks every byte.
+   The pattern depends on the position, so misplaced blocks are caught. */
+static uint8_t pattern_byte(uint64_t pos) {
+    return (uint8_t)((pos * 2654435761u) >> 13);
+}
+
+void cmd_fs_test(const char *args) {
+    (void)args;
+    const char *name = "fstest.tmp";
+    struct fs_info info;
+    fs_get_info(&info);
+    if (!info.ready) { report(FS_ERR_NOT_READY); return; }
+    uint64_t size = 6 * 1024 * 1024;             /* past 4 MiB: uses double indirect blocks */
+    if (size > info.free_bytes / 2) size = info.free_bytes / 2 / 4096 * 4096;
+    if (size == 0) { report(FS_ERR_NO_SPACE); return; }
+
+    kprint("Writing "); print_size(size); kprint("... ");
+    uint32_t t0 = timer_ticks();
+    enum fs_result r = fs_write(name, "", 0);
+    for (uint64_t off = 0; off < size && r == FS_OK; off += sizeof(copy_buf)) {
+        size_t n = size - off < sizeof(copy_buf) ? (size_t)(size - off) : sizeof(copy_buf);
+        for (size_t i = 0; i < n; i++) copy_buf[i] = pattern_byte(off + i);
+        r = fs_append(name, copy_buf, n);
+    }
+    if (r == FS_OK) r = fs_sync();
+    if (r != FS_OK) { kputc('\n'); report(r); fs_delete(name); return; }
+    kprint("done in "); kprint_dec((timer_ticks() - t0) * 10); kprint(" ms.\n");
+
+    kprint("Reading it back... ");
+    uint64_t got_size = 0;
+    fs_size(name, &got_size);
+    bool ok = got_size == size;
+    for (uint64_t off = 0; ok && off < size; ) {
+        size_t got;
+        if (fs_read(name, off, copy_buf, sizeof(copy_buf), &got) != FS_OK || got == 0) { ok = false; break; }
+        for (size_t i = 0; i < got; i++)
+            if (copy_buf[i] != pattern_byte(off + i)) { ok = false; break; }
+        off += got;
+    }
+    fs_delete(name);
+    fs_sync();
+    struct fs_info after;
+    fs_get_info(&after);
+    if (after.free_bytes != info.free_bytes) ok = false;   /* every block given back? */
+    kprint(ok ? "all correct, and the space was freed again.\n" : "MISMATCH: the filesystem has a bug!\n");
 }

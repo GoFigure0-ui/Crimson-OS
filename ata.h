@@ -32,9 +32,17 @@ void ata_init(void);                           /* safe to call more than once */
 const struct ata_drive *ata_position(size_t i);  /* 0-3, whether present or not */
 const struct ata_drive *ata_first_disk(void);    /* first hard disk, or NULL */
 
-/* Read or write one 512-byte sector. */
+/* Read or write one 512-byte sector. ata_write also flushes the drive's
+   cache, so the sector is really on the disk when it returns. */
 enum ata_result ata_read(const struct ata_drive *d, uint32_t lba, void *buf);
 enum ata_result ata_write(const struct ata_drive *d, uint32_t lba, const void *buf);
+
+/* Up to ATA_MAX_SECTORS sectors in one go. ata_write_many does NOT flush:
+   call ata_flush when the data must be safe. */
+#define ATA_MAX_SECTORS 128
+enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t count, void *buf);
+enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t count, const void *buf);
+enum ata_result ata_flush(const struct ata_drive *d);
 
 const char *ata_error_string(enum ata_result r);
 

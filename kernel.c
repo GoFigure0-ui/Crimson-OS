@@ -1,7 +1,7 @@
 /* kernel.c — sets up the CPU tables, interrupts and drivers, then starts the shell. */
 
 #include "heap.h"
-#include "fspersist.h"
+#include "fs.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include "console.h"
@@ -57,8 +57,8 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
         console_set_color(0x0F);
     }
 
-    kprint("Type 'help' to see the available commands.\n\n");
-        fs_autoload();    /* bring back files saved with 'save', if any */
+    fs_init();        /* the disk and its files */
+    kprint("\nType 'help' to see the available commands.\n\n");
 
     shell_run();
 }
