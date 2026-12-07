@@ -73,8 +73,8 @@ static void press(uint8_t usage, uint8_t mods) {
     switch (usage) {
         case U_PAGE_UP:   kbd_push(KEY_PAGE_UP);   return;
         case U_PAGE_DOWN: kbd_push(KEY_PAGE_DOWN); return;
-        case U_UP:        if (shift) kbd_push(KEY_LINE_UP);   return;
-        case U_DOWN:      if (shift) kbd_push(KEY_LINE_DOWN); return;
+        case U_UP:        kbd_push(shift ? KEY_LINE_UP : KEY_UP);     return;
+        case U_DOWN:      kbd_push(shift ? KEY_LINE_DOWN : KEY_DOWN); return;
         default: break;
     }
     char c = usage_to_char(usage, shift);

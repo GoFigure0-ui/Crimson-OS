@@ -20,9 +20,44 @@
 
 #define LINE_MAX 128
 
+/* ---------- Command history ----------
+   The last HISTORY_MAX commands, in a ring: `history_next` is where the
+   next one goes, so the newest is just before it. Up and Down step
+   through them while typing a line. */
+#define HISTORY_MAX 16
+
+static char history[HISTORY_MAX][LINE_MAX];
+static size_t history_count = 0;   /* how many are stored (up to HISTORY_MAX) */
+static size_t history_next = 0;
+
+/* The command `back` steps back from the newest (1 = newest). */
+static const char *history_entry(size_t back) {
+    return history[(history_next + HISTORY_MAX - back) % HISTORY_MAX];
+}
+
+static void history_add(const char *line) {
+    if (line[0] == '\0') return;                                      /* empty */
+    if (history_count > 0 && strcmp(history_entry(1), line) == 0) return;  /* same as last */
+    size_t n = strlen(line);
+    memcpy(history[history_next], line, n + 1);
+    history_next = (history_next + 1) % HISTORY_MAX;
+    if (history_count < HISTORY_MAX) history_count++;
+}
+
+/* Erases what's been typed on screen and puts `text` there instead. */
+static void replace_line(char *buf, size_t *len, const char *text, size_t max) {
+    while (*len > 0) { kputc('\b'); (*len)--; }
+    for (size_t i = 0; text[i] && *len < max - 1; i++) {
+        buf[(*len)++] = text[i];
+        kputc(text[i]);
+    }
+}
+
 /* ---------- Line input ---------- */
 static void read_line(char *buf, size_t max) {
     size_t len = 0;
+    size_t browsing = 0;        /* 0 = the line being typed; n = n commands back */
+    char draft[LINE_MAX];       /* what was typed before pressing Up, for coming back */
     for (;;) {
         char c = kbd_getchar();
         if (c == '\n') {
@@ -31,7 +66,18 @@ static void read_line(char *buf, size_t max) {
             return;
         } else if (c == '\b') {
             if (len > 0) { len--; kputc('\b'); }
-        } else if (len < max - 1) {   /* leave room for the '\0' */
+        } else if (c == KEY_UP) {
+            if (browsing < history_count) {
+                if (browsing == 0) { memcpy(draft, buf, len); draft[len] = '\0'; }
+                browsing++;
+                replace_line(buf, &len, history_entry(browsing), max);
+            }
+        } else if (c == KEY_DOWN) {
+            if (browsing > 0) {
+                browsing--;
+                replace_line(buf, &len, browsing ? history_entry(browsing) : draft, max);
+            }
+        } else if (c >= ' ' && c <= '~' && len < max - 1) {   /* leave room for the '\0' */
             buf[len++] = c;
             kputc(c);
         }
@@ -68,6 +114,20 @@ static void cmd_help(const char *args);
        (void)args;
        memmap_print();
    }
+
+static void cmd_history(const char *args) {
+    (void)args;
+    if (history_count == 0) { kprint("(no commands yet)\n"); return; }
+    /* Oldest first, numbered, like most shells. */
+    for (size_t back = history_count; back >= 1; back--) {
+        size_t n = history_count - back + 1;
+        kprint(n < 10 ? "   " : "  ");
+        kprint_dec((uint32_t)n);
+        kprint("  ");
+        kprint(history_entry(back));
+        kputc('\n');
+    }
+}
 
 static void cmd_clear(const char *args) {
     (void)args;
@@ -172,6 +232,7 @@ static const struct command commands[] = {
 	{ "BASE COMMANDS", NULL, NULL},
     { "help",   "list commands",                     cmd_help   },
     { "clear",  "clear the screen",                  cmd_clear  },
+    { "history", "recent commands (Up/Down arrows bring them back)", cmd_history },
     { "echo",   "echo <text>: print the text back",  cmd_echo   },
     { "uptime", "time since boot",                   cmd_uptime },
     { "sleep",  "sleep <seconds>: wait, using the timer", cmd_sleep },
@@ -250,6 +311,7 @@ void shell_run(void) {
     for (;;) {
         kprint("> ");
         read_line(line, sizeof(line));
+        history_add(line);
         run_line(line);
     }
 }

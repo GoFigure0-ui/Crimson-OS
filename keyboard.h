@@ -20,4 +20,9 @@ void kbd_push(char c);
 #define KEY_LINE_UP   ((char)0x13)
 #define KEY_LINE_DOWN ((char)0x14)
 
+/* The Up and Down arrows (without Shift). kbd_getchar does return these:
+   the shell uses them to step through command history. */
+#define KEY_UP        ((char)0x15)
+#define KEY_DOWN      ((char)0x16)
+
 #endif

@@ -67,8 +67,8 @@ static void keyboard_irq(struct registers *regs) {
         switch (sc) {
             case SC_EXT_PAGE_UP:   kbd_push(KEY_PAGE_UP);   break;
             case SC_EXT_PAGE_DOWN: kbd_push(KEY_PAGE_DOWN); break;
-            case SC_EXT_UP:        if (shift) kbd_push(KEY_LINE_UP);   break;
-            case SC_EXT_DOWN:      if (shift) kbd_push(KEY_LINE_DOWN); break;
+            case SC_EXT_UP:        kbd_push(shift ? KEY_LINE_UP : KEY_UP);     break;
+            case SC_EXT_DOWN:      kbd_push(shift ? KEY_LINE_DOWN : KEY_DOWN); break;
             default: break;      /* other arrows etc.: ignored for now */
         }
         return;
@@ -99,15 +99,22 @@ bool keyboard_init(void) {
 /* ---------- Typing over the serial port (COM1, IRQ 4) ----------
    Characters from a terminal go into the same buffer as key presses, so
    the shell can't tell them apart. Terminals send Enter as '\r' and
-   Backspace as 0x7F, and arrow keys as "ESC [ A" etc., which we skip. */
+   Backspace as 0x7F, and arrow keys as "ESC [ A" (Up), "ESC [ B" (Down)
+   etc. Up and Down are passed on; other escape sequences are skipped. */
 #define SERIAL_IRQ 4
 
 static void serial_irq(struct registers *regs) {
     (void)regs;
-    static int escape = 0;   /* how many bytes of an escape sequence to skip */
+    static int escape = 0;   /* 2 = just saw ESC, 1 = saw "ESC [" */
     while (serial_has_char()) {
         char c = serial_read_char();
-        if (escape) { escape = (escape == 2 && c == '[') ? 1 : 0; continue; }
+        if (escape == 2) { escape = (c == '[') ? 1 : 0; continue; }
+        if (escape == 1) {
+            escape = 0;
+            if (c == 'A') kbd_push(KEY_UP);
+            else if (c == 'B') kbd_push(KEY_DOWN);
+            continue;
+        }
         if (c == 0x1B)                 escape = 2;
         else if (c == '\r')            kbd_push('\n');
         else if (c == 0x7F || c == '\b') kbd_push('\b');
