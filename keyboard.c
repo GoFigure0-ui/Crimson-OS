@@ -15,6 +15,7 @@
 
 #define SC_LSHIFT   0x2A
 #define SC_RSHIFT   0x36
+#define SC_CTRL     0x1D   /* left Ctrl; right Ctrl is the same code after E0 */
 #define SC_EXTENDED 0xE0   /* prefix byte for arrow keys, etc. */
 
 /* Second byte of extended (E0-prefixed) keys we use */
@@ -31,26 +32,29 @@
 
 /* Scancode set 1 -> US layout. 0 = no printable character. */
 static const char keymap[58] = {
-    0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
+    0,   0x1B, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
     '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
     0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
     0,   '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
     '*', 0,   ' '
 };
 static const char keymap_shift[58] = {
-    0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
+    0,   0x1B, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
     '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
     0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
     0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
     '*', 0,   ' '
 };
 
-/* Ring buffer: the IRQ handler writes at head, kbd_getchar reads at tail. */
-#define BUF_SIZE 128
+/* Ring buffer: the IRQ handler writes at head, kbd_getchar reads at tail.
+   Big enough to hold over a second of text pasted into a serial terminal
+   while a program is busy (say, the editor redrawing the screen). */
+#define BUF_SIZE 4096
 static volatile char buffer[BUF_SIZE];
 static volatile uint32_t head = 0, tail = 0;
 
 static bool shift = false;
+static bool ctrl = false;
 static bool extended = false;
 
 void kbd_push(char c) {
@@ -68,6 +72,7 @@ static void keyboard_irq(struct registers *regs) {
     if (sc == SC_EXTENDED) { extended = true; return; }
     if (extended) {
         extended = false;
+        if ((sc & 0x7F) == SC_CTRL) { ctrl = !(sc & 0x80); return; }   /* right Ctrl */
         if (sc & 0x80) return;   /* key released */
         switch (sc) {
             case SC_EXT_PAGE_UP:   kbd_push(KEY_PAGE_UP);   break;
@@ -88,9 +93,12 @@ static void keyboard_irq(struct registers *regs) {
     uint8_t key = sc & 0x7F;
 
     if (key == SC_LSHIFT || key == SC_RSHIFT) { shift = !released; return; }
+    if (key == SC_CTRL) { ctrl = !released; return; }
     if (released || key >= sizeof(keymap)) return;
 
-    kbd_push(shift ? keymap_shift[key] : keymap[key]);
+    char c = shift ? keymap_shift[key] : keymap[key];
+    if (ctrl && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = KEY_CTRL(c);
+    kbd_push(c);
 }
 
 bool keyboard_init(void) {
@@ -121,7 +129,11 @@ static void serial_irq(struct registers *regs) {
     static char digit = 0;
     while (serial_has_char()) {
         char c = serial_read_char();
-        if (escape == 2) { escape = (c == '[') ? 1 : 0; continue; }
+        if (escape == 2) {
+            if (c == '[') { escape = 1; continue; }
+            escape = 0;
+            kbd_push(KEY_ESC);   /* a lone Esc, followed by an ordinary key */
+        }
         if (escape == 1) {
             escape = 0;
             switch (c) {
@@ -149,8 +161,8 @@ static void serial_irq(struct registers *regs) {
         if (c == 0x1B)                 escape = 2;
         else if (c == '\r')            kbd_push('\n');
         else if (c == 0x7F || c == '\b') kbd_push('\b');
-        else if (c == '\t')            kbd_push('\t');
         else if (c >= ' ' && c <= '~') kbd_push(c);
+        else if (c >= 1 && c <= 26 && c != '\n') kbd_push(c);   /* Tab and Ctrl+letters */
         /* anything else (including the '\n' some terminals send after '\r') is dropped */
     }
 }
@@ -178,6 +190,14 @@ static char next_key(void) {
         }
         __asm__ volatile ("sti; hlt");  /* sleep until the next interrupt */
     }
+}
+
+bool kbd_key_waiting(void) {
+    return head != tail;
+}
+
+char kbd_getkey(void) {
+    return next_key();
 }
 
 char kbd_getchar(void) {

@@ -19,6 +19,7 @@
 #include "lineedit.h"
 #include "fs.h"
 #include "acpi.h"
+#include "editor.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -187,7 +188,8 @@ static void cmd_about(const char *args) {
     kprint("MyOS: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
     kprint("          VGA + serial console, heap, PCI, and MyFS 2: files and folders on an\n");
-    kprint("          IDE disk, saved after every command, checked after a crash.\n");
+    kprint("          IDE disk, saved after every command, checked after a crash, and a\n");
+    kprint("          full-screen text editor.\n");
     kprint("Developed by Nicholas Totev, with a friendly dose of Anthropic's Claude.\n");
 }
 
@@ -216,6 +218,7 @@ static const struct command commands[] = {
     { "mem",    "show the memory map from GRUB",     cmd_mem    },
     { "list",   "list [folder]: show the files and folders here", cmd_fs_list},
     { "read",   "read <file>: print a file out", cmd_fs_show},
+    { "edit",   "edit <file>: open the text editor (Ctrl+S save, Ctrl+Q quit)", cmd_edit},
     { "author", "author <filename> <text>: write a new text file", cmd_fs_write},
     { "addon", "addon <file> <text>: add a line to the text file", cmd_fs_append},
     { "delete", "delete <file>: delete a file permanently", cmd_fs_delete},

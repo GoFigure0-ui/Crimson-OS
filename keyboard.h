@@ -13,24 +13,32 @@ char kbd_getchar(void);        /* sleeps until a key is typed, then returns it *
    Safe to call from an interrupt handler. */
 void kbd_push(char c);
 
-/* Codes for the scroll keys. They travel through the same buffer as typed
-   characters but are handled inside kbd_getchar, never returned. */
-#define KEY_PAGE_UP   ((char)0x11)
-#define KEY_PAGE_DOWN ((char)0x12)
-#define KEY_LINE_UP   ((char)0x13)
-#define KEY_LINE_DOWN ((char)0x14)
+/* Special keys travel through the same buffer as typed characters, as
+   codes from 0x80 up (no typed character uses those), so they never clash
+   with the Ctrl+letter codes 1-26 (Ctrl+A = 1 ... Ctrl+Z = 26).
+   Esc arrives as 0x1B, Tab as '\t', Enter as '\n', Backspace as '\b'. */
+#define KEY_ESC       ((char)0x1B)
+#define KEY_CTRL(c)   ((char)((c) & 0x1F))     /* e.g. KEY_CTRL('s') */
 
-/* The Up and Down arrows (without Shift). kbd_getchar does return these:
-   the shell uses them to step through command history. */
-#define KEY_UP        ((char)0x15)
-#define KEY_DOWN      ((char)0x16)
+/* Scroll keys: kbd_getchar handles these itself (they scroll the console)
+   and never returns them; kbd_getkey does return them. */
+#define KEY_PAGE_UP   ((char)0x80)
+#define KEY_PAGE_DOWN ((char)0x81)
+#define KEY_LINE_UP   ((char)0x82)   /* Shift+Up */
+#define KEY_LINE_DOWN ((char)0x83)   /* Shift+Down */
 
-/* Line editing keys, also returned by kbd_getchar. (0x1B is left alone: it's
-   Esc.) Tab arrives as an ordinary '\t'. */
-#define KEY_LEFT      ((char)0x17)
-#define KEY_RIGHT     ((char)0x18)
-#define KEY_HOME      ((char)0x19)
-#define KEY_END       ((char)0x1A)
-#define KEY_DELETE    ((char)0x1C)
+/* Arrows and editing keys, returned by both. */
+#define KEY_UP        ((char)0x84)
+#define KEY_DOWN      ((char)0x85)
+#define KEY_LEFT      ((char)0x86)
+#define KEY_RIGHT     ((char)0x87)
+#define KEY_HOME      ((char)0x88)
+#define KEY_END       ((char)0x89)
+#define KEY_DELETE    ((char)0x8A)
+
+/* Like kbd_getchar, but returns every key, including the scroll keys
+   (for full-screen programs like the editor). */
+char kbd_getkey(void);
+bool kbd_key_waiting(void);    /* a key is in the buffer (doesn't take it) */
 
 #endif

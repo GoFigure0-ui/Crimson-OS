@@ -32,6 +32,7 @@
 #define RT_OUT_CLASS_IFACE 0x21
 
 #define MOD_SHIFT 0x22                  /* left or right Shift */
+#define MOD_CTRL  0x11                  /* left or right Ctrl */
 
 /* Usage codes we treat specially */
 #define U_ENTER     0x28
@@ -61,8 +62,8 @@ static volatile size_t keyboard_count = 0;
 static bool polling = false;
 
 /* Usage codes 0x1E-0x38 (top row and punctuation), US layout */
-static const char row_plain[] = "1234567890\n\0\b\t -=[]\\\0;'`,./";
-static const char row_shift[] = "!@#$%^&*()\n\0\b\t _+{}|\0:\"~<>?";
+static const char row_plain[] = "1234567890\n\x1b\b\t -=[]\\\0;'`,./";
+static const char row_shift[] = "!@#$%^&*()\n\x1b\b\t _+{}|\0:\"~<>?";
 /* Keypad 0x54-0x63 */
 static const char keypad[] = "/*-+\n1234567890.";
 
@@ -70,7 +71,7 @@ static char usage_to_char(uint8_t u, bool shift) {
     if (u >= 0x04 && u <= 0x1D) return (char)((shift ? 'A' : 'a') + (u - 0x04));
     if (u >= 0x1E && u <= 0x38) return (shift ? row_shift : row_plain)[u - 0x1E];
     if (u >= 0x54 && u <= 0x63) return keypad[u - 0x54];
-    return 0;   /* Esc, F-keys, Ctrl, ...: ignored, like the PS/2 driver */
+    return 0;   /* F-keys and the like: ignored, like the PS/2 driver */
 }
 
 static void press(uint8_t usage, uint8_t mods) {
@@ -88,6 +89,7 @@ static void press(uint8_t usage, uint8_t mods) {
         default: break;
     }
     char c = usage_to_char(usage, shift);
+    if ((mods & MOD_CTRL) && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = KEY_CTRL(c);
     if (c) kbd_push(c);
 }
 

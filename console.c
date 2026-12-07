@@ -211,3 +211,75 @@ void kprint_dec(uint32_t n) {
     do { buf[i++] = (char)('0' + n % 10); n /= 10; } while (n);
     while (i--) kputc(buf[i]);
 }
+
+/* ---------- Full-screen mode ----------
+   For programs like the editor that draw the whole screen themselves.
+   They build each frame with console_cell() and show it with
+   console_present(), which only touches the rows that changed: on the
+   screen directly, and over serial as terminal escape codes (move to the
+   row, print it), so a terminal shows the same picture.
+   The scrollback history isn't touched, so leaving puts it all back. */
+static uint16_t frame[H][W];        /* what the program wants */
+static uint16_t shown[H][W];        /* what's on the screen now */
+static bool fullscreen = false;
+
+static void serial_puts(const char *s) { while (*s) serial_putc(*s++); }
+
+static void serial_goto(size_t row, size_t column) {
+    char seq[16];
+    size_t n = 0;
+    seq[n++] = 0x1B; seq[n++] = '[';
+    size_t r = row + 1, c = column + 1;
+    if (r >= 10) seq[n++] = (char)('0' + r / 10);
+    seq[n++] = (char)('0' + r % 10);
+    seq[n++] = ';';
+    if (c >= 10) seq[n++] = (char)('0' + c / 10);
+    seq[n++] = (char)('0' + c % 10);
+    seq[n++] = 'H';
+    seq[n] = '\0';
+    serial_puts(seq);
+}
+
+void console_fullscreen_begin(void) {
+    fullscreen = true;
+    for (size_t r = 0; r < H; r++)
+        for (size_t x = 0; x < W; x++) { frame[r][x] = cell(' ', 0x07); shown[r][x] = 0; }  /* 0: redraw all */
+    serial_puts("\x1b[2J");        /* clear the terminal */
+}
+
+void console_cell(size_t column, size_t row, char c, uint8_t attr) {
+    if (column < W && row < H) frame[row][column] = cell(c, attr);
+}
+
+void console_present(size_t cursor_column, size_t cursor_row) {
+    for (size_t r = 0; r < H; r++) {
+        bool changed = false;
+        for (size_t x = 0; x < W; x++) if (frame[r][x] != shown[r][x]) { changed = true; break; }
+        if (!changed) continue;
+        serial_goto(r, 0);
+        uint8_t attr = 0;                   /* the terminal is in plain mode here */
+        for (size_t x = 0; x < W; x++) {
+            uint16_t v = frame[r][x];
+            vga[r * W + x] = v;
+            shown[r][x] = v;
+            /* Light-on-dark text plainly; anything with a background colour
+               (the bars) in reverse video. */
+            uint8_t a = (v >> 12) ? 7 : 0;
+            if (a != attr) { serial_puts(a ? "\x1b[7m" : "\x1b[0m"); attr = a; }
+            if (r == H - 1 && x == W - 1) break;   /* the last cell would scroll some terminals */
+            serial_putc((char)(v & 0xFF));
+        }
+        if (attr) serial_puts("\x1b[0m");
+    }
+    uint16_t pos = (uint16_t)(cursor_row * W + cursor_column);
+    outb(0x3D4, 0x0F); outb(0x3D5, (uint8_t)(pos & 0xFF));
+    outb(0x3D4, 0x0E); outb(0x3D5, (uint8_t)(pos >> 8));
+    serial_goto(cursor_row, cursor_column);
+}
+
+void console_fullscreen_end(void) {
+    fullscreen = false;
+    serial_puts("\x1b[0m\x1b[2J\x1b[H");
+    view_offset = 0;
+    redraw();                       /* the normal console, from its history */
+}

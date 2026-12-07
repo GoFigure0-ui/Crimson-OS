@@ -19,7 +19,9 @@ typedef size_t (*line_completer)(const char *before, const char *word, const cha
      Left/Right, Home/End   move the cursor; typing inserts at it
      Backspace / Delete     remove the character before / under the cursor
      Up/Down                bring back earlier commands
-     Tab                    complete the word, or list the choices */
+     Tab                    complete the word, or list the choices
+     Ctrl+A / Ctrl+E        start / end of the line
+     Ctrl+C                 cancel the line */
 void line_read(const char *prompt, char *buf, size_t max, line_completer complete);
 
 /* ---------- History ----------

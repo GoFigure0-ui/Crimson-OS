@@ -202,8 +202,15 @@ void line_read(const char *prompt, char *buf, size_t max, line_completer complet
             case KEY_DELETE: delete_here(&l);        break;
             case KEY_LEFT:   if (l.pos > 0) move_to(&l, l.pos - 1);     break;
             case KEY_RIGHT:  if (l.pos < l.len) move_to(&l, l.pos + 1); break;
-            case KEY_HOME:   move_to(&l, 0);         break;
-            case KEY_END:    move_to(&l, l.len);     break;
+            case KEY_HOME:
+            case KEY_CTRL('a'): move_to(&l, 0);      break;
+            case KEY_END:
+            case KEY_CTRL('e'): move_to(&l, l.len);  break;
+            case KEY_CTRL('c'):                      /* give up on this line */
+                move_to(&l, l.len);
+                kprint("^C\n");
+                buf[0] = '\0';
+                return;
             case '\t':       complete(&l, completer); break;
             case KEY_UP:
                 if (browsing < kept) {

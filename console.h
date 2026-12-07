@@ -22,6 +22,16 @@ void console_cursor_left(void);         /* cursor back one place, without erasin
    Any new output jumps back to the bottom automatically. */
 void console_scroll(int lines);
 
+/* Full-screen mode, for programs that draw the whole screen (the editor).
+   Between begin and end, build a frame with console_cell() and show it
+   with console_present(); normal output (kprint) shouldn't be used.
+   console_fullscreen_end() brings back the normal console as it was. */
+#include <stddef.h>
+void console_fullscreen_begin(void);
+void console_cell(size_t column, size_t row, char c, uint8_t attr);
+void console_present(size_t cursor_column, size_t cursor_row);
+void console_fullscreen_end(void);
+
 /* The serial port (COM1), for typing into MyOS from another machine or a
    terminal. console_init() checks whether the port exists. */
 #include <stdbool.h>
