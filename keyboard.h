@@ -25,4 +25,12 @@ void kbd_push(char c);
 #define KEY_UP        ((char)0x15)
 #define KEY_DOWN      ((char)0x16)
 
+/* Line editing keys, also returned by kbd_getchar. (0x1B is left alone: it's
+   Esc.) Tab arrives as an ordinary '\t'. */
+#define KEY_LEFT      ((char)0x17)
+#define KEY_RIGHT     ((char)0x18)
+#define KEY_HOME      ((char)0x19)
+#define KEY_END       ((char)0x1A)
+#define KEY_DELETE    ((char)0x1C)
+
 #endif

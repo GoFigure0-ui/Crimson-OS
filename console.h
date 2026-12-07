@@ -16,6 +16,7 @@ void kprint(const char *s);
 void kprint_hex(uint32_t n);            /* prints like 0x0000002A */
 void kprint_hex64(uint64_t n);          /* prints like 0x000000000000002A */
 void kprint_dec(uint32_t n);            /* prints like 42 */
+void console_cursor_left(void);         /* cursor back one place, without erasing */
 
 /* Moves the view back (positive) or forward (negative) through history.
    Any new output jumps back to the bottom automatically. */

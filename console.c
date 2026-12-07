@@ -176,6 +176,17 @@ void kputc(char c) {
     else                serial_putc(c);
 }
 
+/* Moves the cursor one place left without erasing anything, going up to the
+   end of the line above if needed (for editing a line that has wrapped).
+   On a serial terminal, a bare backspace does the same. */
+void console_cursor_left(void) {
+    snap_to_bottom();
+    if (col > 0) col--;
+    else if (cur > top) { cur--; col = W - 1; }
+    update_cursor();
+    serial_putc('\b');
+}
+
 void kprint(const char *s) {
     for (; *s; s++) kputc(*s);
 }

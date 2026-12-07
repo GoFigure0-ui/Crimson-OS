@@ -17,72 +17,9 @@
 #include "timer.h"
 #include "string.h"
 #include "io.h"
-
-#define LINE_MAX 128
-
-/* ---------- Command history ----------
-   The last HISTORY_MAX commands, in a ring: `history_next` is where the
-   next one goes, so the newest is just before it. Up and Down step
-   through them while typing a line. */
-#define HISTORY_MAX 16
-
-static char history[HISTORY_MAX][LINE_MAX];
-static size_t history_count = 0;   /* how many are stored (up to HISTORY_MAX) */
-static size_t history_next = 0;
-
-/* The command `back` steps back from the newest (1 = newest). */
-static const char *history_entry(size_t back) {
-    return history[(history_next + HISTORY_MAX - back) % HISTORY_MAX];
-}
-
-static void history_add(const char *line) {
-    if (line[0] == '\0') return;                                      /* empty */
-    if (history_count > 0 && strcmp(history_entry(1), line) == 0) return;  /* same as last */
-    size_t n = strlen(line);
-    memcpy(history[history_next], line, n + 1);
-    history_next = (history_next + 1) % HISTORY_MAX;
-    if (history_count < HISTORY_MAX) history_count++;
-}
-
-/* Erases what's been typed on screen and puts `text` there instead. */
-static void replace_line(char *buf, size_t *len, const char *text, size_t max) {
-    while (*len > 0) { kputc('\b'); (*len)--; }
-    for (size_t i = 0; text[i] && *len < max - 1; i++) {
-        buf[(*len)++] = text[i];
-        kputc(text[i]);
-    }
-}
-
-/* ---------- Line input ---------- */
-static void read_line(char *buf, size_t max) {
-    size_t len = 0;
-    size_t browsing = 0;        /* 0 = the line being typed; n = n commands back */
-    char draft[LINE_MAX];       /* what was typed before pressing Up, for coming back */
-    for (;;) {
-        char c = kbd_getchar();
-        if (c == '\n') {
-            kputc('\n');
-            buf[len] = '\0';
-            return;
-        } else if (c == '\b') {
-            if (len > 0) { len--; kputc('\b'); }
-        } else if (c == KEY_UP) {
-            if (browsing < history_count) {
-                if (browsing == 0) { memcpy(draft, buf, len); draft[len] = '\0'; }
-                browsing++;
-                replace_line(buf, &len, history_entry(browsing), max);
-            }
-        } else if (c == KEY_DOWN) {
-            if (browsing > 0) {
-                browsing--;
-                replace_line(buf, &len, browsing ? history_entry(browsing) : draft, max);
-            }
-        } else if (c >= ' ' && c <= '~' && len < max - 1) {   /* leave room for the '\0' */
-            buf[len++] = c;
-            kputc(c);
-        }
-    }
-}
+#include "lineedit.h"
+#include "ramfs.h"
+#include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
 static const char *skip_spaces(const char *s) {
@@ -117,17 +54,19 @@ static void cmd_help(const char *args);
 
 static void cmd_history(const char *args) {
     (void)args;
-    if (history_count == 0) { kprint("(no commands yet)\n"); return; }
-    /* Oldest first, numbered, like most shells. */
-    for (size_t back = history_count; back >= 1; back--) {
-        size_t n = history_count - back + 1;
-        kprint(n < 10 ? "   " : "  ");
+    if (history_newest() == 0) { kprint("(no commands yet)\n"); return; }
+    /* Oldest first. The numbers stay the same all session: 'rerun 12'
+       always means command 12. */
+    for (size_t n = history_oldest(); n <= history_newest(); n++) {
+        for (size_t w = n; w < 10000; w *= 10) kputc(' ');
         kprint_dec((uint32_t)n);
         kprint("  ");
-        kprint(history_entry(back));
+        kprint(history_get(n));
         kputc('\n');
     }
 }
+
+static void cmd_rerun(const char *args);
 
 static void cmd_clear(const char *args) {
     (void)args;
@@ -232,7 +171,8 @@ static const struct command commands[] = {
 	{ "BASE COMMANDS", NULL, NULL},
     { "help",   "list commands",                     cmd_help   },
     { "clear",  "clear the screen",                  cmd_clear  },
-    { "history", "recent commands (Up/Down arrows bring them back)", cmd_history },
+    { "history", "recent commands, numbered (Up/Down arrows bring them back)", cmd_history },
+    { "rerun",  "rerun <number or name>: run a past command or a preset", cmd_rerun },
     { "echo",   "echo <text>: print the text back",  cmd_echo   },
     { "uptime", "time since boot",                   cmd_uptime },
     { "sleep",  "sleep <seconds>: wait, using the timer", cmd_sleep },
@@ -283,7 +223,7 @@ static void cmd_help(const char *args) {
 }
 
 /* ---------- Main loop ---------- */
-static void run_line(char *line) {
+static void run_line(const char *line) {
     const char *p = skip_spaces(line);
     if (*p == '\0') return;  /* empty line */
 
@@ -306,12 +246,328 @@ static void run_line(char *line) {
     kprint("   (type 'help' for a list)\n");
 }
 
+/* ---------- Presets for rerun ----------
+   Kept in an ordinary file called "presets", one per line:
+       name command...
+   so 'save' keeps them on disk with the other files, and 'read presets'
+   shows them. */
+#define PRESET_FILE     "presets"
+#define PRESET_NAME_MAX 24
+#define MAX_PRESETS     32
+
+/* Calls fn for each line of the presets file, with the name and command
+   split apart (not '\0'-terminated; lengths given). Stops early if fn
+   returns false. */
+typedef bool (*preset_fn)(const char *name, size_t name_len,
+                          const char *cmd, size_t cmd_len, void *ctx);
+
+static void preset_each(preset_fn fn, void *ctx) {
+    const struct fs_file *f = fs_find(PRESET_FILE);
+    if (!f) return;
+    size_t i = 0;
+    while (i < f->size) {
+        size_t end = i;
+        while (end < f->size && f->data[end] != '\n') end++;
+        size_t a = i;
+        while (a < end && f->data[a] == ' ') a++;
+        size_t b = a;
+        while (b < end && f->data[b] != ' ') b++;
+        size_t c = b;
+        while (c < end && f->data[c] == ' ') c++;
+        if (b > a && !fn(f->data + a, b - a, f->data + c, end - c, ctx)) return;
+        i = end + 1;
+    }
+}
+
+static bool same_name(const char *name, size_t len, const char *wanted) {
+    return strlen(wanted) == len && strncmp(name, wanted, len) == 0;
+}
+
+struct preset_lookup { const char *name; char *out; bool found; };
+
+static bool lookup_one(const char *name, size_t nl, const char *cmd, size_t cl, void *ctx) {
+    struct preset_lookup *q = ctx;
+    if (!same_name(name, nl, q->name)) return true;
+    if (cl >= LINE_MAX) cl = LINE_MAX - 1;
+    memcpy(q->out, cmd, cl);
+    q->out[cl] = '\0';
+    q->found = true;
+    return false;
+}
+
+/* Copies the preset's command into out (LINE_MAX bytes). */
+static bool preset_get(const char *name, char *out) {
+    struct preset_lookup q = { name, out, false };
+    preset_each(lookup_one, &q);
+    return q.found;
+}
+
+/* Builds the new file contents: every line except `name`'s. */
+struct preset_rebuild { const char *skip; char *buf; size_t len; bool skipped; };
+
+static bool keep_one(const char *name, size_t nl, const char *cmd, size_t cl, void *ctx) {
+    struct preset_rebuild *r = ctx;
+    if (same_name(name, nl, r->skip)) { r->skipped = true; return true; }
+    if (r->len + nl + 1 + cl + 1 > FS_FILE_MAX) return true;   /* can't happen: it fitted before */
+    memcpy(r->buf + r->len, name, nl); r->len += nl;
+    r->buf[r->len++] = ' ';
+    memcpy(r->buf + r->len, cmd, cl);  r->len += cl;
+    r->buf[r->len++] = '\n';
+    return true;
+}
+
+static void print_fs_error(enum fs_result r) {
+    kprint("Error: ");
+    kprint(fs_error_string(r));
+    kputc('\n');
+}
+
+/* Adds or replaces a preset. */
+static bool preset_set(const char *name, const char *cmd) {
+    static char buf[FS_FILE_MAX];
+    struct preset_rebuild r = { name, buf, 0, false };
+    preset_each(keep_one, &r);
+    size_t nl = strlen(name), cl = strlen(cmd);
+    if (r.len + nl + 1 + cl + 1 > FS_FILE_MAX) {
+        kprint("The presets file is full (it holds ");
+        kprint_dec(FS_FILE_MAX);
+        kprint(" bytes). Delete a preset first.\n");
+        return false;
+    }
+    memcpy(buf + r.len, name, nl); r.len += nl;
+    buf[r.len++] = ' ';
+    memcpy(buf + r.len, cmd, cl);  r.len += cl;
+    buf[r.len++] = '\n';
+    enum fs_result e = fs_write(PRESET_FILE, buf, r.len);
+    if (e != FS_OK) { print_fs_error(e); return false; }
+    return true;
+}
+
+static bool preset_delete(const char *name) {
+    static char buf[FS_FILE_MAX];
+    struct preset_rebuild r = { name, buf, 0, false };
+    preset_each(keep_one, &r);
+    if (!r.skipped) return false;
+    if (r.len == 0) fs_delete(PRESET_FILE);
+    else fs_write(PRESET_FILE, buf, r.len);
+    return true;
+}
+
+/* Preset names, for listing and Tab completion. */
+static char preset_names[MAX_PRESETS][PRESET_NAME_MAX];
+struct preset_list { size_t count; };
+
+static bool list_one(const char *name, size_t nl, const char *cmd, size_t cl, void *ctx) {
+    (void)cmd; (void)cl;
+    struct preset_list *pl = ctx;
+    if (pl->count >= MAX_PRESETS) return false;
+    if (nl >= PRESET_NAME_MAX) nl = PRESET_NAME_MAX - 1;
+    memcpy(preset_names[pl->count], name, nl);
+    preset_names[pl->count][nl] = '\0';
+    pl->count++;
+    return true;
+}
+
+static size_t preset_load_names(void) {
+    struct preset_list pl = { 0 };
+    preset_each(list_one, &pl);
+    return pl.count;
+}
+
+static bool print_preset(const char *name, size_t nl, const char *cmd, size_t cl, void *ctx) {
+    size_t *count = ctx;
+    kprint("  ");
+    for (size_t i = 0; i < nl; i++) kputc(name[i]);
+    for (size_t i = nl; i < 14; i++) kputc(' ');
+    kputc(' ');
+    for (size_t i = 0; i < cl; i++) kputc(cmd[i]);
+    kputc('\n');
+    (*count)++;
+    return true;
+}
+
+/* A preset name: starts with a letter; letters, digits, '-' and '_'. */
+static bool valid_preset_name(const char *s) {
+    size_t n = strlen(s);
+    if (n == 0 || n >= PRESET_NAME_MAX) return false;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return strcmp(s, "set") != 0 && strcmp(s, "delete") != 0;
+}
+
+/* ---------- rerun ---------- */
+static const char *current_line = "";   /* the line being run right now */
+static int rerun_depth = 0;             /* presets may use rerun themselves */
+#define RERUN_DEPTH_MAX 4
+
+/* Copies the first word of s into out (size max); returns what follows it. */
+static const char *take_word(const char *s, char *out, size_t max) {
+    s = skip_spaces(s);
+    size_t n = 0;
+    while (s[n] && s[n] != ' ') n++;
+    size_t k = n < max - 1 ? n : max - 1;
+    memcpy(out, s, k);
+    out[k] = '\0';
+    return skip_spaces(s + n);
+}
+
+static void rerun_usage(void) {
+    kprint("  rerun <number>              run that command again (see 'history')\n");
+    kprint("  rerun <name>                run a preset\n");
+    kprint("  rerun set <name> <command>  make a preset\n");
+    kprint("  rerun set <name>            make a preset from the last command\n");
+    kprint("  rerun delete <name>         delete a preset\n");
+}
+
+static void cmd_rerun(const char *args) {
+    char word[LINE_MAX];
+    const char *rest = take_word(args, word, sizeof(word));
+
+    if (word[0] == '\0') {
+        rerun_usage();
+        size_t count = 0;
+        kprint("Presets:\n");
+        preset_each(print_preset, &count);
+        if (count == 0) kprint("  (none yet)\n");
+        else kprint("They're kept in the file 'presets'; type 'save' to keep them after a restart.\n");
+        return;
+    }
+
+    if (strcmp(word, "set") == 0) {
+        char name[LINE_MAX];
+        const char *cmd = take_word(rest, name, sizeof(name));
+        if (!valid_preset_name(name)) {
+            kprint("A preset name starts with a letter and has only letters, digits, - and _\n");
+            kprint("(up to 23 of them). 'set' and 'delete' can't be names.\n");
+            return;
+        }
+        if (*cmd == '\0') {
+            /* No command given: use the one before this one. */
+            size_t n = history_newest();
+            if (n > 0 && strcmp(history_get(n), current_line) == 0) n--;
+            const char *prev = history_get(n);
+            if (!prev) { kprint("There's no earlier command to use.\n"); return; }
+            cmd = prev;
+        }
+        if (strlen(cmd) >= LINE_MAX) { kprint("That command is too long.\n"); return; }
+        char copy[LINE_MAX];
+        memcpy(copy, cmd, strlen(cmd) + 1);
+        if (preset_set(name, copy)) {
+            kprint("Preset '"); kprint(name); kprint("' = "); kprint(copy); kputc('\n');
+            kprint("(Type 'save' to keep it after a restart.)\n");
+        }
+        return;
+    }
+
+    if (strcmp(word, "delete") == 0) {
+        char name[LINE_MAX];
+        take_word(rest, name, sizeof(name));
+        if (name[0] == '\0') { kprint("usage: rerun delete <name>\n"); return; }
+        if (preset_delete(name)) { kprint("Deleted preset '"); kprint(name); kprint("'.\n"); }
+        else { kprint("No preset called '"); kprint(name); kprint("'.\n"); }
+        return;
+    }
+
+    /* A number from 'history', or a preset name. */
+    char cmd[LINE_MAX];
+    int32_t number = parse_uint(word);
+    if (number >= 0) {
+        const char *h = history_get((size_t)number);
+        if (!h) {
+            kprint("Command "); kprint(word);
+            if (history_newest() == 0 || (size_t)number > history_newest())
+                kprint(" hasn't happened yet.");
+            else
+                kprint(" is too old: only the last 32 are kept.");
+            kprint(" (Type 'history' to see them.)\n");
+            return;
+        }
+        memcpy(cmd, h, strlen(h) + 1);
+    } else if (!preset_get(word, cmd)) {
+        kprint("No preset called '"); kprint(word);
+        kprint("'. (Type 'rerun' to list them.)\n");
+        return;
+    }
+
+    if (rerun_depth >= RERUN_DEPTH_MAX) {
+        kprint("Stopped: too many reruns inside each other (does a preset run itself?)\n");
+        return;
+    }
+    kprint("-> "); kprint(cmd); kputc('\n');
+    rerun_depth++;
+    run_line(cmd);
+    rerun_depth--;
+}
+
+/* ---------- Tab completion ---------- */
+static size_t complete_commands(const char **out, size_t max) {
+    size_t n = 0;
+    for (size_t i = 0; i < NUM_COMMANDS && n < max; i++)
+        if (commands[i].run) out[n++] = commands[i].name;
+    return n;
+}
+
+static size_t complete_files(const char **out, size_t max) {
+    size_t n = 0;
+    for (size_t i = 0; i < FS_MAX_FILES && n < max; i++) {
+        const struct fs_file *f = fs_slot(i);
+        if (f) out[n++] = f->name;
+    }
+    return n;
+}
+
+static size_t complete_presets(const char **out, size_t max) {
+    size_t count = preset_load_names(), n = 0;
+    for (size_t i = 0; i < count && n < max; i++) out[n++] = preset_names[i];
+    return n;
+}
+
+/* What can go after `before`: a command name first, then file names, except
+   after 'rerun', where preset names (and what follows 'rerun set <name>':
+   another command) fit. */
+static size_t shell_complete(const char *before, const char **out, size_t max) {
+    char words[3][LINE_MAX];
+    const char *p = skip_spaces(before);
+    size_t count = 0;
+    while (*p && count < 3) { p = take_word(p, words[count], LINE_MAX); count++; }
+    if (count == 0) return complete_commands(out, max);
+
+    if (strcmp(words[0], "rerun") == 0) {
+        if (count == 1) {
+            size_t n = complete_presets(out, max);
+            if (n < max) out[n++] = "set";
+            if (n < max) out[n++] = "delete";
+            return n;
+        }
+        if (count == 2 && strcmp(words[1], "delete") == 0) return complete_presets(out, max);
+        if (count == 2 && strcmp(words[1], "set") == 0) return 0;   /* a new name */
+        if (strcmp(words[1], "set") == 0) {
+            /* After "rerun set <name> " comes an ordinary command line. */
+            const char *q = skip_spaces(before);
+            for (int w = 0; w < 3; w++) {
+                while (*q && *q != ' ') q++;
+                q = skip_spaces(q);
+            }
+            return shell_complete(q, out, max);
+        }
+        return 0;
+    }
+    return complete_files(out, max);
+}
+
 void shell_run(void) {
     char line[LINE_MAX];
     for (;;) {
-        kprint("> ");
-        read_line(line, sizeof(line));
+        line_read("> ", line, sizeof(line), shell_complete);
+        /* Drop trailing spaces (Tab leaves one), so history stays tidy. */
+        for (size_t n = strlen(line); n > 0 && line[n - 1] == ' '; n--) line[n - 1] = '\0';
         history_add(line);
+        current_line = line;
         run_line(line);
     }
 }

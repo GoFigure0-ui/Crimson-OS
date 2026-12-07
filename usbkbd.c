@@ -36,8 +36,13 @@
 /* Usage codes we treat specially */
 #define U_ENTER     0x28
 #define U_BACKSPACE 0x2A
+#define U_HOME      0x4A
 #define U_PAGE_UP   0x4B
+#define U_DELETE    0x4C
+#define U_END       0x4D
 #define U_PAGE_DOWN 0x4E
+#define U_RIGHT     0x4F
+#define U_LEFT      0x50
 #define U_DOWN      0x51
 #define U_UP        0x52
 #define U_KP_ENTER  0x58
@@ -56,8 +61,8 @@ static volatile size_t keyboard_count = 0;
 static bool polling = false;
 
 /* Usage codes 0x1E-0x38 (top row and punctuation), US layout */
-static const char row_plain[] = "1234567890\n\0\b\0 -=[]\\\0;'`,./";
-static const char row_shift[] = "!@#$%^&*()\n\0\b\0 _+{}|\0:\"~<>?";
+static const char row_plain[] = "1234567890\n\0\b\t -=[]\\\0;'`,./";
+static const char row_shift[] = "!@#$%^&*()\n\0\b\t _+{}|\0:\"~<>?";
 /* Keypad 0x54-0x63 */
 static const char keypad[] = "/*-+\n1234567890.";
 
@@ -65,7 +70,7 @@ static char usage_to_char(uint8_t u, bool shift) {
     if (u >= 0x04 && u <= 0x1D) return (char)((shift ? 'A' : 'a') + (u - 0x04));
     if (u >= 0x1E && u <= 0x38) return (shift ? row_shift : row_plain)[u - 0x1E];
     if (u >= 0x54 && u <= 0x63) return keypad[u - 0x54];
-    return 0;   /* Esc, Tab, F-keys, Ctrl, ...: ignored, like the PS/2 driver */
+    return 0;   /* Esc, F-keys, Ctrl, ...: ignored, like the PS/2 driver */
 }
 
 static void press(uint8_t usage, uint8_t mods) {
@@ -75,6 +80,11 @@ static void press(uint8_t usage, uint8_t mods) {
         case U_PAGE_DOWN: kbd_push(KEY_PAGE_DOWN); return;
         case U_UP:        kbd_push(shift ? KEY_LINE_UP : KEY_UP);     return;
         case U_DOWN:      kbd_push(shift ? KEY_LINE_DOWN : KEY_DOWN); return;
+        case U_LEFT:      kbd_push(KEY_LEFT);   return;
+        case U_RIGHT:     kbd_push(KEY_RIGHT);  return;
+        case U_HOME:      kbd_push(KEY_HOME);   return;
+        case U_END:       kbd_push(KEY_END);    return;
+        case U_DELETE:    kbd_push(KEY_DELETE); return;
         default: break;
     }
     char c = usage_to_char(usage, shift);

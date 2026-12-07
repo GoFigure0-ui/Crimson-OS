@@ -22,19 +22,24 @@
 #define SC_EXT_DOWN      0x50
 #define SC_EXT_PAGE_UP   0x49
 #define SC_EXT_PAGE_DOWN 0x51
+#define SC_EXT_LEFT      0x4B
+#define SC_EXT_RIGHT     0x4D
+#define SC_EXT_HOME      0x47
+#define SC_EXT_END       0x4F
+#define SC_EXT_DELETE    0x53
 
 
 /* Scancode set 1 -> US layout. 0 = no printable character. */
 static const char keymap[58] = {
     0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
-    0,   'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
+    '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
     0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
     0,   '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
     '*', 0,   ' '
 };
 static const char keymap_shift[58] = {
     0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
-    0,   'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
+    '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
     0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
     0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
     '*', 0,   ' '
@@ -69,7 +74,12 @@ static void keyboard_irq(struct registers *regs) {
             case SC_EXT_PAGE_DOWN: kbd_push(KEY_PAGE_DOWN); break;
             case SC_EXT_UP:        kbd_push(shift ? KEY_LINE_UP : KEY_UP);     break;
             case SC_EXT_DOWN:      kbd_push(shift ? KEY_LINE_DOWN : KEY_DOWN); break;
-            default: break;      /* other arrows etc.: ignored for now */
+            case SC_EXT_LEFT:      kbd_push(KEY_LEFT);   break;
+            case SC_EXT_RIGHT:     kbd_push(KEY_RIGHT);  break;
+            case SC_EXT_HOME:      kbd_push(KEY_HOME);   break;
+            case SC_EXT_END:       kbd_push(KEY_END);    break;
+            case SC_EXT_DELETE:    kbd_push(KEY_DELETE); break;
+            default: break;      /* other extended keys: ignored */
         }
         return;
     }
@@ -99,25 +109,47 @@ bool keyboard_init(void) {
 /* ---------- Typing over the serial port (COM1, IRQ 4) ----------
    Characters from a terminal go into the same buffer as key presses, so
    the shell can't tell them apart. Terminals send Enter as '\r' and
-   Backspace as 0x7F, and arrow keys as "ESC [ A" (Up), "ESC [ B" (Down)
-   etc. Up and Down are passed on; other escape sequences are skipped. */
+   Backspace as 0x7F, and special keys as "escape sequences":
+     ESC [ A  Up       ESC [ C  Right     ESC [ H  Home     ESC [ 3 ~  Delete
+     ESC [ B  Down     ESC [ D  Left      ESC [ F  End      ESC [ 1 ~ / 4 ~  Home / End
+   Those are translated; other escape sequences are skipped. */
 #define SERIAL_IRQ 4
 
 static void serial_irq(struct registers *regs) {
     (void)regs;
-    static int escape = 0;   /* 2 = just saw ESC, 1 = saw "ESC [" */
+    static int escape = 0;   /* 2 = just saw ESC, 1 = saw "ESC [", 3 = saw "ESC [ <digit>" */
+    static char digit = 0;
     while (serial_has_char()) {
         char c = serial_read_char();
         if (escape == 2) { escape = (c == '[') ? 1 : 0; continue; }
         if (escape == 1) {
             escape = 0;
-            if (c == 'A') kbd_push(KEY_UP);
-            else if (c == 'B') kbd_push(KEY_DOWN);
+            switch (c) {
+                case 'A': kbd_push(KEY_UP);    break;
+                case 'B': kbd_push(KEY_DOWN);  break;
+                case 'C': kbd_push(KEY_RIGHT); break;
+                case 'D': kbd_push(KEY_LEFT);  break;
+                case 'H': kbd_push(KEY_HOME);  break;
+                case 'F': kbd_push(KEY_END);   break;
+                default:
+                    if (c >= '0' && c <= '9') { digit = c; escape = 3; }
+                    break;
+            }
+            continue;
+        }
+        if (escape == 3) {
+            escape = 0;
+            if (c == '~') {
+                if (digit == '3') kbd_push(KEY_DELETE);
+                else if (digit == '1' || digit == '7') kbd_push(KEY_HOME);
+                else if (digit == '4' || digit == '8') kbd_push(KEY_END);
+            }
             continue;
         }
         if (c == 0x1B)                 escape = 2;
         else if (c == '\r')            kbd_push('\n');
         else if (c == 0x7F || c == '\b') kbd_push('\b');
+        else if (c == '\t')            kbd_push('\t');
         else if (c >= ' ' && c <= '~') kbd_push(c);
         /* anything else (including the '\n' some terminals send after '\r') is dropped */
     }
