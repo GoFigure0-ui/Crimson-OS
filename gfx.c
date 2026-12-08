@@ -105,28 +105,28 @@ static inline void put(uint8_t *p, uint32_t v) {
    Drawn straight onto the screen, on top of everything. The pixels under
    it are saved first, so moving it puts them back. Any drawing that
    touches the pointer takes it off, draws, and puts it back on top. */
-#define PTR_W 12
-#define PTR_H 19
-static const char *const arrow[PTR_H] = {     /* X = outline, # = fill */
-    "X...........",
-    "XX..........",
-    "X#X.........",
-    "X##X........",
-    "X###X.......",
-    "X####X......",
-    "X#####X.....",
-    "X######X....",
-    "X#######X...",
-    "X########X..",
-    "X#########X.",
-    "X######XXXXX",
-    "X###X##X....",
-    "X##XX##X....",
-    "X#X..X##X...",
-    "XX...X##X...",
-    "X.....X##X..",
-    "......X##X..",
-    ".......XX...",
+#define PTR_W 17
+#define PTR_H 17
+#define PTR_HOT_X 8                            /* the point that clicks: the centre */
+#define PTR_HOT_Y 8
+static const char *const arrow[PTR_H] = {     /* a crosshair. X = outline, # = fill */
+    ".......X#X.......",
+    ".......X#X.......",
+    ".......X#X.......",
+    ".......X#X.......",
+    ".......X#X.......",
+    ".......XXX.......",
+    ".................",
+    "XXXXXX.XXX.XXXXXX",
+    "#####X.X#X.X#####",
+    "XXXXXX.XXX.XXXXXX",
+    ".................",
+    ".......XXX.......",
+    ".......X#X.......",
+    ".......X#X.......",
+    ".......X#X.......",
+    ".......X#X.......",
+    ".......X#X.......",
 };
 static bool     ptr_visible = false, ptr_drawn = false;
 static int      ptr_x, ptr_y;
@@ -148,7 +148,7 @@ static void ptr_draw(void) {
     for (int r = 0; r < PTR_H; r++)
         for (int c = 0; c < PTR_W; c++) {
             int x = ptr_x + c, y = ptr_y + r;
-            if (arrow[r][c] == '.' || x >= (int)width || y >= (int)height) continue;
+            if (arrow[r][c] == '.' || x < 0 || y < 0 || x >= (int)width || y >= (int)height) continue;
             uint8_t *p = fb + (size_t)y * pitch + (size_t)x * bytes_pp;
             under[r * PTR_W + c] = get(p);
             put(p, arrow[r][c] == 'X' ? outline : fill);
@@ -161,7 +161,7 @@ static void ptr_erase(void) {
     for (int r = 0; r < PTR_H; r++)
         for (int c = 0; c < PTR_W; c++) {
             int x = ptr_x + c, y = ptr_y + r;
-            if (arrow[r][c] == '.' || x >= (int)width || y >= (int)height) continue;
+            if (arrow[r][c] == '.' || x < 0 || y < 0 || x >= (int)width || y >= (int)height) continue;
             put(fb + (size_t)y * pitch + (size_t)x * bytes_pp, under[r * PTR_W + c]);
         }
     ptr_drawn = false;
@@ -177,10 +177,10 @@ static bool ptr_off_over(int x, int y, int w, int h) {
 
 void gfx_pointer(bool visible, int x, int y) {
     if (!active) return;
-    if (ptr_drawn && visible && x == ptr_x && y == ptr_y) return;
+    if (ptr_drawn && visible && x - PTR_HOT_X == ptr_x && y - PTR_HOT_Y == ptr_y) return;
     ptr_erase();
     ptr_visible = visible;
-    ptr_x = x; ptr_y = y;
+    ptr_x = x - PTR_HOT_X; ptr_y = y - PTR_HOT_Y;   /* x,y is where the centre goes */
     if (visible) ptr_draw();
 }
 
