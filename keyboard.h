@@ -40,6 +40,10 @@ void kbd_push(char c);
    the editor asks whether to save. */
 #define KEY_CLOSE     ((char)0x8B)
 
+/* Not a real key either: the window changed size, so a full-screen
+   program should draw itself again. Others ignore it. */
+#define KEY_RESIZE    ((char)0x8C)
+
 /* Like kbd_getchar, but returns every key, including the scroll keys
    (for full-screen programs like the editor). */
 char kbd_getkey(void);

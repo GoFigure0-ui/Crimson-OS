@@ -29,6 +29,7 @@
 #include "pmm.h"
 #include "string.h"
 #include "heap.h"
+#include "keyboard.h"
 
 /* ---------- Serial ---------- */
 #define COM1 0x3F8
@@ -89,7 +90,7 @@ struct console {
 #define CONSOLE_PAGES ((sizeof(struct console) + PAGE_SIZE - 1) / PAGE_SIZE)
 
 static struct console main_con;
-static struct console *focus = &main_con;     /* where typed keys go */
+static struct console *focus = &main_con;     /* where typed keys go (NULL: nowhere) */
 
 /* Graphics, before the desktop: the main console drawn straight on screen. */
 static bool     graphics = false;
@@ -199,7 +200,7 @@ static void render(void) {
 /* From the timer, 100 times a second. */
 static void console_tick(void) {
     tick_count++;
-    if (!boot_log && tick_count % 50 == 0 && focus->cursor_pos < focus->W * focus->H) {   /* blink */
+    if (!boot_log && focus && tick_count % 50 == 0 && focus->cursor_pos < focus->W * focus->H) {   /* blink */
         blink_on = !blink_on;
         focus->changed = true;
         any_changed = true;
@@ -514,6 +515,7 @@ void console_fullscreen_end(void) {
    and threads read from their own. */
 void console_push_key(struct console *c, char k) {
     if (!c) c = focus;
+    if (!c) return;                        /* no window has the focus */
     uint64_t f = irq_save();
     uint32_t next = (c->khead + 1) % KEY_QUEUE;
     if (k && next != c->ktail) {           /* drop the key if the queue is full */
@@ -580,18 +582,43 @@ struct console *console_create(size_t cols, size_t rows) {
 void console_destroy(struct console *c) {
     if (!c || c == &main_con) return;
     uint64_t f = irq_save();
-    if (focus == c) focus = &main_con;
+    if (focus == c) focus = NULL;
     irq_restore(f);
     kfree(c->line_history);
     pmm_free_pages((uint32_t)(uintptr_t)c, (uint32_t)CONSOLE_PAGES);
 }
 
+/* A new size (e.g. the window was resized). The text keeps its line
+   breaks; the view jumps to the bottom. A full-screen program (the
+   editor) gets a KEY_RESIZE key, so it draws itself again at the new size. */
+void console_resize(struct console *c, size_t cols, size_t rows) {
+    if (cols > CONSOLE_MAX_COLS) cols = CONSOLE_MAX_COLS;
+    if (rows > CONSOLE_MAX_ROWS) rows = CONSOLE_MAX_ROWS;
+    if (cols < 1 || rows < 1) return;
+    BEGIN();
+    c->W = cols; c->H = rows;
+    if (c->col >= cols) c->col = cols - 1;
+    c->top = c->cur >= rows - 1 ? c->cur - (rows - 1) : 0;     /* the cursor's line at the bottom */
+    if (c->top < oldest_line(c)) c->top = oldest_line(c);
+    c->view_offset = 0;
+    c->cursor_pos = cols * rows;
+    if (c->fullscreen) {
+        for (size_t r = 0; r < rows; r++)
+            for (size_t x = 0; x < cols; x++) { c->frame[r][x] = cell(' ', 0x07); c->shown[r][x] = 0; }
+        for (size_t i = 0; i < cols * rows; i++) c->scr[i] = cell(' ', 0x07);
+    } else {
+        redraw(c);
+    }
+    END(c);
+    if (c->fullscreen) console_push_key(c, KEY_RESIZE);
+}
+
 void console_set_focus(struct console *c) {
     uint64_t f = irq_save();
     struct console *old = focus;
-    focus = c ? c : &main_con;
-    old->changed = true;                   /* its cursor goes away */
-    focus->changed = true;
+    focus = c;                             /* NULL: no window has the focus; keys are dropped */
+    if (old) old->changed = true;          /* its cursor goes away */
+    if (focus) focus->changed = true;
     any_changed = true;
     blink_on = true;
     irq_restore(f);

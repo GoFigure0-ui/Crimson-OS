@@ -67,6 +67,7 @@ void            console_destroy(struct console *c);
 size_t          console_width(const struct console *c);
 size_t          console_height(const struct console *c);
 void            console_scroll_by(struct console *c, int lines);
+void            console_resize(struct console *c, size_t cols, size_t rows);
 uint32_t        console_palette(uint8_t attr_colour);   /* 0xRRGGBB of colour 0-15 */
 
 /* Typed keys: drivers push into the focused console (c = NULL) */

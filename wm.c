@@ -65,7 +65,14 @@ struct window {
     bool     closing;            /* asked to close; waiting for its threads to end */
     uint32_t close_at;           /* after this, a busy shell is stopped */
     bool     retitle;            /* the title changed: redraw it */
+    bool     minimized;          /* hidden; its taskbar button brings it back */
+    bool     maximized;          /* filling the desktop */
+    int      saved_x, saved_y;   /* where it was before maximizing */
+    size_t   saved_cols, saved_rows;
 };
+
+#define MIN_COLS 20              /* the smallest a window can be made */
+#define MIN_ROWS 5
 
 static struct window wins[MAX_WINDOWS];
 static int  order[MAX_WINDOWS];  /* window indexes, bottom first */
@@ -80,6 +87,20 @@ static int  wake_obj;
 
 /* Dragging */
 static int  drag = -1, drag_dx, drag_dy;
+
+/* Resizing: which window, which edges (left/right/bottom), where it
+   started, and the outline shown while the button is held. */
+#define EDGE_L 1
+#define EDGE_R 2
+#define EDGE_B 4
+static int  rs = -1, rs_edges, rs_px, rs_py, rs_x, rs_w, rs_h;
+static bool outline = false;
+static int  ol_x, ol_y, ol_w, ol_h;
+static size_t ol_cols, ol_rows;
+
+/* Double-clicking a title bar maximizes */
+static int  last_title_win = -1;
+static uint32_t last_title_tick;
 static uint8_t buttons = 0;
 static int  mx, my;               /* the pointer */
 
@@ -105,7 +126,14 @@ static bool overlap(int ax, int ay, int aw, int ah, int bx, int by, int bw, int 
 static void full_rect(const struct window *w, int *x, int *y, int *ww, int *hh) {
     *x = w->x; *y = w->y - TITLE_UP; *ww = w->w; *hh = w->h + TITLE_UP;
 }
-static void close_box(const struct window *w, int *x, int *y) { *x = w->x + w->w - 12 - 24; *y = w->y - TITLE_UP; }
+/* The title-bar buttons, right to left: 0 = [x] close, 1 = [^] maximize, 2 = [_] minimize. */
+#define BTN_CLOSE 0
+#define BTN_MAX   1
+#define BTN_MIN   2
+static void button_pos(const struct window *w, int k, int *x, int *y) {
+    *x = w->x + w->w - 12 - 24 * (k + 1);
+    *y = w->y - TITLE_UP;
+}
 
 /* ---------- Areas to copy to the screen ---------- */
 #define MAX_DIRTY 12
@@ -149,7 +177,7 @@ static void draw_title(struct window *w, bool active) {
     gfx_fill(w->x, w->y, w->w, 2, active ? C_FG : C_DIM);           /* the top border */
     int tx = w->x + 12;
     int len = text_len(w->title);
-    int max = (w->w - 72) / FONT_W;
+    int max = (w->w - 120) / FONT_W;
     if (len > max) len = max;
     char t[TITLE_MAX];
     memcpy(t, w->title, (size_t)len);
@@ -161,10 +189,12 @@ static void draw_title(struct window *w, bool active) {
         gfx_fill(tx, w->y - TITLE_UP, len * FONT_W + 16, 16, C_BG);
         gfx_text(tx + 8, w->y - TITLE_UP, t, C_DIM, C_BG, 0);
     }
-    int cx, cy;                                                     /* the close box: [x] */
-    close_box(w, &cx, &cy);
-    gfx_fill(cx, cy, 24, 16, C_BG);
-    gfx_text(cx, cy, "[x]", active ? C_FG : C_DIM, C_BG, 0);
+    static const char *const labels[3] = { "[x]", "[^]", "[_]" };
+    for (int k = 0; k < 3; k++) {                                   /* [_][^][x] */
+        int bx, by;
+        button_pos(w, k, &bx, &by);
+        gfx_text(bx, by, (k == BTN_MAX && w->maximized) ? "[v]" : labels[k], active ? C_FG : C_DIM, C_BG, 0);
+    }
 }
 
 /* The parts of window w inside rx,ry,rw,rh. */
@@ -174,6 +204,11 @@ static void draw_window(struct window *w, int rx, int ry, int rw, int rh) {
     gfx_frame(w->x, w->y, w->w, w->h, 2, border);
     gfx_fill(w->x + 2, w->y + 2, w->w - 4, w->h - 4, C_BG);
     draw_title(w, active);
+    if (!w->maximized) {                     /* a little grip in the corner you can drag */
+        gfx_fill(w->x + w->w - 7, w->y + w->h - 5, 2, 2, border);
+        gfx_fill(w->x + w->w - 5, w->y + w->h - 7, 2, 2, border);
+        gfx_fill(w->x + w->w - 5, w->y + w->h - 5, 2, 2, border);
+    }
     /* Only the characters in the area. */
     int c0 = (rx - (w->x + PAD_X)) / FONT_W, c1 = (rx + rw - (w->x + PAD_X) + FONT_W - 1) / FONT_W;
     int r0 = (ry - (w->y + PAD_TOP)) / FONT_H, r1 = (ry + rh - (w->y + PAD_TOP) + FONT_H - 1) / FONT_H;
@@ -199,12 +234,23 @@ static void draw_clock(void) {
     gfx_text(sw - 16 - 5 * FONT_W, tb_y + (TB_H - FONT_H) / 2, s, C_FG, C_BG, 0);
 }
 
+/* A minimized window's name is shown in [brackets]. */
+static void task_label(const struct window *w, char *out) {
+    size_t n = 0;
+    if (w->minimized) out[n++] = '[';
+    for (const char *p = w->task; *p; p++) out[n++] = *p;
+    if (w->minimized) out[n++] = ']';
+    out[n] = '\0';
+}
+
 /* Taskbar buttons: x and width of window i's button; false if there's no room. */
 static bool task_button(int i, int *bx, int *bw) {
     int x = 12 + 4 * FONT_W + 12 + 16;
     for (int k = 0; k < MAX_WINDOWS; k++) {
         if (!wins[k].used) continue;
-        int w = text_len(wins[k].task) * FONT_W + 16;
+        char label[TASK_MAX + 2];
+        task_label(&wins[k], label);
+        int w = text_len(label) * FONT_W + 16;
         if (k == i) {
             if (x + w > sw - 80) return false;
             *bx = x; *bw = w;
@@ -225,8 +271,10 @@ static void draw_taskbar(void) {
         int bx, bw;
         if (!wins[i].used || !task_button(i, &bx, &bw)) continue;
         bool active = i == focused;
-        gfx_text(bx + 8, ty, wins[i].task, active ? C_WHITE : C_DIM, C_BG, 0);
-        if (active) gfx_fill(bx + 8, ty + FONT_H + 1, text_len(wins[i].task) * FONT_W, 2, C_RED);
+        char label[TASK_MAX + 2];
+        task_label(&wins[i], label);
+        gfx_text(bx + 8, ty, label, active ? C_WHITE : C_DIM, C_BG, 0);
+        if (active) gfx_fill(bx + 8, ty + FONT_H + 1, text_len(label) * FONT_W, 2, C_RED);
     }
     draw_clock();
 }
@@ -245,6 +293,22 @@ static void draw_menu(void) {
     }
 }
 
+/* The outline shown while resizing, with the new size in characters. */
+static void draw_outline(void) {
+    gfx_frame(ol_x, ol_y, ol_w, ol_h, 2, C_RED);
+    char t[16]; size_t n = 0;
+    size_t v = ol_cols; char d[8]; int k = 0;
+    do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (k) t[n++] = d[--k];
+    t[n++] = ' '; t[n++] = 'x'; t[n++] = ' ';
+    v = ol_rows;
+    do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (k) t[n++] = d[--k];
+    t[n] = '\0';
+    gfx_fill(ol_x + 2, ol_y + 2, (int)n * FONT_W + 8, FONT_H + 4, C_RED);
+    gfx_text(ol_x + 6, ol_y + 4, t, C_BG, C_RED, 0);
+}
+
 /* Redraws everything inside x,y,w,h, bottom to top. */
 static void compose(int x, int y, int w, int h) {
     if (x < 0) { w += x; x = 0; }
@@ -256,10 +320,12 @@ static void compose(int x, int y, int w, int h) {
     gfx_fill(x, y, w, h, C_BG);
     for (int k = 0; k < norder; k++) {
         struct window *win = &wins[order[k]];
+        if (win->minimized) continue;
         int fx, fy, fw, fh;
         full_rect(win, &fx, &fy, &fw, &fh);
         if (overlap(x, y, w, h, fx, fy, fw, fh)) draw_window(win, x, y, w, h);
     }
+    if (outline && overlap(x, y, w, h, ol_x, ol_y, ol_w, ol_h)) draw_outline();
     if (overlap(x, y, w, h, 0, tb_y, sw, TB_H)) draw_taskbar();
     if (menu_open && overlap(x, y, w, h, menu_x, menu_y - 8, MENU_W, menu_h + 8)) draw_menu();
     gfx_clip_off();
@@ -279,12 +345,13 @@ static bool covered(int i, int x, int y, int w, int h) {
     bool above = false;
     for (int k = 0; k < norder; k++) {
         if (order[k] == i) { above = true; continue; }
-        if (!above) continue;
+        if (!above || wins[order[k]].minimized) continue;
         int fx, fy, fw, fh;
         full_rect(&wins[order[k]], &fx, &fy, &fw, &fh);
         if (overlap(x, y, w, h, fx, fy, fw, fh)) return true;
     }
     if (menu_open && overlap(x, y, w, h, menu_x, menu_y - 8, MENU_W, menu_h + 8)) return true;
+    if (outline && overlap(x, y, w, h, ol_x, ol_y, ol_w, ol_h)) return true;
     return y + h > tb_y;                                   /* behind the taskbar */
 }
 
@@ -302,8 +369,28 @@ static void raise(int i) {
     order[norder - 1] = i;
 }
 
+/* Copies the console into the window's cells and marks them as drawn, so
+   compose() draws the current text (after a resize or un-minimizing). */
+static void refresh_contents(int i) {
+    struct window *w = &wins[i];
+    size_t cur;
+    console_snapshot(w->con, w->cells, &cur);
+    size_t n = w->cols * w->rows;
+    for (size_t k = 0; k < n; k++) w->drawn[k] = w->cells[k] | (k == cur ? 0x10000u : 0);
+}
+
+/* The top window that isn't minimized, or -1. */
+static int top_visible(void) {
+    for (int k = norder - 1; k >= 0; k--) if (!wins[order[k]].minimized) return order[k];
+    return -1;
+}
+
 static void focus_window(int i) {
     int old = focused;
+    if (i >= 0 && wins[i].minimized) {        /* un-minimize it */
+        wins[i].minimized = false;
+        refresh_contents(i);
+    }
     if (i >= 0) raise(i);
     focused = i;
     console_set_focus(i >= 0 ? wins[i].con : NULL);
@@ -356,10 +443,75 @@ static void remove_window(int i) {
     pmm_free_pages(w->mem, w->mem_pages);
     console_destroy(w->con);          /* (the main console is kept) */
     if (drag == i) drag = -1;
+    if (rs == i) { rs = -1; outline = false; }
     if (focused == i) focused = -1;
     compose(fx, fy, fw, fh);
-    if (focused < 0 && norder > 0) focus_window(order[norder - 1]);
-    else { console_set_focus(focused >= 0 ? wins[focused].con : NULL); compose_taskbar(); }
+    if (focused < 0) focus_window(top_visible());
+    else { console_set_focus(wins[focused].con); compose_taskbar(); }
+}
+
+static void minimize_window(int i) {
+    struct window *w = &wins[i];
+    if (w->minimized) return;
+    w->minimized = true;
+    if (drag == i) drag = -1;
+    compose_window(i);
+    if (focused == i) { focused = -1; focus_window(top_visible()); }
+    else compose_taskbar();
+}
+
+/* Gives window i a new place and size in characters (within limits).
+   False if there's no memory for its bigger copy of the text. */
+static bool set_geometry(int i, int x, int y, size_t cols, size_t rows) {
+    struct window *w = &wins[i];
+    size_t max_cols = (size_t)(sw - 2 * PAD_X) / FONT_W, max_rows = (size_t)(tb_y - PAD_TOP - PAD_BOTTOM - TITLE_UP) / FONT_H;
+    if (max_cols > CONSOLE_MAX_COLS) max_cols = CONSOLE_MAX_COLS;
+    if (max_rows > CONSOLE_MAX_ROWS) max_rows = CONSOLE_MAX_ROWS;
+    if (cols < MIN_COLS) cols = MIN_COLS;
+    if (rows < MIN_ROWS) rows = MIN_ROWS;
+    if (cols > max_cols) cols = max_cols;
+    if (rows > max_rows) rows = max_rows;
+    int ox, oy, ow, oh;
+    full_rect(w, &ox, &oy, &ow, &oh);
+    if (cols != w->cols || rows != w->rows) {
+        size_t n = cols * rows;
+        uint32_t pages = (uint32_t)((n * 6 + PAGE_SIZE - 1) / PAGE_SIZE);
+        uint32_t mem = pmm_alloc_pages(pages);
+        if (!mem) return false;
+        pmm_free_pages(w->mem, w->mem_pages);
+        w->mem = mem; w->mem_pages = pages;
+        w->drawn = (uint32_t *)(uintptr_t)mem;
+        w->cells = (uint16_t *)(w->drawn + n);
+        console_resize(w->con, cols, rows);
+        w->cols = console_width(w->con);
+        w->rows = console_height(w->con);
+        w->w = (int)w->cols * FONT_W + 2 * PAD_X;
+        w->h = (int)w->rows * FONT_H + PAD_TOP + PAD_BOTTOM;
+    }
+    w->x = x; w->y = y;
+    refresh_contents(i);
+    int nx, ny, nw, nh;
+    full_rect(w, &nx, &ny, &nw, &nh);
+    int x0 = ox < nx ? ox : nx, y0 = oy < ny ? oy : ny;
+    int x1 = ox + ow > nx + nw ? ox + ow : nx + nw, y1 = oy + oh > ny + nh ? oy + oh : ny + nh;
+    compose(x0, y0, x1 - x0, y1 - y0);
+    return true;
+}
+
+/* Fills the desktop, or goes back to where it was. */
+static void toggle_maximize(int i) {
+    struct window *w = &wins[i];
+    if (w->maximized) {
+        w->maximized = false;
+        set_geometry(i, w->saved_x, w->saved_y, w->saved_cols, w->saved_rows);
+        return;
+    }
+    w->saved_x = w->x; w->saved_y = w->y;
+    w->saved_cols = w->cols; w->saved_rows = w->rows;
+    w->maximized = true;
+    size_t cols = (size_t)(sw - 8 - 2 * PAD_X) / FONT_W;
+    size_t rows = (size_t)(tb_y - TITLE_UP - 6 - PAD_TOP - PAD_BOTTOM) / FONT_H;
+    if (!set_geometry(i, 4, TITLE_UP + 2, cols, rows)) w->maximized = false;
 }
 
 /* Asks the window's shell to finish (it reads a "close" key and exits);
@@ -459,6 +611,65 @@ static void menu_action(int k) {
     }
 }
 
+/* ---------- Resizing ---------- */
+/* Redraws the strips where the outline is (with it, or without it once
+   `outline` is false). */
+static void compose_outline(void) {
+    compose(ol_x, ol_y, ol_w, 2);
+    compose(ol_x, ol_y + ol_h - 2, ol_w, 2);
+    compose(ol_x, ol_y, 2, ol_h);
+    compose(ol_x + ol_w - 2, ol_y, 2, ol_h);
+    compose(ol_x + 2, ol_y + 2, 12 * FONT_W, FONT_H + 4);          /* the size label */
+}
+
+/* The outline for the pointer at px,py, snapped to whole characters. */
+static void resize_to(int px, int py) {
+    struct window *w = &wins[rs];
+    int dx = px - rs_px, dy = py - rs_py;
+    int nw = rs_w, nh = rs_h;
+    if (rs_edges & EDGE_R) nw = rs_w + dx;
+    if (rs_edges & EDGE_L) nw = rs_w - dx;
+    if (rs_edges & EDGE_B) nh = rs_h + dy;
+    int cols = (nw - 2 * PAD_X) / FONT_W, rows = (nh - PAD_TOP - PAD_BOTTOM) / FONT_H;
+    int max_cols = (sw - 2 * PAD_X) / FONT_W, max_rows = (tb_y - w->y - PAD_TOP - PAD_BOTTOM) / FONT_H;
+    if (max_cols > CONSOLE_MAX_COLS) max_cols = CONSOLE_MAX_COLS;
+    if (max_rows > CONSOLE_MAX_ROWS) max_rows = CONSOLE_MAX_ROWS;
+    if (cols < MIN_COLS) cols = MIN_COLS;
+    if (rows < MIN_ROWS) rows = MIN_ROWS;
+    if (cols > max_cols) cols = max_cols;
+    if (rows > max_rows) rows = max_rows;
+    nw = cols * FONT_W + 2 * PAD_X;
+    nh = rows * FONT_H + PAD_TOP + PAD_BOTTOM;
+    int nx = (rs_edges & EDGE_L) ? rs_x + rs_w - nw : rs_x;
+    if (outline && nx == ol_x && nw == ol_w && nh == ol_h) return;
+    if (outline) { outline = false; compose_outline(); }   /* take the old one away */
+    outline = true;
+    ol_x = nx; ol_y = w->y; ol_w = nw; ol_h = nh;
+    ol_cols = (size_t)cols; ol_rows = (size_t)rows;
+    compose_outline();                       /* and show the new one */
+}
+
+static void finish_resize(void) {
+    if (rs < 0) return;
+    int i = rs;
+    rs = -1;
+    if (!outline) return;
+    outline = false;
+    compose_outline();                       /* the outline goes */
+    set_geometry(i, ol_x, ol_y, ol_cols, ol_rows);
+}
+
+/* Which edges of window w are under px,py (within a few pixels). */
+static int edges_at(const struct window *w, int px, int py) {
+    if (w->maximized || py < w->y + PAD_TOP) return 0;
+    int e = 0;
+    if (px < w->x + 6) e |= EDGE_L;
+    if (px >= w->x + w->w - 6) e |= EDGE_R;
+    if (py >= w->y + w->h - 6) e |= EDGE_B;
+    if (px >= w->x + w->w - 14 && py >= w->y + w->h - 14) e |= EDGE_R | EDGE_B;   /* the corner grip */
+    return e;
+}
+
 static void press(int x, int y) {
     if (menu_open) {
         if (inside(x, y, menu_x, menu_y, MENU_W, menu_h)) {
@@ -473,21 +684,48 @@ static void press(int x, int y) {
         if (inside(x, y, 12, tb_y, 4 * FONT_W + 12, TB_H)) { open_menu(true); return; }
         for (int i = 0; i < MAX_WINDOWS; i++) {
             int bx, bw;
-            if (wins[i].used && task_button(i, &bx, &bw) && x >= bx && x < bx + bw) { focus_window(i); return; }
+            if (!wins[i].used || !task_button(i, &bx, &bw) || x < bx || x >= bx + bw) continue;
+            /* The active window's button minimizes it; any other brings it up. */
+            if (i == focused && !wins[i].minimized) minimize_window(i);
+            else focus_window(i);
+            return;
         }
         return;
     }
     for (int k = norder - 1; k >= 0; k--) {                  /* the top window under the pointer */
         int i = order[k];
         struct window *w = &wins[i];
+        if (w->minimized) continue;
         int fx, fy, fw, fh;
         full_rect(w, &fx, &fy, &fw, &fh);
         if (!inside(x, y, fx, fy, fw, fh)) continue;
         if (i != focused) focus_window(i);
-        int cx, cy;
-        close_box(w, &cx, &cy);
-        if (inside(x, y, cx - 3, cy - 3, 30, 22)) { close_window(i); return; }   /* a little slack around it */
-        if (y < w->y + PAD_TOP - 2) { drag = i; drag_dx = x - w->x; drag_dy = y - w->y; }   /* the title bar */
+        for (int k = 0; k < 3; k++) {                        /* the title-bar buttons, with a little slack */
+            int bx, by;
+            button_pos(w, k, &bx, &by);
+            if (!inside(x, y, bx - 1, by - 3, 26, 22)) continue;
+            if (k == BTN_CLOSE) close_window(i);
+            else if (k == BTN_MAX) toggle_maximize(i);
+            else minimize_window(i);
+            return;
+        }
+        int e = edges_at(w, x, y);
+        if (e) {                                             /* an edge or the corner: resize */
+            rs = i; rs_edges = e; rs_px = x; rs_py = y;
+            rs_x = w->x; rs_w = w->w; rs_h = w->h;
+            return;
+        }
+        if (y < w->y + PAD_TOP - 2) {                        /* the title bar */
+            uint32_t now = timer_ticks();
+            if (last_title_win == i && now - last_title_tick < TIMER_HZ * 4 / 10) {   /* double-click */
+                last_title_win = -1;
+                toggle_maximize(i);
+                return;
+            }
+            last_title_win = i;
+            last_title_tick = now;
+            if (!w->maximized) { drag = i; drag_dx = x - w->x; drag_dy = y - w->y; }
+        }
         return;
     }
 }
@@ -522,18 +760,19 @@ static void handle_mouse(void) {
         if (e.wheel) {                                       /* scroll the window under the pointer */
             for (int k = norder - 1; k >= 0; k--) {
                 struct window *w = &wins[order[k]];
-                if (inside(mx, my, w->x, w->y, w->w, w->h)) { console_scroll_by(w->con, -e.wheel * 3); break; }
+                if (!w->minimized && inside(mx, my, w->x, w->y, w->w, w->h)) { console_scroll_by(w->con, -e.wheel * 3); break; }
             }
         }
         bool down = (e.buttons & MOUSE_LEFT) && !(buttons & MOUSE_LEFT);
         bool up = !(e.buttons & MOUSE_LEFT) && (buttons & MOUSE_LEFT);
         buttons = e.buttons;
         if (down) press(mx, my);
-        if (up) drag = -1;
+        if (up) { drag = -1; finish_resize(); }
     }
     uint8_t b;
     mouse_get(&mx, &my, &b);
     if (drag >= 0 && (b & MOUSE_LEFT)) move_window(drag, mx - drag_dx, my - drag_dy);
+    if (rs >= 0 && (b & MOUSE_LEFT)) resize_to(mx, my);
     if (menu_open) {                                         /* highlight the item under the pointer */
         int k = -1;
         if (inside(mx, my, menu_x, menu_y + 14, MENU_W, MENU_N * MENU_ITEM_H)) k = (my - menu_y - 14) / MENU_ITEM_H;
@@ -544,6 +783,7 @@ static void handle_mouse(void) {
 /* ---------- Window contents ---------- */
 static void update_window(int i) {
     struct window *w = &wins[i];
+    if (w->minimized) return;                 /* caught up when it comes back */
     size_t cursor;
     console_snapshot(w->con, w->cells, &cursor);
     size_t n = w->cols * w->rows;
