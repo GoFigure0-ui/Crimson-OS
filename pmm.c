@@ -17,6 +17,7 @@
 #include "pmm.h"
 #include "memmap.h"
 #include "string.h"
+#include "thread.h"
 
 #define MAX_ADDR     0x100000000ULL   /* 4 GiB */
 #define MAX_RESERVED 8
@@ -129,7 +130,7 @@ bool pmm_init(void) {
     return true;
 }
 
-uint32_t pmm_alloc_pages(uint32_t n) {
+static uint32_t pmm_alloc_pages_unlocked(uint32_t n) {
     if (!bitmap || n == 0 || n > free_pages) return 0;
     uint32_t run = 0;
     for (uint32_t p = 0; p < total_pages; p++) {
@@ -144,7 +145,7 @@ uint32_t pmm_alloc_pages(uint32_t n) {
     return 0;
 }
 
-uint32_t pmm_alloc_page(void) {
+static uint32_t pmm_alloc_page_unlocked(void) {
     if (!bitmap || free_pages == 0) return 0;
     /* Start at the hint and wrap around once. Whole bytes of 0xFF are skipped fast. */
     for (uint32_t i = 0; i < total_pages; ) {
@@ -176,7 +177,7 @@ static bool is_available_ram(uint64_t start, uint64_t end) {
     return inside;
 }
 
-bool pmm_free_pages(uint32_t addr, uint32_t n) {
+static bool pmm_free_pages_unlocked(uint32_t addr, uint32_t n) {
     if (!bitmap || addr % PAGE_SIZE != 0 || n == 0) return false;
     uint32_t first = addr / PAGE_SIZE;
     if (first >= total_pages || n > total_pages - first) return false;
@@ -191,9 +192,40 @@ bool pmm_free_pages(uint32_t addr, uint32_t n) {
     return true;
 }
 
-bool pmm_free_page(uint32_t addr) {
+static bool pmm_free_page_unlocked(uint32_t addr) {
     return pmm_free_pages(addr, 1);
 }
 
 uint32_t pmm_usable_pages(void)    { return usable_pages; }
 uint32_t pmm_free_page_count(void) { return free_pages; }
+
+/* ---------- Locked entry points ----------
+   Threads may call these at the same time; each takes the lock around
+   the real work above. */
+uint32_t pmm_alloc_pages(uint32_t n) {
+    uint64_t irq = irq_save();
+    uint32_t result = pmm_alloc_pages_unlocked(n);
+    irq_restore(irq);
+    return result;
+}
+
+uint32_t pmm_alloc_page(void) {
+    uint64_t irq = irq_save();
+    uint32_t result = pmm_alloc_page_unlocked();
+    irq_restore(irq);
+    return result;
+}
+
+bool pmm_free_pages(uint32_t addr, uint32_t n) {
+    uint64_t irq = irq_save();
+    bool result = pmm_free_pages_unlocked(addr, n);
+    irq_restore(irq);
+    return result;
+}
+
+bool pmm_free_page(uint32_t addr) {
+    uint64_t irq = irq_save();
+    bool result = pmm_free_page_unlocked(addr);
+    irq_restore(irq);
+    return result;
+}

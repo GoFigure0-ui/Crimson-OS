@@ -25,7 +25,7 @@ static struct idt_entry idt[256];
 static struct idt_ptr idtp;
 
 extern void idt_load(uint64_t idt_ptr_address);  /* in interrupts.s */
-extern uint64_t isr_stub_table[48];              /* in interrupts.s */
+extern uint64_t isr_stub_table[49];              /* in interrupts.s */
 
 static void idt_set_gate(uint8_t n, uint64_t handler) {
     idt[n].base_low  = handler & 0xFFFF;
@@ -42,7 +42,7 @@ void idt_init(void) {
     idtp.base  = (uint64_t)(uintptr_t)&idt;
 
     /* Unused entries stay zeroed (not present). */
-    for (int i = 0; i < 48; i++)
+    for (int i = 0; i < 49; i++)          /* 0-47, and 48 for thread switches */
         idt_set_gate((uint8_t)i, isr_stub_table[i]);
 
     idt_load((uint64_t)(uintptr_t)&idtp);

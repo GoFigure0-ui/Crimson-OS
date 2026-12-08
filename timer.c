@@ -4,6 +4,7 @@
 #include "timer.h"
 #include "isr.h"
 #include "io.h"
+#include "thread.h"
 
 #define PIT_CHANNEL0 0x40
 #define PIT_COMMAND  0x43
@@ -41,6 +42,12 @@ uint32_t timer_ticks(void) {
 
 void timer_sleep_ms(uint32_t ms) {
     uint32_t wait = (ms * TIMER_HZ + 999) / 1000;  /* round up to whole ticks */
+    uint64_t flags;
+    __asm__ volatile ("pushfq; pop %0" : "=r"(flags));
+    if (threads_running() && (flags & 0x200)) {    /* a thread: let others run meanwhile */
+        thread_sleep_ticks(wait);
+        return;
+    }
     uint32_t start = ticks;
     while (ticks - start < wait)
         __asm__ volatile ("hlt");                  /* sleep until the next tick */

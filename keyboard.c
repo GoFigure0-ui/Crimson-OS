@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "keyboard.h"
+#include "thread.h"
+#include "timer.h"
 #include "isr.h"
 #include "io.h"
 #include "console.h"
@@ -62,6 +64,7 @@ void kbd_push(char c) {
     if (c && next != tail) {  /* drop the key if the buffer is full */
         buffer[head] = c;
         head = next;
+        thread_wake((const void *)buffer);  /* whoever is waiting for a key */
     }
 }
 
@@ -193,7 +196,11 @@ static char next_key(void) {
         console_flush();                /* show what's been printed before waiting */
         __asm__ volatile ("cli");
         if (head != tail) continue;
-        __asm__ volatile ("sti; hlt");  /* sleep until the next interrupt */
+        /* Step aside until a key arrives (kbd_push wakes us), so other
+           threads run, or the CPU rests. Interrupts are still off here,
+           so a key can't slip in between the check and the wait. */
+        thread_wait((const void *)buffer, TIMER_HZ);
+        __asm__ volatile ("sti");
     }
 }
 

@@ -4,6 +4,7 @@
 #include "isr.h"
 #include "pic.h"
 #include "console.h"
+#include "thread.h"
 
 static irq_handler_t irq_handlers[16];
 
@@ -23,7 +24,7 @@ void irq_install_handler(uint8_t irq, irq_handler_t handler) {
     pic_unmask(irq);
 }
 
-void isr_handler(struct registers *r) {
+struct registers *isr_handler(struct registers *r) {
     if (r->int_no < 32) {
         console_set_color(0x4F);  /* white on red */
         kprint("\n*** KERNEL PANIC: ");
@@ -42,7 +43,10 @@ void isr_handler(struct registers *r) {
         for (;;) __asm__ volatile ("cli; hlt");
     }
 
+    if (r->int_no == THREAD_YIELD_VECTOR) return thread_schedule(r, false);
+
     uint8_t irq = (uint8_t)(r->int_no - 32);
     if (irq_handlers[irq]) irq_handlers[irq](r);
-    pic_send_eoi(irq);
+    pic_send_eoi(irq);                 /* before switching, or IRQs stay blocked */
+    return thread_schedule(r, irq == 0);
 }

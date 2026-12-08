@@ -12,6 +12,8 @@
 #include "ata.h"
 #include "io.h"
 #include "ahci.h"
+#include "thread.h"
+static struct mutex disk_lock = MUTEX_INIT;   /* one disk command at a time */
 
 /* Register offsets from io_base */
 #define REG_DATA     0
@@ -165,7 +167,7 @@ static enum ata_result start_command(const struct ata_drive *d, uint32_t lba, ui
 
 /* Several sectors in one command: the drive signals "data ready" before
    each 512-byte sector, and we move it 2 bytes at a time. */
-enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t count, void *buf) {
+static enum ata_result ata_read_many_unlocked(const struct ata_drive *d, uint32_t lba, uint32_t count, void *buf) {
     if (d && d->sata) return ahci_read(d, lba, count, buf);
     enum ata_result r = start_command(d, lba, count, CMD_READ);
     if (r != ATA_OK) return r;
@@ -179,7 +181,7 @@ enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t 
     return ATA_OK;
 }
 
-enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t count, const void *buf) {
+static enum ata_result ata_write_many_unlocked(const struct ata_drive *d, uint32_t lba, uint32_t count, const void *buf) {
     if (d && d->sata) return ahci_write(d, lba, count, buf);
     enum ata_result r = start_command(d, lba, count, CMD_WRITE);
     if (r != ATA_OK) return r;
@@ -198,7 +200,7 @@ enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t
 
 /* Makes sure everything written so far has reached the disk itself, not
    just the drive's own cache. */
-enum ata_result ata_flush(const struct ata_drive *d) {
+static enum ata_result ata_flush_unlocked(const struct ata_drive *d) {
     if (d && d->sata) return ahci_flush(d);
     if (!d || !d->present || d->is_atapi) return ATA_ERR_NO_DISK;
     enum ata_result r = wait_not_busy(d);
@@ -231,4 +233,28 @@ const char *ata_error_string(enum ata_result r) {
         case ATA_ERR_DEVICE:  return "the disk reported an error";
         default:              return "unknown error";
     }
+}
+
+/* ---------- Locked entry points ----------
+   Threads may call these at the same time; each takes the lock around
+   the real work above. */
+enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t count, void *buf) {
+    mutex_lock(&disk_lock);
+    enum ata_result result = ata_read_many_unlocked(d, lba, count, buf);
+    mutex_unlock(&disk_lock);
+    return result;
+}
+
+enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t count, const void *buf) {
+    mutex_lock(&disk_lock);
+    enum ata_result result = ata_write_many_unlocked(d, lba, count, buf);
+    mutex_unlock(&disk_lock);
+    return result;
+}
+
+enum ata_result ata_flush(const struct ata_drive *d) {
+    mutex_lock(&disk_lock);
+    enum ata_result result = ata_flush_unlocked(d);
+    mutex_unlock(&disk_lock);
+    return result;
 }

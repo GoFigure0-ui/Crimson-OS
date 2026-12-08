@@ -14,6 +14,9 @@ struct registers {
 
 typedef void (*irq_handler_t)(struct registers *regs);
 
+/* Called by interrupts.s; returns the registers to continue with. */
+struct registers *isr_handler(struct registers *r);
+
 void irq_install_handler(uint8_t irq, irq_handler_t handler);
 
 #endif

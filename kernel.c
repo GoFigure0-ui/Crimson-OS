@@ -18,6 +18,7 @@
 #include "gfx.h"
 #include "ui.h"
 #include "ps2mouse.h"
+#include "thread.h"
 
 /* magic and info_addr come from GRUB, via boot.s. */
 void kernel_main(uint32_t magic, uint32_t info_addr) {
@@ -49,6 +50,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     }
 
     memory_init();    /* page allocator + kmalloc heap */
+    thread_init();    /* from here on, several threads can take turns */
     pci_init();       /* find the devices on the PCI bus */
     usb_init();       /* USB controllers, hubs and keyboards */
 

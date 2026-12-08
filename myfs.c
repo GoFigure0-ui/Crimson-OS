@@ -40,6 +40,8 @@
 #include "string.h"
 #include "heap.h"
 #include "pmm.h"
+#include "thread.h"
+static struct mutex fs_lock = MUTEX_INIT;     /* one thread in the filesystem at a time */
 
 #define BLOCK_SIZE        4096
 #define SECTORS_PER_BLOCK (BLOCK_SIZE / 512)
@@ -610,7 +612,7 @@ static enum fs_result create(uint32_t dir, const char *name, uint16_t type, uint
     return FS_OK;
 }
 
-enum fs_result fs_write(const char *path, const void *data, size_t len) {
+static enum fs_result fs_write_unlocked(const char *path, const void *data, size_t len) {
     uint32_t dir, ino;
     char name[FS_NAME_MAX];
     enum fs_result r = locate(path, &dir, name, &ino, NULL);
@@ -631,7 +633,7 @@ enum fs_result fs_write(const char *path, const void *data, size_t len) {
     return inode_write(ino, &in, 0, data, len);
 }
 
-enum fs_result fs_append(const char *path, const void *data, size_t len) {
+static enum fs_result fs_append_unlocked(const char *path, const void *data, size_t len) {
     uint32_t ino;
     struct inode in;
     enum fs_result r = open_path(path, T_FILE, &ino, &in);
@@ -640,7 +642,7 @@ enum fs_result fs_append(const char *path, const void *data, size_t len) {
     return inode_write(ino, &in, in.size, data, len);
 }
 
-enum fs_result fs_read(const char *path, uint64_t offset, void *buf, size_t len, size_t *got) {
+static enum fs_result fs_read_unlocked(const char *path, uint64_t offset, void *buf, size_t len, size_t *got) {
     uint32_t ino;
     struct inode in;
     *got = 0;
@@ -649,7 +651,7 @@ enum fs_result fs_read(const char *path, uint64_t offset, void *buf, size_t len,
     return inode_read(&in, offset, buf, len, got);
 }
 
-enum fs_result fs_stat(const char *path, struct fs_stat *st) {
+static enum fs_result fs_stat_unlocked(const char *path, struct fs_stat *st) {
     uint32_t ino;
     enum fs_result r = walk(path, false, &ino, NULL);
     if (r != FS_OK) return r;
@@ -660,7 +662,7 @@ enum fs_result fs_stat(const char *path, struct fs_stat *st) {
     return FS_OK;
 }
 
-enum fs_result fs_size(const char *path, uint64_t *size) {
+static enum fs_result fs_size_unlocked(const char *path, uint64_t *size) {
     struct fs_stat st = { false, 0 };
     enum fs_result r = fs_stat(path, &st);
     if (r != FS_OK) return r;
@@ -669,7 +671,7 @@ enum fs_result fs_size(const char *path, uint64_t *size) {
     return FS_OK;
 }
 
-enum fs_result fs_delete(const char *path) {
+static enum fs_result fs_delete_unlocked(const char *path) {
     uint32_t dir, ino;
     uint64_t slot;
     char name[FS_NAME_MAX];
@@ -687,7 +689,7 @@ enum fs_result fs_delete(const char *path) {
     return FS_OK;
 }
 
-enum fs_result fs_mkdir(const char *path) {
+static enum fs_result fs_mkdir_unlocked(const char *path) {
     uint32_t dir, ino;
     char name[FS_NAME_MAX];
     enum fs_result r = locate(path, &dir, name, &ino, NULL);
@@ -697,7 +699,7 @@ enum fs_result fs_mkdir(const char *path) {
     return create(dir, name, T_DIR, &ino);
 }
 
-enum fs_result fs_rmdir(const char *path) {
+static enum fs_result fs_rmdir_unlocked(const char *path) {
     uint32_t dir, ino;
     uint64_t slot;
     char name[FS_NAME_MAX];
@@ -719,7 +721,7 @@ enum fs_result fs_rmdir(const char *path) {
 
 /* Renames and/or moves. If `new_path` is an existing folder, the item
    goes inside it under its current name (like "move into"). */
-enum fs_result fs_rename(const char *old_path, const char *new_path) {
+static enum fs_result fs_rename_unlocked(const char *old_path, const char *new_path) {
     uint32_t from_dir, ino;
     uint64_t from_slot;
     char name[FS_NAME_MAX];
@@ -768,7 +770,7 @@ enum fs_result fs_rename(const char *old_path, const char *new_path) {
     return FS_OK;
 }
 
-enum fs_result fs_chdir(const char *path) {
+static enum fs_result fs_chdir_unlocked(const char *path) {
     uint32_t ino;
     struct inode in;
     enum fs_result r = open_path(path, T_DIR, &ino, &in);
@@ -777,7 +779,7 @@ enum fs_result fs_chdir(const char *path) {
 }
 
 /* Builds the current folder's path by walking up through the parents. */
-void fs_cwd(char *out, size_t max) {
+static void fs_cwd_unlocked(char *out, size_t max) {
     char names[16][FS_NAME_MAX];
     int depth = 0;
     uint32_t d = cwd;
@@ -804,7 +806,7 @@ void fs_cwd(char *out, size_t max) {
     out[n < max ? n : max - 1] = '\0';
 }
 
-bool fs_list(const char *path, size_t *cursor, struct fs_entry *entry) {
+static bool fs_list_unlocked(const char *path, size_t *cursor, struct fs_entry *entry) {
     uint32_t ino;
     struct inode dir;
     if (open_path(path && *path ? path : ".", T_DIR, &ino, &dir) != FS_OK) return false;
@@ -824,14 +826,14 @@ bool fs_list(const char *path, size_t *cursor, struct fs_entry *entry) {
 }
 
 /* ---------- Public: syncing ---------- */
-bool fs_has_changes(void) {
+static bool fs_has_changes_unlocked(void) {
     if (!mounted) return false;
     if (super_changed) return true;
     for (size_t i = 0; i < CACHE_BLOCKS; i++) if (cache[i].valid && cache[i].dirty) return true;
     return false;
 }
 
-enum fs_result fs_sync(void) {
+static enum fs_result fs_sync_unlocked(void) {
     if (!mounted) return FS_ERR_NOT_READY;
     if (!fs_has_changes()) return FS_OK;
     /* Pass 0: contents and directories. 1: the file table. 2: the bitmaps.
@@ -936,7 +938,7 @@ static enum fs_result format_at(uint32_t start, bool write_superblock) {
     return FS_OK;
 }
 
-enum fs_result fs_format(void) {
+static enum fs_result fs_format_unlocked(void) {
     if (!bdev_is_open()) return FS_ERR_NOT_READY;
     return format_at(bdev_persistent() ? DISK_START : RAM_START, true);
 }
@@ -1011,7 +1013,7 @@ static bool fix_bitmap(uint32_t first, uint32_t nbits, const uint8_t *want, uint
     return true;
 }
 
-enum fs_result fs_check(uint32_t *fixed) {
+static enum fs_result fs_check_unlocked(uint32_t *fixed) {
     *fixed = 0;
     if (!mounted) return FS_ERR_NOT_READY;
     /* Check what's really on the disk, not the copies in the cache. */
@@ -1302,7 +1304,7 @@ static bool mount_disk(void) {
     return true;
 }
 
-void fs_init(void) {
+static void fs_init_unlocked(void) {
     uint8_t *mem = kmalloc(CACHE_BLOCKS * BLOCK_SIZE);
     if (!mem) { kprint("Not enough memory for the file cache: no files this time.\n"); return; }
     for (size_t i = 0; i < CACHE_BLOCKS; i++) cache[i].data = mem + i * BLOCK_SIZE;
@@ -1318,7 +1320,7 @@ void fs_init(void) {
 }
 
 /* ---------- Information ---------- */
-void fs_get_info(struct fs_info *info) {
+static void fs_get_info_unlocked(struct fs_info *info) {
     memset(info, 0, sizeof(*info));
     info->ready = mounted;
     info->persistent = bdev_persistent();
@@ -1351,4 +1353,130 @@ const char *fs_error_string(enum fs_result r) {
         case FS_ERR_LOOP:      return "a folder can't go inside itself";
         default:               return "unknown error";
     }
+}
+
+/* ---------- Locked entry points ----------
+   Threads may call these at the same time; each takes the lock around
+   the real work above. */
+enum fs_result fs_write(const char *path, const void *data, size_t len) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_write_unlocked(path, data, len);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_append(const char *path, const void *data, size_t len) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_append_unlocked(path, data, len);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_read(const char *path, uint64_t offset, void *buf, size_t len, size_t *got) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_read_unlocked(path, offset, buf, len, got);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_stat(const char *path, struct fs_stat *st) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_stat_unlocked(path, st);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_size(const char *path, uint64_t *size) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_size_unlocked(path, size);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_delete(const char *path) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_delete_unlocked(path);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_mkdir(const char *path) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_mkdir_unlocked(path);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_rmdir(const char *path) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_rmdir_unlocked(path);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_rename(const char *old_path, const char *new_path) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_rename_unlocked(old_path, new_path);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_chdir(const char *path) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_chdir_unlocked(path);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+void fs_cwd(char *out, size_t max) {
+    mutex_lock(&fs_lock);
+    fs_cwd_unlocked(out, max);
+    mutex_unlock(&fs_lock);
+}
+
+bool fs_list(const char *path, size_t *cursor, struct fs_entry *entry) {
+    mutex_lock(&fs_lock);
+    bool result = fs_list_unlocked(path, cursor, entry);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+bool fs_has_changes(void) {
+    mutex_lock(&fs_lock);
+    bool result = fs_has_changes_unlocked();
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_sync(void) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_sync_unlocked();
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_format(void) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_format_unlocked();
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_check(uint32_t *fixed) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_check_unlocked(fixed);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+void fs_init(void) {
+    mutex_lock(&fs_lock);
+    fs_init_unlocked();
+    mutex_unlock(&fs_lock);
+}
+
+void fs_get_info(struct fs_info *info) {
+    mutex_lock(&fs_lock);
+    fs_get_info_unlocked(info);
+    mutex_unlock(&fs_lock);
 }

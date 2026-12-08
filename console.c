@@ -14,6 +14,7 @@
 #include "io.h"
 #include "gfx.h"
 #include "timer.h"
+#include "thread.h"
 
 /* ---------- Serial ---------- */
 #define COM1 0x3F8
@@ -78,6 +79,7 @@ static bool     blink_on = true;
 static volatile int  busy = 0;        /* >0 while the grid is being changed */
 static volatile bool changed = false; /* something may need drawing */
 static uint32_t tick_count = 0, last_render = 0;
+static bool     fullscreen = false;   /* a program (the editor) owns the screen */
 static bool     boot_log = false;     /* show only the last lines, small and dim */
 static int      log_x, log_y;
 static size_t   log_lines;
@@ -89,9 +91,11 @@ static const uint32_t palette[16] = {
     0x5F5E5A, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
 };
 
-/* Changing the grid: the timer mustn't draw it half-changed. */
-#define BEGIN() (busy++)
-#define END()   do { changed = true; busy--; } while (0)
+/* Changing the grid: the timer mustn't draw it half-changed, and with
+   threads, two of them mustn't change it at the same moment. Interrupts
+   stay off for the (short) change, so nothing can switch threads midway. */
+#define BEGIN() uint64_t irq_flags_ = irq_save(); busy++
+#define END()   do { changed = true; busy--; irq_restore(irq_flags_); } while (0)
 
 static uint16_t cell(char c, uint8_t attr) { return (uint16_t)(uint8_t)c | (uint16_t)attr << 8; }
 static uint16_t *hline(uint32_t line) { return history[line % CONSOLE_HISTORY]; }
@@ -117,6 +121,7 @@ static void set_cursor(size_t pos) {
 
 /* Hidden (moved off-screen) while scrolled back, since it isn't where you'd type. */
 static void update_cursor(void) {
+    if (fullscreen) return;            /* the editor has its own cursor */
     set_cursor(view_offset ? W * H : (cur - top) * W + col);
 }
 
@@ -187,8 +192,8 @@ void console_panic_flush(void) {
     render();
 }
 
-void console_lock(void)   { busy++; }
-void console_unlock(void) { busy--; }
+void console_lock(void)   { uint64_t f = irq_save(); busy++; irq_restore(f); }
+void console_unlock(void) { uint64_t f = irq_save(); busy--; irq_restore(f); }
 bool console_busy(void)   { return busy != 0; }
 
 void console_set_area(int x, int y, size_t cols, size_t rows) {
@@ -234,6 +239,7 @@ static void draw_scroll_indicator(void) {
 
 /* Redraws the whole screen from history, based on top and view_offset. */
 static void redraw(void) {
+    if (fullscreen) return;            /* comes back at console_fullscreen_end() */
     uint32_t first = top - view_offset;
     for (uint32_t r = 0; r < H; r++) {
         uint32_t line = first + r;
@@ -256,8 +262,10 @@ static void new_line(void) {
 
     if (cur - top >= H) {  /* past the bottom: shift the screen up one line */
         top++;
-        for (size_t i = 0; i < W * (H - 1); i++) scr[i] = scr[i + W];
-        for (size_t x = 0; x < W; x++) scr[(H - 1) * W + x] = cell(' ', color);
+        if (!fullscreen) {
+            for (size_t i = 0; i < W * (H - 1); i++) scr[i] = scr[i + W];
+            for (size_t x = 0; x < W; x++) scr[(H - 1) * W + x] = cell(' ', color);
+        }
     }
 }
 
@@ -269,11 +277,11 @@ static void screen_putc(char c) {
         if (col > 0) col--;
         else if (cur > top) { cur--; col = W - 1; }
         hline(cur)[col] = cell(' ', color);
-        scr[(cur - top) * W + col] = cell(' ', color);
+        if (!fullscreen) scr[(cur - top) * W + col] = cell(' ', color);
     } else {
         uint16_t v = cell(c, color);
         hline(cur)[col] = v;
-        scr[(cur - top) * W + col] = v;
+        if (!fullscreen) scr[(cur - top) * W + col] = v;
         if (++col == W) new_line();
     }
     update_cursor();
@@ -373,7 +381,6 @@ void kprint_dec(uint32_t n) {
    The scrollback history isn't touched, so leaving puts it all back. */
 static uint16_t frame[CONSOLE_MAX_ROWS][CONSOLE_MAX_COLS];   /* what the program wants */
 static uint16_t shown[CONSOLE_MAX_ROWS][CONSOLE_MAX_COLS];   /* what's on the screen now */
-static bool fullscreen = false;
 
 static void serial_puts(const char *s) { while (*s) serial_putc(*s++); }
 
@@ -435,9 +442,9 @@ void console_present(size_t cursor_column, size_t cursor_row) {
 }
 
 void console_fullscreen_end(void) {
-    fullscreen = false;
     serial_puts("\x1b[0m\x1b[2J\x1b[H");
     BEGIN();
+    fullscreen = false;
     view_offset = 0;
     redraw();                       /* the normal console, from its history */
     END();

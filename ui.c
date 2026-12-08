@@ -207,7 +207,8 @@ void ui_boot_start(void) {
 void ui_boot_finish(void) {
     if (!on) return;
     /* Keep the boot screen up for at least 7.2 seconds in all, so it can be enjoyed. */
-    while (timer_ticks() - boot_start < 720) __asm__ volatile ("hlt");
+    uint32_t shown = timer_ticks() - boot_start;
+    if (shown < 720) timer_sleep_ms((720 - shown) * 10);   /* sleeps: the CPU rests */
 
     /* Fade the logo and tagline out. */
     for (int k = 240; k >= 0; k -= 24) {

@@ -15,6 +15,7 @@
 #include "pmm.h"
 #include "console.h"
 #include "string.h"
+#include "thread.h"
 
 #define BLOCK_MAGIC 0xC0FFEE42
 #define ALIGN       16          /* every allocation starts on a 16-byte boundary */
@@ -75,7 +76,7 @@ bool memory_init(void) {
     return true;
 }
 
-void *kmalloc(size_t size) {
+static void * kmalloc_unlocked(size_t size) {
     if (!heap_start || size == 0) return NULL;
     if (size > (size_t)(heap_end - (uint8_t *)heap_start)) return NULL;
     size = (size + ALIGN - 1) & ~(size_t)(ALIGN - 1);
@@ -107,7 +108,7 @@ void *kzalloc(size_t size) {
     return p;
 }
 
-void kfree(void *ptr) {
+static void kfree_unlocked(void *ptr) {
     if (!ptr) return;
     struct block *b = (struct block *)ptr - 1;
     if ((uint8_t *)b < (uint8_t *)heap_start || (uint8_t *)ptr >= heap_end || b->magic != BLOCK_MAGIC) {
@@ -146,7 +147,7 @@ void kfree(void *ptr) {
     }
 }
 
-bool heap_get_stats(struct heap_stats *s) {
+static bool heap_get_stats_unlocked(struct heap_stats *s) {
     if (!heap_start) return false;
     memset(s, 0, sizeof(*s));
     s->base = (uint32_t)(uintptr_t)heap_start;
@@ -163,4 +164,27 @@ bool heap_get_stats(struct heap_stats *s) {
         }
     }
     return true;
+}
+
+/* ---------- Locked entry points ----------
+   Threads may call these at the same time; each takes the lock around
+   the real work above. */
+void * kmalloc(size_t size) {
+    uint64_t irq = irq_save();
+    void * result = kmalloc_unlocked(size);
+    irq_restore(irq);
+    return result;
+}
+
+void kfree(void *ptr) {
+    uint64_t irq = irq_save();
+    kfree_unlocked(ptr);
+    irq_restore(irq);
+}
+
+bool heap_get_stats(struct heap_stats *s) {
+    uint64_t irq = irq_save();
+    bool result = heap_get_stats_unlocked(s);
+    irq_restore(irq);
+    return result;
 }

@@ -1,5 +1,5 @@
 /* interrupts.s — low-level pieces that can't be written in C:
-   loading the GDT and IDT, and the entry stubs for all 48 interrupts.
+   loading the GDT and IDT, and the entry stubs for all 49 interrupts.
    This is 64-bit code: arguments arrive in registers (rdi first), and
    there is no "pusha", so registers are saved one by one. */
 
@@ -93,9 +93,11 @@ ISR_NOERR 44
 ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
+ISR_NOERR 48             /* not hardware: threads ask to switch with "int $48" */
 
 /* Saves the interrupted code's state, calls isr_handler(struct registers *)
-   in isr.c, then restores everything and returns to where it left off.
+   in isr.c, then restores everything from the registers it returns and
+   goes back to where that code left off.
    The CPU aligned the stack to 16 bytes before pushing its 5 values; with
    the 2 pushed by the stub and the 15 below that's 22 x 8 bytes, so the
    stack is still 16-byte aligned at the call, as C code requires. */
@@ -118,6 +120,9 @@ isr_common:
     cld                    /* C code expects the direction flag cleared */
     mov %rsp, %rdi         /* argument: pointer to the saved registers */
     call isr_handler
+    /* isr_handler returns the saved registers to continue with: usually
+       these, but another thread's when the scheduler switches threads. */
+    mov %rax, %rsp
     pop %r15
     pop %r14
     pop %r13
@@ -188,3 +193,4 @@ isr_stub_table:
     .quad isr45
     .quad isr46
     .quad isr47
+    .quad isr48

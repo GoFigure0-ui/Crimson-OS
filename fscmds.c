@@ -10,6 +10,7 @@
 #include "console.h"
 #include "string.h"
 #include "timer.h"
+#include "heap.h"
 
 /* Copies the first word of args into out and points *rest at what follows.
    Returns false if there is no word or it's too long to be a file name. */
@@ -170,9 +171,9 @@ void cmd_fs_rename(const char *args) {
     else report(r);
 }
 
-static uint8_t copy_buf[16384];
+#define COPY_BUF 16384               /* each command gets its own (threads may overlap) */
 
-void cmd_fs_copy(const char *args) {
+static void copy_file(const char *args, uint8_t *copy_buf) {
     char from[FS_PATH_MAX], to[FS_PATH_MAX];
     const char *rest;
     if (!first_word(args, from, sizeof(from), &rest) ||
@@ -204,7 +205,7 @@ void cmd_fs_copy(const char *args) {
     if ((r = fs_write(to, "", 0)) != FS_OK) { report(r); return; }
     for (uint64_t off = 0; off < size; ) {
         size_t got;
-        if ((r = fs_read(from, off, copy_buf, sizeof(copy_buf), &got)) != FS_OK) break;
+        if ((r = fs_read(from, off, copy_buf, COPY_BUF, &got)) != FS_OK) break;
         if (got == 0) break;
         if ((r = fs_append(to, copy_buf, got)) != FS_OK) break;
         off += got;
@@ -252,8 +253,7 @@ static uint8_t pattern_byte(uint64_t pos) {
     return (uint8_t)((pos * 2654435761u) >> 13);
 }
 
-void cmd_fs_test(const char *args) {
-    (void)args;
+static void self_test(uint8_t *copy_buf) {
     const char *name = "fstest.tmp";
     struct fs_info info;
     fs_get_info(&info);
@@ -268,8 +268,8 @@ void cmd_fs_test(const char *args) {
     /* Measure free space with the (empty) file already there: creating it
        can give its folder a block, which the folder keeps afterwards. */
     if (r == FS_OK) fs_get_info(&info);
-    for (uint64_t off = 0; off < size && r == FS_OK; off += sizeof(copy_buf)) {
-        size_t n = size - off < sizeof(copy_buf) ? (size_t)(size - off) : sizeof(copy_buf);
+    for (uint64_t off = 0; off < size && r == FS_OK; off += COPY_BUF) {
+        size_t n = size - off < COPY_BUF ? (size_t)(size - off) : COPY_BUF;
         for (size_t i = 0; i < n; i++) copy_buf[i] = pattern_byte(off + i);
         r = fs_append(name, copy_buf, n);
     }
@@ -283,7 +283,7 @@ void cmd_fs_test(const char *args) {
     bool ok = got_size == size;
     for (uint64_t off = 0; ok && off < size; ) {
         size_t got;
-        if (fs_read(name, off, copy_buf, sizeof(copy_buf), &got) != FS_OK || got == 0) { ok = false; break; }
+        if (fs_read(name, off, copy_buf, COPY_BUF, &got) != FS_OK || got == 0) { ok = false; break; }
         for (size_t i = 0; i < got; i++)
             if (copy_buf[i] != pattern_byte(off + i)) { ok = false; break; }
         off += got;
@@ -320,4 +320,21 @@ void cmd_fs_pwd(const char *args) {
     fs_cwd(path, sizeof(path));
     kprint(path);
     kputc('\n');
+}
+
+/* These two need a 16 KiB buffer; each run gets its own, since a command
+   running in the background ('bg') may overlap with one in front. */
+void cmd_fs_copy(const char *args) {
+    uint8_t *buf = kmalloc(COPY_BUF);
+    if (!buf) { kprint("Out of memory.\n"); return; }
+    copy_file(args, buf);
+    kfree(buf);
+}
+
+void cmd_fs_test(const char *args) {
+    (void)args;
+    uint8_t *buf = kmalloc(COPY_BUF);
+    if (!buf) { kprint("Out of memory.\n"); return; }
+    self_test(buf);
+    kfree(buf);
 }

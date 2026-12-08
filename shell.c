@@ -22,6 +22,8 @@
 #include "editor.h"
 #include "gfx.h"
 #include "mouse.h"
+#include "thread.h"
+#include "heap.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -205,13 +207,109 @@ static void cmd_mouse(const char *args) {
     kprint("\nThe scroll wheel scrolls the terminal.\n");
 }
 
+/* ---------- Multitasking ---------- */
+static void run_line(const char *line);
+
+/* A background command: runs the line in its own thread, saves whatever
+   it changed, says it's finished, and the thread ends. */
+struct bg_job { char line[LINE_MAX]; };
+
+static void bg_thread(void *arg) {
+    struct bg_job *job = arg;
+    run_line(job->line);
+    if (fs_has_changes()) fs_sync();
+    kprint("[");
+    kprint_dec((uint32_t)thread_id());
+    kprint("] done: ");
+    kprint(job->line);
+    kputc('\n');
+    kfree(job);
+}
+
+static void cmd_bg(const char *args) {
+    if (!*args) { kprint("usage: bg <command>   e.g. 'bg fstest', then keep typing\n"); return; }
+    /* The editor needs the keyboard and the screen to itself. */
+    if (strncmp(args, "edit", 4) == 0 || strncmp(args, "bg", 2) == 0 || strncmp(args, "rerun", 5) == 0) {
+        kprint("That one can't run in the background.\n");
+        return;
+    }
+    struct bg_job *job = kmalloc(sizeof *job);
+    if (!job) { kprint("Out of memory.\n"); return; }
+    size_t n = strlen(args);
+    if (n >= LINE_MAX) n = LINE_MAX - 1;
+    memcpy(job->line, args, n);
+    job->line[n] = '\0';
+    int id = thread_create(job->line, bg_thread, job);
+    if (id < 0) { kfree(job); kprint("Couldn't start it: too many threads, or out of memory.\n"); return; }
+    kprint("["); kprint_dec((uint32_t)id); kprint("] started: "); kprint(job->line); kputc('\n');
+}
+
+static void print_seconds(uint32_t ticks) {   /* e.g. 12.3 s */
+    kprint_dec(ticks / TIMER_HZ);
+    kputc('.');
+    kprint_dec((ticks % TIMER_HZ) * 10 / TIMER_HZ);
+    kprint(" s");
+}
+
+static void cmd_threads(const char *args) {
+    (void)args;
+    static const char *const states[] = { "free", "ready", "running", "sleeping", "waiting", "ending" };
+    struct thread_info list[THREAD_MAX];
+    size_t n = thread_list(list, THREAD_MAX);
+    uint32_t now = timer_ticks();
+    kprint("  ID  STATE      CPU TIME   NAME\n");
+    for (size_t i = 0; i < n; i++) {
+        kprint("  ");
+        if (list[i].id < 10) kputc(' ');
+        kprint_dec((uint32_t)list[i].id);
+        kprint("  ");
+        const char *st = states[list[i].state];
+        kprint(st);
+        for (size_t k = strlen(st); k < 11; k++) kputc(' ');
+        size_t tl = 0;                             /* digits, to right-align the CPU time */
+        uint32_t secs = list[i].cpu_ticks / TIMER_HZ;
+        do { tl++; secs /= 10; } while (secs);
+        for (size_t k = tl; k < 4; k++) kputc(' ');
+        print_seconds(list[i].cpu_ticks);
+        kprint("   ");
+        kprint(list[i].name);
+        if (strcmp(list[i].name, "idle") == 0 && now > 0) {
+            kprint("  (CPU resting "); kprint_dec(list[i].cpu_ticks * 100 / now); kprint("% of the time)");
+        }
+        kputc('\n');
+    }
+}
+
+static void cmd_kill(const char *args) {
+    uint32_t id = 0;
+    const char *p = args;
+    while (*p >= '0' && *p <= '9') id = id * 10 + (uint32_t)(*p++ - '0');
+    if (p == args || *p) { kprint("usage: kill <id>   (see 'threads')\n"); return; }
+    if (id <= 1) { kprint("Thread 1 is the shell itself; it can't be stopped.\n"); return; }
+    if (thread_kill((int)id)) { kprint("Stopped thread "); kprint_dec(id); kprint(".\n"); }
+    else kprint("No such thread (or it can't be stopped).\n");
+}
+
+/* Keeps the CPU busy for a while, to see threads taking turns. */
+static void cmd_spin(const char *args) {
+    uint32_t secs = 0;
+    for (const char *p = args; *p >= '0' && *p <= '9'; p++) secs = secs * 10 + (uint32_t)(*p - '0');
+    if (secs == 0 || secs > 600) { kprint("usage: spin <seconds>   (1-600)\n"); return; }
+    uint32_t end = timer_ticks() + secs * TIMER_HZ;
+    volatile uint64_t loops = 0;
+    while ((int32_t)(timer_ticks() - end) < 0) loops++;
+    kprint("Spun "); kprint_dec((uint32_t)(loops / 1000000)); kprint(" million times in ");
+    kprint_dec(secs); kprint(" s.\n");
+}
+
 static void cmd_about(const char *args) {
     (void)args;
     kprint("MyOS Edition 6: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
-    kprint("          graphics (or VGA text) + serial console, PS/2 and USB mice, heap, PCI, MyFS 2:\n");
-    kprint("          files and folders on an IDE or SATA disk, saved after every command,\n");
-    kprint("          checked after a crash, and a full-screen text editor.\n");
+    kprint("          graphics (or VGA text) + serial console, PS/2 and USB mice,\n");
+    kprint("          threads (multitasking), heap, PCI, and MyFS 2: files and folders on\n");
+    kprint("          an IDE or SATA disk, saved after every command, checked after a\n");
+    kprint("          crash, and a full-screen text editor.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
@@ -268,6 +366,11 @@ static const struct command commands[] = {
     { "secwrite", "   secwrite <n> <text>: overwrite a sector", cmd_disk_write},
     { "meminfo", "page allocator and heap usage", cmd_mem_info},
     { "memtest", "self-test the memory allocators", cmd_mem_test},
+    { "THREAD COMMANDS", NULL, NULL},
+    { "bg",      "bg <command>: run a command in the background", cmd_bg },
+    { "threads", "list the running threads", cmd_threads },
+    { "kill",    "kill <id>: stop a background thread", cmd_kill },
+    { "spin",    "spin <seconds>: keep the CPU busy (to watch threads share it)", cmd_spin },
     { "HARDWARE COMMANDS", NULL, NULL},
     { "pci",    "list the devices on the PCI bus",   cmd_pci_list },
     { "usb",    "list USB controllers and devices",  cmd_usb_list },
