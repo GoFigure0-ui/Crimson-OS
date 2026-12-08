@@ -25,6 +25,7 @@
 #include "thread.h"
 #include "heap.h"
 #include "wm.h"
+#include "aicmds.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -381,6 +382,9 @@ static const struct command commands[] = {
     { "threads", "list the running threads", cmd_threads },
     { "kill",    "kill <id>: stop a background thread", cmd_kill },
     { "spin",    "spin <seconds>: keep the CPU busy (to watch threads share it)", cmd_spin },
+    { "AI COMMANDS", NULL, NULL},
+    { "ai",      "ai <question>: ask the built-in AI (a small model; Ctrl+C stops it)", cmd_ai },
+    { "do",      "do <request>: the AI picks a command for it, and asks before changing files", cmd_do },
     { "HARDWARE COMMANDS", NULL, NULL},
     { "pci",    "list the devices on the PCI bus",   cmd_pci_list },
     { "usb",    "list USB controllers and devices",  cmd_usb_list },
@@ -431,6 +435,8 @@ static void run_line(const char *line) {
     for (size_t i = 0; i < name_len; i++) kputc(p[i]);
     kprint("   (type 'help' for a list)\n");
 }
+
+void shell_execute(const char *line) { run_line(line); }
 
 /* ---------- Presets for rerun ----------
    Kept in an ordinary file called "presets", one per line:

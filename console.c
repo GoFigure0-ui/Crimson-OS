@@ -364,6 +364,7 @@ void console_clear(void) {
 }
 
 void console_set_color(uint8_t color) { me()->color = color; }
+uint8_t console_get_color(void) { return me()->color; }
 
 void console_scroll_by(struct console *c, int lines) {
     int32_t max = (int32_t)(c->top - oldest_line(c));   /* can't go further back than this */

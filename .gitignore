@@ -12,3 +12,4 @@ qemu.log
 
 # macOS folder settings
 .DS_Store
+model-src/

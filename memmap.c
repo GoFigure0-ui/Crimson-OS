@@ -29,6 +29,14 @@ struct multiboot_mmap_entry {
 } __attribute__((packed));
 
 #define MB_FLAG_MEM  (1 << 0)
+#define MB_FLAG_MODS (1 << 3)
+
+/* A file GRUB loaded for us ("module" line in grub.cfg). */
+struct multiboot_module {
+    uint32_t start, end;     /* where it is in memory: [start, end) */
+    uint32_t name;           /* address of its command line, e.g. "/boot/ai.myai" */
+    uint32_t reserved;
+} __attribute__((packed));
 #define MB_FLAG_MMAP (1 << 6)
 
 /* Symbols defined in linker.ld. Only their addresses are meaningful. */
@@ -127,14 +135,31 @@ bool memmap_region(size_t i, uint64_t *base, uint64_t *len, uint32_t *type) {
     return false;
 }
 
-size_t memmap_boot_data(uint32_t starts[2], uint32_t ends[2]) {
+bool memmap_module(size_t i, uint32_t *start, uint32_t *end) {
+    if (!info || !(info->flags & MB_FLAG_MODS) || i >= info->mods_count) return false;
+    const struct multiboot_module *m = (const struct multiboot_module *)(uintptr_t)info->mods_addr;
+    *start = m[i].start;
+    *end   = m[i].end;
+    return true;
+}
+
+size_t memmap_boot_data(uint32_t starts[MEMMAP_BOOT_RANGES], uint32_t ends[MEMMAP_BOOT_RANGES]) {
     if (!info) return 0;
+    size_t n = 0;
     /* The full Multiboot 1 information structure is 116 bytes; we only
        declare the fields we use, so reserve the real size. */
-    starts[0] = (uint32_t)(uintptr_t)info;
-    ends[0]   = (uint32_t)(uintptr_t)info + 116;
-    if (!(info->flags & MB_FLAG_MMAP)) return 1;
-    starts[1] = info->mmap_addr;
-    ends[1]   = info->mmap_addr + info->mmap_length;
-    return 2;
+    starts[n] = (uint32_t)(uintptr_t)info;
+    ends[n++] = (uint32_t)(uintptr_t)info + 116;
+    if (info->flags & MB_FLAG_MMAP) {
+        starts[n] = info->mmap_addr;
+        ends[n++] = info->mmap_addr + info->mmap_length;
+    }
+    /* Modules: the list of them, and the first two files themselves. */
+    if ((info->flags & MB_FLAG_MODS) && info->mods_count) {
+        starts[n] = info->mods_addr;
+        ends[n++] = info->mods_addr + info->mods_count * sizeof(struct multiboot_module);
+        for (size_t i = 0; i < info->mods_count && n < MEMMAP_BOOT_RANGES; i++)
+            memmap_module(i, &starts[n], &ends[n]), n++;
+    }
+    return n;
 }

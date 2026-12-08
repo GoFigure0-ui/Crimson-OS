@@ -23,16 +23,33 @@ all: myos.iso
 %.o: %.c $(HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# The AI's maths (llm.c) is the one file that uses floating point (SSE).
+# thread.c saves the SSE registers when it switches threads; interrupt
+# handlers don't touch them, since everything else is built without.
+# -fno-math-errno lets sqrtf be a single instruction instead of a call.
+# -fno-tree-vectorize: plain code turned out faster than SSE vector code
+# under emulation (QEMU, as in UTM on a Mac with Apple silicon).
+llm.o: llm.c llm.h
+	$(CC) $(filter-out -mgeneral-regs-only,$(CFLAGS)) -msse2 -fno-math-errno -fno-tree-vectorize -c $< -o $@
+
 %.o: %.s
 	$(AS) $< -o $@
 
 myos.bin: $(OBJS) linker.ld
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) -lgcc
 
-myos.iso: myos.bin grub.cfg
+# The built-in AI's model, made by tools/export.py and tools/mkmodel.c (see
+# tools/README-ai.md). If it's missing, the ISO is built without it and
+# the 'ai' and 'do' commands say so.
+AI_MODEL = model-src/smollm2-135m.myai
+AI_KV    = model-src/ai.kv
+
+myos.iso: myos.bin grub.cfg $(wildcard $(AI_MODEL) $(AI_KV))
 	mkdir -p isodir/boot/grub
 	cp myos.bin isodir/boot/myos.bin
 	cp grub.cfg isodir/boot/grub/grub.cfg
+	if [ -f "$(AI_MODEL)" ]; then cp "$(AI_MODEL)" isodir/boot/ai.myai; else rm -f isodir/boot/ai.myai; fi
+	if [ -f "$(AI_KV)" ]; then cp "$(AI_KV)" isodir/boot/ai.kv; else rm -f isodir/boot/ai.kv; fi
 	$(GRUB_MKRESCUE) -o myos.iso isodir
 
 # Optional: needs "brew install qemu". Serial output appears in Terminal.

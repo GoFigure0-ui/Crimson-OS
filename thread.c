@@ -30,6 +30,10 @@ struct thread {
     bool     kill_pending;
     void    *console;             /* where it prints (NULL: the main console) */
     uint32_t cwd;                 /* current folder (0: the top) */
+    /* The SSE (floating-point) registers while not running, saved with
+       FXSAVE. Only the AI (llm.c) uses them; the rest of the kernel is
+       built without floating point. */
+    uint8_t  fpu[512] __attribute__((aligned(16)));
 };
 
 static struct thread threads[THREAD_MAX];
@@ -38,6 +42,7 @@ static int  idle = -1;
 static int  next_id = 1;
 static bool running = false;
 static volatile bool need_resched = false;
+static uint8_t fpu_clean[512] __attribute__((aligned(16)));   /* what a new thread starts with */
 
 #define STACK_PAGES (THREAD_STACK / PAGE_SIZE)
 
@@ -75,6 +80,7 @@ int thread_create(const char *name, void (*fn)(void *), void *arg) {
     t->id = next_id++;
     copy_name(t->name, name);
     t->stack = stack;
+    memcpy(t->fpu, fpu_clean, sizeof fpu_clean);
     t->started = timer_ticks();
     if (running) {                            /* inherit the creator's window and folder */
         t->console = threads[current].console;
@@ -99,7 +105,25 @@ int thread_create(const char *name, void (*fn)(void *), void *arg) {
     return id;
 }
 
+/* Switches on SSE, which the CPU starts with off: CR0.EM off (no
+   emulation), CR0.MP on, CR4.OSFXSR (we save the registers with FXSAVE)
+   and CR4.OSXMMEXCPT (report SSE errors as exception 19 — though with all
+   of them masked, as below, none are raised). */
+static void sse_init(void) {
+    uint64_t cr0, cr4;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+    cr0 = (cr0 & ~(1ull << 2)) | (1ull << 1);
+    __asm__ volatile ("mov %0, %%cr0" :: "r"(cr0));
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ull << 9) | (1ull << 10);
+    __asm__ volatile ("mov %0, %%cr4" :: "r"(cr4));
+    uint32_t mxcsr = 0x1F80;                  /* all SSE exceptions masked, round to nearest */
+    __asm__ volatile ("fninit; ldmxcsr %0" :: "m"(mxcsr));
+    __asm__ volatile ("fxsave %0" : "=m"(fpu_clean));
+}
+
 void thread_init(void) {
+    sse_init();
     memset(threads, 0, sizeof threads);
     struct thread *main = &threads[0];
     main->state = T_RUNNING;
@@ -264,6 +288,10 @@ struct registers *thread_schedule(struct registers *r, bool tick) {
         }
     }
 
+    if (next != current) {                    /* swap the SSE registers too */
+        __asm__ volatile ("fxsave %0"  : "=m"(threads[current].fpu));
+        __asm__ volatile ("fxrstor %0" :: "m"(threads[next].fpu));
+    }
     current = next;
     threads[next].state = T_RUNNING;
     return threads[next].regs;

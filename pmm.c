@@ -20,7 +20,7 @@
 #include "thread.h"
 
 #define MAX_ADDR     0x100000000ULL   /* 4 GiB */
-#define MAX_RESERVED 8
+#define MAX_RESERVED 12
 
 extern char kernel_start[], kernel_end[];   /* from linker.ld */
 
@@ -85,7 +85,7 @@ bool pmm_init(void) {
     /* Things the bitmap must not be placed on (and that are never handed out). */
     add_reserved(0, 0x100000);                                       /* first MiB */
     add_reserved((uint32_t)(uintptr_t)kernel_start, align_up((uint32_t)(uintptr_t)kernel_end));
-    uint32_t bs[2], be[2];
+    uint32_t bs[MEMMAP_BOOT_RANGES], be[MEMMAP_BOOT_RANGES];
     size_t nboot = memmap_boot_data(bs, be);
     for (size_t i = 0; i < nboot; i++) add_reserved(align_down(bs[i]), align_up(be[i]));
 

@@ -15,9 +15,14 @@ void memmap_print(void);
 /* For the page allocator: region i of the map (false when i is past the end). */
 bool memmap_region(size_t i, uint64_t *base, uint64_t *len, uint32_t *type);
 
-/* Where GRUB's information and memory map sit in memory, so the allocator
-   can avoid handing those bytes out. Fills up to 2 [start, end) ranges and
-   returns how many. */
-size_t memmap_boot_data(uint32_t starts[2], uint32_t ends[2]);
+/* Where GRUB's information, memory map and loaded files sit in memory, so
+   the allocator can avoid handing those bytes out. Fills up to
+   MEMMAP_BOOT_RANGES [start, end) ranges and returns how many. */
+#define MEMMAP_BOOT_RANGES 5
+size_t memmap_boot_data(uint32_t starts[MEMMAP_BOOT_RANGES], uint32_t ends[MEMMAP_BOOT_RANGES]);
+
+/* File i that GRUB loaded alongside the kernel (a "module"): where it is.
+   False if there's no such file. */
+bool memmap_module(size_t i, uint32_t *start, uint32_t *end);
 
 #endif

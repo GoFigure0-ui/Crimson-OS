@@ -22,6 +22,7 @@ void console_set_area(int x, int y, size_t cols, size_t rows);
 void console_init(void);
 void console_clear(void);             /* blank the screen and history, cursor to top-left */
 void console_set_color(uint8_t color);  /* high 4 bits = background, low 4 = foreground */
+uint8_t console_get_color(void);
 void kputc(char c);
 void kprint(const char *s);
 void kprint_hex(uint32_t n);            /* prints like 0x0000002A */
