@@ -38,6 +38,7 @@ void isr_handler(struct registers *r) {
             __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
             kprint("faulting address="); kprint_hex64(cr2); kprint("\n");
         }
+        console_panic_flush();    /* graphics mode: get it on screen */
         for (;;) __asm__ volatile ("cli; hlt");
     }
 

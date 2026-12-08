@@ -1,12 +1,23 @@
-/* console.h — text output to the screen (VGA) and serial port (COM1). */
+/* console.h — text output to the screen (VGA text mode, or text drawn on the
+   graphics screen) and the serial port (COM1). */
 #ifndef CONSOLE_H
 #define CONSOLE_H
 
 #include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
 
-#define CONSOLE_ROWS    25
-#define CONSOLE_COLS    80
-#define CONSOLE_HISTORY 200   /* lines kept for scrolling back */
+#define CONSOLE_HISTORY  200   /* lines kept for scrolling back */
+#define CONSOLE_MAX_ROWS 70    /* the biggest the text area can be */
+#define CONSOLE_MAX_COLS 240
+
+/* The size of the text area: 80x25 in text mode, bigger in graphics mode. */
+size_t console_rows(void);
+size_t console_cols(void);
+
+/* Graphics mode: call before console_init() to say where on the screen the
+   text goes (top-left pixel) and how many characters fit. */
+void console_set_area(int x, int y, size_t cols, size_t rows);
 
 void console_init(void);
 void console_clear(void);             /* blank the screen and history, cursor to top-left */
@@ -26,15 +37,27 @@ void console_scroll(int lines);
    Between begin and end, build a frame with console_cell() and show it
    with console_present(); normal output (kprint) shouldn't be used.
    console_fullscreen_end() brings back the normal console as it was. */
-#include <stddef.h>
 void console_fullscreen_begin(void);
 void console_cell(size_t column, size_t row, char c, uint8_t attr);
 void console_present(size_t cursor_column, size_t cursor_row);
 void console_fullscreen_end(void);
 
+/* Graphics mode. Text appears on screen a moment after it's printed (up
+   to 33 times a second); console_flush() shows it straight away. */
+void console_flush(void);
+void console_panic_flush(void);   /* after a crash, ignoring everything */
+/* While the boot screen is up, only the last `lines` lines show, small and
+   dim, at x,y. console_boot_log_off() brings back the normal text area. */
+void console_boot_log(int x, int y, size_t lines);
+void console_boot_log_off(void);
+/* For drawing elsewhere on the screen without the timer drawing text at
+   the same moment. */
+void console_lock(void);
+void console_unlock(void);
+bool console_busy(void);
+
 /* The serial port (COM1), for typing into MyOS from another machine or a
    terminal. console_init() checks whether the port exists. */
-#include <stdbool.h>
 bool console_serial_present(void);
 bool serial_has_char(void);       /* a received byte is waiting */
 char serial_read_char(void);      /* take it (check serial_has_char first) */

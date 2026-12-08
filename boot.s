@@ -11,7 +11,8 @@
 
 .set ALIGN,    1<<0              /* align modules on page boundaries */
 .set MEMINFO,  1<<1              /* ask GRUB for a memory map */
-.set FLAGS,    ALIGN | MEMINFO
+.set VIDEO,    1<<2              /* ask GRUB for a graphics screen (below) */
+.set FLAGS,    ALIGN | MEMINFO | VIDEO
 .set MAGIC,    0x1BADB002        /* Multiboot 1 magic number */
 .set CHECKSUM, -(MAGIC + FLAGS)  /* magic + flags + checksum must equal 0 */
 
@@ -20,12 +21,23 @@
 .long MAGIC
 .long FLAGS
 .long CHECKSUM
+/* Load addresses: only used with flag bit 16, which we don't set, but they
+   must be here so the video fields land at the right offsets. */
+.long 0, 0, 0, 0, 0
+/* The screen we'd like: graphics (0), 1280 x 720 (16:9), 32 bits per pixel.
+   grub.cfg lists what to try if the machine can't do exactly that. */
+.long 0
+.long 1280
+.long 720
+.long 32
 
 /* 16 KiB stack, and the page tables. .bss is zeroed by GRUB, so every page
    table entry starts out "not present". */
 .section .bss
 .align 4096
 pml4:       .skip 4096           /* level 4: one entry used, covering 512 GiB */
+
+.global pdpt                     /* gfx.c adds to it for a framebuffer above 4 GiB */
 pdpt:       .skip 4096           /* level 3: four entries used, 1 GiB each */
 page_dirs:  .skip 4096 * 4       /* level 2: 4 x 512 entries, 2 MiB pages */
 .align 16

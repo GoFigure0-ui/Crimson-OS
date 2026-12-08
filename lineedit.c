@@ -171,7 +171,7 @@ static void complete(struct line *l, line_completer completer) {
     size_t column = 0;
     for (size_t i = 0; i < n; i++) {
         size_t w = strlen(choices[i]) + 2;
-        if (column > 0 && column + w > CONSOLE_COLS - 1) { kputc('\n'); column = 0; }
+        if (column > 0 && column + w > console_cols() - 1) { kputc('\n'); column = 0; }
         kprint(choices[i]);
         kprint("  ");
         column += w;

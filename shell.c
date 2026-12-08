@@ -20,6 +20,7 @@
 #include "fs.h"
 #include "acpi.h"
 #include "editor.h"
+#include "gfx.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -185,11 +186,19 @@ static void cmd_reboot(const char *args) {
 
 static void cmd_about(const char *args) {
     (void)args;
-    kprint("MyOS: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
+    kprint("MyOS Edition 6: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
-    kprint("          VGA + serial console, heap, PCI, and MyFS 2: files and folders on an\n");
-    kprint("          IDE disk, saved after every command, checked after a crash, and a\n");
-    kprint("          full-screen text editor.\n");
+    kprint("          graphics (or VGA text) + serial console, heap, PCI, and MyFS 2:\n");
+    kprint("          files and folders on an IDE disk, saved after every command,\n");
+    kprint("          checked after a crash, and a full-screen text editor.\n");
+    if (gfx_active()) {
+        kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
+        kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
+        kprint_dec((uint32_t)console_cols()); kputc('x'); kprint_dec((uint32_t)console_rows());
+        kprint(" characters\n");
+    } else {
+        kprint("Screen:   text mode, 80x25 characters\n");
+    }
     kprint("Developed by Nicholas Totev, with a friendly dose of Anthropic's Claude.\n");
 }
 

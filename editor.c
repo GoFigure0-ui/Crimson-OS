@@ -10,7 +10,7 @@
    cheap however big the file is, and saving is one write once the gap
    is moved to the end. When the gap runs out, the block is doubled.
 
-   The screen shows a title bar, 22 lines of text, a message line and a
+   The screen shows a title bar, the lines of text, a message line and a
    line of key help. Long lines scroll sideways rather than wrap. */
 
 #include <stdint.h>
@@ -22,11 +22,13 @@
 #include "fs.h"
 #include "pmm.h"
 #include "string.h"
+#include "ui.h"
 
-#define TEXT_ROWS   22                  /* screen rows 1-22 */
-#define MSG_ROW     23
-#define HELP_ROW    24
-#define COLS        CONSOLE_COLS
+/* The screen's size depends on the mode (80x25 in text mode). */
+#define TEXT_ROWS   ((int)console_rows() - 3)   /* screen rows 1 .. rows-3 */
+#define MSG_ROW     (console_rows() - 2)
+#define HELP_ROW    (console_rows() - 1)
+#define COLS        console_cols()
 #define TAB_WIDTH   4
 #define MAX_FILE    (32u * 1024 * 1024) /* largest file it will open */
 #define CUT_MAX     65536
@@ -96,7 +98,7 @@ static bool   goal_valid;
 static bool   modified;
 static bool   last_was_cut;
 static char   path[FS_PATH_MAX];
-static char   message[COLS + 1];
+static char   message[CONSOLE_MAX_COLS + 1];
 static char   find_text[64];
 static char   cut_buf[CUT_MAX];
 static size_t cut_len;
@@ -170,7 +172,7 @@ static void keep_cursor_visible(void) {
     if (top > cursor) top = line_start(cursor);
     if (top > 0 && at(top - 1) != '\n') top = line_start(top);   /* a line above was joined to it */
     top_line = cur_line - count_newlines(top, cursor);
-    while (cur_line - top_line >= TEXT_ROWS) {
+    while (cur_line - top_line >= (size_t)TEXT_ROWS) {
         top = line_end(top) + 1;
         top_line++;
     }
@@ -307,7 +309,7 @@ static void draw(const char *prompt_text, size_t prompt_cursor) {
 
     /* The text. */
     size_t p = top, len = length();
-    for (size_t r = 0; r < TEXT_ROWS; r++) {
+    for (size_t r = 0; r < (size_t)TEXT_ROWS; r++) {
         size_t row = 1 + r;
         for (size_t x = 0; x < COLS; x++) console_cell(x, row, ' ', ATTR_TEXT);
         if (top_line + r > total_lines) { console_cell(0, row, '~', ATTR_DIM); continue; }
@@ -347,7 +349,7 @@ static void draw(const char *prompt_text, size_t prompt_cursor) {
    answer. Enter accepts; Esc or Ctrl+C cancels (returns false). */
 static bool ask(const char *question, char *answer, size_t max) {
     size_t qlen = strlen(question), n = strlen(answer);
-    char line[COLS + 1];
+    char line[CONSOLE_MAX_COLS + 1];
     for (;;) {
         size_t k = 0;
         for (size_t i = 0; i < qlen && k < COLS; i++) line[k++] = question[i];
@@ -480,6 +482,15 @@ void cmd_edit(const char *args) {
     cut_len = 0;
     set_message(is_new ? "New file: it's created when you save (Ctrl+S)." : "Ctrl+S saves, Ctrl+Q quits.", NULL);
 
+    /* Graphics mode: the window's title shows the file's name. */
+    char win_title[FS_NAME_MAX + 9] = "EDITOR: ";
+    const char *base = path;
+    for (const char *p = path; *p; p++) if (*p == '/' && p[1]) base = p + 1;
+    size_t tn = 8;
+    for (const char *p = base; *p && tn < sizeof win_title - 1; p++) win_title[tn++] = *p;
+    win_title[tn] = '\0';
+    ui_set_window(win_title, "Editor");
+
     console_fullscreen_begin();
     for (;;) {
         keep_cursor_visible();
@@ -513,6 +524,7 @@ void cmd_edit(const char *args) {
             case KEY_CTRL('x'):
                 if (confirm_quit()) {
                     console_fullscreen_end();
+                    ui_set_window(NULL, NULL);
                     pmm_free_pages((uint32_t)(uintptr_t)buf, buf_pages);
                     return;
                 }

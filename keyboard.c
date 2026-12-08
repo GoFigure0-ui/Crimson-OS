@@ -188,6 +188,10 @@ static char next_key(void) {
             __asm__ volatile ("sti");
             return c;
         }
+        __asm__ volatile ("sti");
+        console_flush();                /* show what's been printed before waiting */
+        __asm__ volatile ("cli");
+        if (head != tail) continue;
         __asm__ volatile ("sti; hlt");  /* sleep until the next interrupt */
     }
 }
@@ -205,8 +209,8 @@ char kbd_getchar(void) {
         char c = next_key();
         /* Scroll keys move the console's view and are not passed on. */
         switch (c) {
-            case KEY_PAGE_UP:   console_scroll(CONSOLE_ROWS - 1);    break;
-            case KEY_PAGE_DOWN: console_scroll(-(CONSOLE_ROWS - 1)); break;
+            case KEY_PAGE_UP:   console_scroll((int)console_rows() - 1);    break;
+            case KEY_PAGE_DOWN: console_scroll(-((int)console_rows() - 1)); break;
             case KEY_LINE_UP:   console_scroll(1);  break;
             case KEY_LINE_DOWN: console_scroll(-1); break;
             default: return c;

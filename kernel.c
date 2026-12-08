@@ -15,9 +15,13 @@
 #include "pci.h"
 #include "usb.h"
 #include "usbkbd.h"
+#include "gfx.h"
+#include "ui.h"
 
 /* magic and info_addr come from GRUB, via boot.s. */
 void kernel_main(uint32_t magic, uint32_t info_addr) {
+    gfx_init(magic, info_addr);  /* the graphics screen GRUB set up, if any */
+    ui_init();        /* where everything goes on it */
     console_init();
 
     gdt_init();       /* our own memory segments */
@@ -27,6 +31,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     bool have_keyboard = keyboard_init();  /* IRQ 1: key presses */
     bool have_serial = serial_input_init(); /* IRQ 4: typing over the serial port */
     __asm__ volatile ("sti");  /* interrupts on */
+    ui_boot_start();  /* graphics: the boot screen's logo */
 
     kprint("Hello from my kernel!\n");
     console_set_color(0x0A);  /* light green */
@@ -59,6 +64,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
 
     fs_init();        /* the disk and its files */
     kprint("\nType 'help' to see the available commands.\n\n");
+    ui_boot_finish(); /* graphics: from the boot screen to the desktop */
 
     shell_run();
 }
