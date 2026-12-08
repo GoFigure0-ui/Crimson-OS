@@ -28,6 +28,7 @@
 #include "keyboard.h"
 #include "timer.h"
 #include "string.h"
+#include "fs.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
 
@@ -48,6 +49,7 @@ struct process {
     char     name[NAME_MAX];
     uint64_t entry, rsp, argc, argv;
     uint64_t image_lo, image_hi;     /* where its code and data are */
+    uint64_t heap_lo, brk;           /* its heap: [heap_lo, brk), grown with SYS_SBRK */
     int      exit_code;
     bool     crashed;
 };
@@ -240,6 +242,7 @@ static const char *load_elf(struct process *p, const uint8_t *file, uint32_t siz
         if (s->vaddr + s->memsz > p->image_hi) p->image_hi = s->vaddr + s->memsz;
     }
     if (p->image_hi == 0) return "the file has nothing to load";
+    p->heap_lo = p->brk = (p->image_hi + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
     if (h->entry < p->image_lo || h->entry >= p->image_hi) return "its starting point is outside it";
     p->entry = h->entry;
     return NULL;
@@ -387,27 +390,119 @@ void process_fault(struct registers *r) {
 }
 
 /* ---------- System calls ----------
-   rax = which one, arguments in rdi, rsi, rdx; the result goes back in rax.
-   The numbers are shared with apps/myos.h. */
-enum { SYS_EXIT, SYS_WRITE, SYS_GETKEY, SYS_KEY_WAITING, SYS_SLEEP, SYS_UPTIME, SYS_CLEAR, SYS_COLOR };
+   rax = which one, arguments in rdi, rsi, rdx and r10; the result goes back
+   in rax (negative = an error; for files, minus an fs_result). The numbers
+   are shared with apps/libmyos.c. */
+enum {
+    SYS_EXIT, SYS_WRITE, SYS_GETKEY, SYS_KEY_WAITING, SYS_SLEEP, SYS_UPTIME, SYS_CLEAR, SYS_COLOR,
+    SYS_SBRK,                                        /* V2: memory */
+    SYS_FILE_READ, SYS_FILE_WRITE, SYS_FILE_INFO, SYS_FILE_DELETE,   /* V2: files */
+    SYS_DIR_LIST, SYS_MKDIR, SYS_RENAME,
+};
 
-/* Is [va, va+len) memory the program owns? (Never trust a program's pointers.) */
+#define HEAP_LIMIT (USER_TOP - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
+#define BAD ((uint64_t)-1)
+
+/* Is [va, va+len) memory the program owns? Never trust a program's pointers:
+   one pointing into the kernel would otherwise make MyOS read or write
+   kernel memory on the program's behalf. */
 static bool user_range(const struct process *p, uint64_t va, uint64_t len) {
     if (va + len < va) return false;
     if (va >= p->image_lo && va + len <= p->image_hi) return true;
+    if (va >= p->heap_lo && va + len <= p->brk) return true;
     return va >= USER_TOP - USER_STACK_SIZE && va + len <= USER_TOP;
+}
+
+/* Copies a path (a '\0'-ended string in the program's memory) into `out`. */
+static bool get_path(const struct process *p, uint64_t va, char *out) {
+    for (size_t i = 0; i < FS_PATH_MAX; i++) {
+        if (!user_range(p, va + i, 1)) return false;
+        out[i] = *(const char *)(uintptr_t)(va + i);
+        if (!out[i]) return true;
+    }
+    return false;                                  /* too long */
+}
+
+/* What a program's folder listing gets (apps/myos.h has the same). */
+struct user_entry { char name[64]; int64_t size; int32_t is_dir; int32_t reserved; };
+struct user_info  { int64_t size; int32_t is_dir; int32_t reserved; };
+
+static uint64_t sys_sbrk(struct process *p, int64_t change) {
+    uint64_t old = p->brk, new = old + (uint64_t)change;
+    if (new < p->heap_lo || new > HEAP_LIMIT) return BAD;
+    for (uint64_t va = (old + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1); va < new; va += PAGE_SIZE)
+        if (!map_page(p->cr3, va)) return BAD;     /* (pages already given stay; it's all freed at the end) */
+    p->brk = new;
+    return old;
+}
+
+static uint64_t fs_status(enum fs_result r) { return r == FS_OK ? 0 : (uint64_t)-(int64_t)r; }
+
+static uint64_t sys_files(struct process *p, struct registers *r) {
+    char path[FS_PATH_MAX], path2[FS_PATH_MAX];
+    if (!get_path(p, r->rdi, path)) return BAD;
+    switch (r->rax) {
+        case SYS_FILE_READ: {                      /* (path, buf, len, offset) -> bytes read */
+            if (r->rdx > (16u << 20) || !user_range(p, r->rsi, r->rdx)) return BAD;
+            size_t got = 0;
+            enum fs_result e = fs_read(path, r->r10, (void *)(uintptr_t)r->rsi, r->rdx, &got);
+            return e == FS_OK ? got : fs_status(e);
+        }
+        case SYS_FILE_WRITE:                       /* (path, buf, len, append?) */
+            if (r->rdx > (16u << 20) || !user_range(p, r->rsi, r->rdx)) return BAD;
+            return fs_status(r->r10 ? fs_append(path, (const void *)(uintptr_t)r->rsi, r->rdx)
+                                    : fs_write(path, (const void *)(uintptr_t)r->rsi, r->rdx));
+        case SYS_FILE_INFO: {                      /* (path, struct user_info *) */
+            if (!user_range(p, r->rsi, sizeof(struct user_info))) return BAD;
+            struct fs_stat st;
+            enum fs_result e = fs_stat(path, &st);
+            if (e != FS_OK) return fs_status(e);
+            struct user_info *info = (struct user_info *)(uintptr_t)r->rsi;
+            info->size = (int64_t)st.size;
+            info->is_dir = st.is_dir;
+            return 0;
+        }
+        case SYS_FILE_DELETE: {                    /* (path): a file, or an empty folder */
+            struct fs_stat st;
+            enum fs_result e = fs_stat(path, &st);
+            if (e != FS_OK) return fs_status(e);
+            return fs_status(st.is_dir ? fs_rmdir(path) : fs_delete(path));
+        }
+        case SYS_DIR_LIST: {                       /* (path, uint64_t *cursor, struct user_entry *) -> 1, or 0 at the end */
+            if (!user_range(p, r->rsi, 8) || !user_range(p, r->rdx, sizeof(struct user_entry))) return BAD;
+            struct fs_stat st;
+            enum fs_result e = fs_stat(path[0] ? path : ".", &st);
+            if (path[0] && e != FS_OK) return fs_status(e);
+            if (path[0] && !st.is_dir) return fs_status(FS_ERR_NOT_DIR);
+            size_t cursor = (size_t)*(uint64_t *)(uintptr_t)r->rsi;
+            struct fs_entry fe;
+            if (!fs_list(path, &cursor, &fe)) return 0;
+            *(uint64_t *)(uintptr_t)r->rsi = cursor;
+            struct user_entry *ue = (struct user_entry *)(uintptr_t)r->rdx;
+            memset(ue, 0, sizeof *ue);
+            memcpy(ue->name, fe.name, FS_NAME_MAX < 63 ? FS_NAME_MAX : 63);
+            ue->size = (int64_t)fe.size;
+            ue->is_dir = fe.is_dir;
+            return 1;
+        }
+        case SYS_MKDIR:  return fs_status(fs_mkdir(path));
+        case SYS_RENAME:                           /* (old path, new path) */
+            if (!get_path(p, r->rsi, path2)) return BAD;
+            return fs_status(fs_rename(path, path2));
+    }
+    return BAD;
 }
 
 void syscall_handler(struct registers *r) {
     struct process *p = current_process();
-    if (!p) { r->rax = (uint64_t)-1; return; }
+    if (!p) { r->rax = BAD; return; }
     switch (r->rax) {
         case SYS_EXIT:
             p->exit_code = (int)(r->rdi & 0xFF);
             thread_exit();
         case SYS_WRITE: {
             uint64_t buf = r->rdi, len = r->rsi;
-            if (len > 65536 || !user_range(p, buf, len)) { r->rax = (uint64_t)-1; return; }
+            if (len > 65536 || !user_range(p, buf, len)) { r->rax = BAD; return; }
             const char *s = (const char *)(uintptr_t)buf;
             for (uint64_t i = 0; i < len; i++) kputc(s[i]);
             r->rax = len;
@@ -435,6 +530,11 @@ void syscall_handler(struct registers *r) {
         case SYS_UPTIME: r->rax = (uint64_t)timer_ticks() * (1000 / TIMER_HZ); return;
         case SYS_CLEAR:  console_clear(); r->rax = 0; return;
         case SYS_COLOR:  console_set_color((uint8_t)(r->rdi & 0xFF)); r->rax = 0; return;
-        default:         r->rax = (uint64_t)-1; return;
+        case SYS_SBRK:   r->rax = sys_sbrk(p, (int64_t)r->rdi); return;
+        case SYS_FILE_READ: case SYS_FILE_WRITE: case SYS_FILE_INFO: case SYS_FILE_DELETE:
+        case SYS_DIR_LIST: case SYS_MKDIR: case SYS_RENAME:
+            r->rax = sys_files(p, r);
+            return;
+        default:         r->rax = BAD; return;
     }
 }
