@@ -26,6 +26,7 @@
 #include "heap.h"
 #include "wm.h"
 #include "aicmds.h"
+#include "scripts.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -343,6 +344,7 @@ static const struct command commands[] = {
     { "clear",  "clear the screen",                  cmd_clear  },
     { "history", "recent commands, numbered (Up/Down arrows bring them back)", cmd_history },
     { "rerun",  "rerun <number or name>: run a past command or a preset", cmd_rerun },
+    { "run",    "run <script> [words]: run a text file of commands (from here or /scripts)", cmd_run },
     { "echo",   "echo <text>: print the text back",  cmd_echo   },
     { "uptime", "time since boot",                   cmd_uptime },
     { "sleep",  "sleep <seconds>: wait, using the timer", cmd_sleep },
@@ -774,6 +776,10 @@ static size_t shell_complete(const char *before, const char *word, const char **
         }
         return 0;
     }
+    if (strcmp(words[0], "run") == 0 && count == 1) {      /* scripts in /scripts, then files here */
+        size_t n = scripts_complete(out, max);
+        return n + complete_paths(word, false, out + n, max - n);
+    }
     bool folders_only = strcmp(words[0], "cd") == 0 || strcmp(words[0], "rmdir") == 0 ||
                         strcmp(words[0], "list") == 0;
     return complete_paths(word, folders_only, out, max);
@@ -782,6 +788,12 @@ static size_t shell_complete(const char *before, const char *word, const char **
 void shell_run(void) {
     char line[LINE_MAX];
     char prompt[FS_PATH_MAX + 3];
+    static bool started = false;      /* the first shell runs the startup script */
+    if (!started) {
+        started = true;
+        scripts_startup();
+        if (fs_has_changes()) save_files();
+    }
     for (;;) {
         /* The prompt shows the current folder, like "/projects> ". */
         fs_cwd(prompt, FS_PATH_MAX);

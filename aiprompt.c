@@ -43,6 +43,7 @@ const struct ai_command ai_commands[] = {
     { "copy",     2, CHANGES, 0 },
     { "mkdir",    1, CHANGES, 0 },
     { "rmdir",    1, CHANGES, 0 },
+    { "run",      1, "This runs a script, which can do anything its commands do.", 0 },
     { "shutdown", 0, "This saves your files and switches the computer off.", "shutdown now" },
     { "reboot",   0, "This saves your files and restarts the computer.", 0 },
 };
@@ -53,7 +54,7 @@ static const char do_system[] =
     "Commands: list, read <file>, author <file> <text>, addon <file> <text>, "
     "delete <file>, rename <old> <new>, copy <file> <new>, mkdir <folder>, "
     "rmdir <folder>, cd <folder>, pwd, uptime, meminfo, threads, disks, "
-    "shutdown, reboot, help. If nothing fits, reply help.";
+    "run <script>, shutdown, reboot, help. If nothing fits, reply help.";
 
 /* Worked examples, given as earlier turns of the conversation: small
    models copy a pattern far better than they follow a description. */
@@ -67,6 +68,7 @@ static const char *const do_examples[][2] = {
     { "how long has it been running?",  "uptime" },
     { "turn off the computer",          "shutdown" },
     { "remove junk.txt",                "delete junk.txt" },
+    { "run my backup script",           "run backup" },
     { "what can you do?",               "help" },
     { "rename draft.txt to final.txt",  "rename draft.txt final.txt" },
     { "add call mum to todo.txt",       "addon todo.txt call mum" },
