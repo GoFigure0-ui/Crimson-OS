@@ -23,6 +23,7 @@
 #include "pmm.h"
 #include "string.h"
 #include "ui.h"
+#include "thread.h"
 
 /* The screen's size depends on the mode (80x25 in text mode). */
 #define TEXT_ROWS   ((int)console_rows() - 3)   /* screen rows 1 .. rows-3 */
@@ -447,7 +448,7 @@ static void print_error(const char *a, const char *b) {
     kprint(a); if (b) kprint(b); kputc('\n');
 }
 
-void cmd_edit(const char *args) {
+static void edit_file(const char *args) {
     size_t n = 0;
     while (args[n] && args[n] != ' ') n++;
     if (n == 0) { kprint("usage: edit <file>   (a new name makes a new file)\n"); return; }
@@ -522,10 +523,13 @@ void cmd_edit(const char *args) {
             case KEY_CTRL('u'): paste(); break;
             case KEY_CTRL('q'):
             case KEY_CTRL('x'):
+            case KEY_CLOSE:                   /* the window's close box */
                 if (confirm_quit()) {
                     console_fullscreen_end();
                     ui_set_window(NULL, NULL);
                     pmm_free_pages((uint32_t)(uintptr_t)buf, buf_pages);
+                    /* Closing the window: the shell closes it once we're out. */
+                    if (c == KEY_CLOSE) console_push_key(console_current(), KEY_CLOSE);
                     return;
                 }
                 break;
@@ -536,4 +540,18 @@ void cmd_edit(const char *args) {
         if (!was_cut) last_was_cut = false;
         if (!keep_goal) goal_valid = false;
     }
+}
+
+/* The editor keeps its state in this file, so one can be open at a time
+   (in any window). */
+static volatile bool in_use = false;
+
+void cmd_edit(const char *args) {
+    uint64_t f = irq_save();
+    bool busy = in_use;
+    in_use = true;
+    irq_restore(f);
+    if (busy) { kprint("The editor is already open in another window (one at a time for now).\n"); return; }
+    edit_file(args);
+    in_use = false;
 }

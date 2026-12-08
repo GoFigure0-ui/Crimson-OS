@@ -28,6 +28,8 @@ struct thread {
     uint32_t cpu_ticks, started;
     int      locks_held;
     bool     kill_pending;
+    void    *console;             /* where it prints (NULL: the main console) */
+    uint32_t cwd;                 /* current folder (0: the top) */
 };
 
 static struct thread threads[THREAD_MAX];
@@ -74,6 +76,10 @@ int thread_create(const char *name, void (*fn)(void *), void *arg) {
     copy_name(t->name, name);
     t->stack = stack;
     t->started = timer_ticks();
+    if (running) {                            /* inherit the creator's window and folder */
+        t->console = threads[current].console;
+        t->cwd = threads[current].cwd;
+    }
 
     /* The made-up interrupted state, near the top of the new stack. */
     uint8_t *top = (uint8_t *)(uintptr_t)(stack + THREAD_STACK);
@@ -111,6 +117,49 @@ void thread_exit(void) {
     threads[current].state = T_DEAD;
     need_resched = true;
     for (;;) __asm__ volatile ("int $48");    /* never comes back */
+}
+
+static bool alive(const struct thread *t) {
+    return t->state != T_FREE && t->state != T_DEAD;
+}
+
+void    *thread_console(void)         { return running ? threads[current].console : NULL; }
+void     thread_set_console(void *c)  { threads[current].console = c; }
+uint32_t thread_cwd(void)             { return threads[current].cwd; }
+void     thread_set_cwd(uint32_t d)   { threads[current].cwd = d; }
+void     thread_set_name(const char *n) { copy_name(threads[current].name, n); }
+
+void thread_reset_all_cwd(void) {
+    for (int i = 0; i < THREAD_MAX; i++) threads[i].cwd = 0;
+}
+
+bool thread_cwd_in_use(uint32_t d) {
+    for (int i = 0; i < THREAD_MAX; i++) if (alive(&threads[i]) && threads[i].cwd == d) return true;
+    return false;
+}
+
+size_t thread_count_on_console(const void *c) {
+    size_t n = 0;
+    uint64_t f = irq_save();
+    for (int i = 0; i < THREAD_MAX; i++) if (alive(&threads[i]) && threads[i].console == c) n++;
+    irq_restore(f);
+    return n;
+}
+
+bool thread_alive(int id) {
+    for (int i = 0; i < THREAD_MAX; i++) if (threads[i].id == id && alive(&threads[i])) return true;
+    return false;
+}
+
+bool thread_waiting_on(int id, const void *obj) {
+    for (int i = 0; i < THREAD_MAX; i++)
+        if (threads[i].id == id && threads[i].state == T_WAITING && threads[i].wait_on == obj) return true;
+    return false;
+}
+
+void thread_kill_console(const void *c) {
+    for (int i = 0; i < THREAD_MAX; i++)
+        if (alive(&threads[i]) && threads[i].console == c && i != current) thread_kill(threads[i].id);
 }
 
 bool thread_kill(int id) {

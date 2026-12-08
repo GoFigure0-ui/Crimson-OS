@@ -51,6 +51,21 @@ void thread_wake(const void *obj);
    thread holding a lock stops as soon as it lets go of it. */
 bool thread_kill(int id);
 
+/* Each thread has a console it prints to and reads keys from (its window,
+   in the desktop), and a current folder. New threads start with their
+   creator's. NULL / 0 mean the main console / the top folder. */
+void    *thread_console(void);
+void     thread_set_console(void *console);
+uint32_t thread_cwd(void);
+void     thread_set_cwd(uint32_t folder);
+void     thread_reset_all_cwd(void);                 /* after a format */
+bool     thread_cwd_in_use(uint32_t folder);         /* someone is "in" it */
+size_t   thread_count_on_console(const void *console);   /* alive ones */
+void     thread_kill_console(const void *console);   /* stop all its threads */
+bool     thread_alive(int id);
+bool     thread_waiting_on(int id, const void *obj);
+void     thread_set_name(const char *name);
+
 /* A copy of each thread's details; returns how many. */
 size_t thread_list(struct thread_info *out, size_t max);
 

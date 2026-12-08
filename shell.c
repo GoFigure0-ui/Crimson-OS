@@ -24,6 +24,7 @@
 #include "mouse.h"
 #include "thread.h"
 #include "heap.h"
+#include "wm.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -302,6 +303,14 @@ static void cmd_spin(const char *args) {
     kprint_dec(secs); kprint(" s.\n");
 }
 
+static void cmd_exit(const char *args) {
+    (void)args;
+    kprint("'exit' closes a terminal window on the desktop; there's nothing to close here.\n");
+}
+
+void shell_reboot(void)    { cmd_reboot(""); }
+void shell_power_off(void) { cmd_shutdown("now"); }
+
 static void cmd_about(const char *args) {
     (void)args;
     kprint("MyOS Edition 6: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
@@ -309,7 +318,7 @@ static void cmd_about(const char *args) {
     kprint("          graphics (or VGA text) + serial console, PS/2 and USB mice,\n");
     kprint("          threads (multitasking), heap, PCI, and MyFS 2: files and folders on\n");
     kprint("          an IDE or SATA disk, saved after every command, checked after a\n");
-    kprint("          crash, and a full-screen text editor.\n");
+    kprint("          crash, a full-screen text editor, and a desktop with windows.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
@@ -367,6 +376,7 @@ static const struct command commands[] = {
     { "meminfo", "page allocator and heap usage", cmd_mem_info},
     { "memtest", "self-test the memory allocators", cmd_mem_test},
     { "THREAD COMMANDS", NULL, NULL},
+    { "exit",    "close this terminal window", cmd_exit },
     { "bg",      "bg <command>: run a command in the background", cmd_bg },
     { "threads", "list the running threads", cmd_threads },
     { "kill",    "kill <id>: stop a background thread", cmd_kill },
@@ -774,6 +784,7 @@ void shell_run(void) {
         line_read(prompt, line, sizeof(line), shell_complete);
         /* Drop trailing spaces (Tab leaves one), so history stays tidy. */
         for (size_t n = strlen(line); n > 0 && line[n - 1] == ' '; n--) line[n - 1] = '\0';
+        if (strcmp(line, "exit") == 0 && wm_running()) return;   /* the window closes */
         history_add(line);
         current_line = line;
         run_line(line);

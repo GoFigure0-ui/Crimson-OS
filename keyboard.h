@@ -36,6 +36,10 @@ void kbd_push(char c);
 #define KEY_END       ((char)0x89)
 #define KEY_DELETE    ((char)0x8A)
 
+/* Not a real key: the window's close box was clicked. The shell exits,
+   the editor asks whether to save. */
+#define KEY_CLOSE     ((char)0x8B)
+
 /* Like kbd_getchar, but returns every key, including the scroll keys
    (for full-screen programs like the editor). */
 char kbd_getkey(void);

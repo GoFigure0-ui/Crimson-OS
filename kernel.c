@@ -19,6 +19,7 @@
 #include "ui.h"
 #include "ps2mouse.h"
 #include "thread.h"
+#include "wm.h"
 
 /* magic and info_addr come from GRUB, via boot.s. */
 void kernel_main(uint32_t magic, uint32_t info_addr) {
@@ -70,5 +71,6 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     kprint("\nType 'help' to see the available commands.\n\n");
     ui_boot_finish(); /* graphics: from the boot screen to the desktop */
 
+    if (wm_running()) wm_run();   /* this thread becomes the desktop; shells run in the windows */
     shell_run();
 }

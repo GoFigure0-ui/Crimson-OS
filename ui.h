@@ -1,5 +1,5 @@
-/* ui.h — the Edition 6 look: the boot screen, and the desktop with the
-   terminal window and the taskbar. Does nothing in text mode. */
+/* ui.h — the Edition 6 boot screen, which hands over to the desktop
+   (wm.c) at the end. Does nothing in text mode. */
 #ifndef UI_H
 #define UI_H
 

@@ -1,6 +1,6 @@
 /* keyboard.c — IRQ 1 fires on every key press/release. The handler turns
-   scancodes into characters and stores them in a small ring buffer, which
-   kbd_getchar() reads from. */
+   scancodes into characters and puts them in the key queue of the console
+   that has the focus (console.c), where kbd_getchar() reads them. */
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -48,24 +48,13 @@ static const char keymap_shift[58] = {
     '*', 0,   ' '
 };
 
-/* Ring buffer: the IRQ handler writes at head, kbd_getchar reads at tail.
-   Big enough to hold over a second of text pasted into a serial terminal
-   while a program is busy (say, the editor redrawing the screen). */
-#define BUF_SIZE 4096
-static volatile char buffer[BUF_SIZE];
-static volatile uint32_t head = 0, tail = 0;
-
 static bool shift = false;
 static bool ctrl = false;
 static bool extended = false;
 
+/* Keys go to the console that has the focus (the active window). */
 void kbd_push(char c) {
-    uint32_t next = (head + 1) % BUF_SIZE;
-    if (c && next != tail) {  /* drop the key if the buffer is full */
-        buffer[head] = c;
-        head = next;
-        thread_wake((const void *)buffer);  /* whoever is waiting for a key */
-    }
+    console_push_key(NULL, c);
 }
 
 static void keyboard_irq(struct registers *regs) {
@@ -179,42 +168,18 @@ bool serial_input_init(void) {
     return true;
 }
 
-/* Waits for the next key from the buffer. */
-static char next_key(void) {
-    for (;;) {
-        /* Check the buffer with interrupts off, so a key can't slip in between
-           "buffer is empty" and "go to sleep". "sti; hlt" is safe because sti
-           only takes effect after the next instruction. */
-        __asm__ volatile ("cli");
-        if (head != tail) {
-            char c = buffer[tail];
-            tail = (tail + 1) % BUF_SIZE;
-            __asm__ volatile ("sti");
-            return c;
-        }
-        __asm__ volatile ("sti");
-        console_flush();                /* show what's been printed before waiting */
-        __asm__ volatile ("cli");
-        if (head != tail) continue;
-        /* Step aside until a key arrives (kbd_push wakes us), so other
-           threads run, or the CPU rests. Interrupts are still off here,
-           so a key can't slip in between the check and the wait. */
-        thread_wait((const void *)buffer, TIMER_HZ);
-        __asm__ volatile ("sti");
-    }
-}
-
+/* Reading keys: each thread from its own console's queue (console.c). */
 bool kbd_key_waiting(void) {
-    return head != tail;
+    return console_key_waiting();
 }
 
 char kbd_getkey(void) {
-    return next_key();
+    return console_read_key();
 }
 
 char kbd_getchar(void) {
     for (;;) {
-        char c = next_key();
+        char c = console_read_key();
         /* Scroll keys move the console's view and are not passed on. */
         switch (c) {
             case KEY_PAGE_UP:   console_scroll((int)console_rows() - 1);    break;

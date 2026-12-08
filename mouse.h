@@ -26,4 +26,11 @@ void        mouse_get(int *x, int *y, uint8_t *buttons);
 uint32_t    mouse_changes(void);   /* goes up by one each time it moves or a button changes */
 uint32_t    mouse_clicks(void);    /* left-button presses since boot */
 
+/* For the desktop: button presses and wheel turns, in order, so quick
+   clicks aren't missed. Once a listener is set, the wheel no longer types
+   scroll keys; listener() is called (from interrupts) on any change. */
+struct mouse_event { int x, y; uint8_t buttons; int wheel; };
+void mouse_set_listener(void (*listener)(void));
+bool mouse_next_event(struct mouse_event *e);
+
 #endif

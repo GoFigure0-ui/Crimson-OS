@@ -9,13 +9,27 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "lineedit.h"
+#include "heap.h"
 #include "console.h"
 #include "keyboard.h"
 #include "string.h"
 
 /* ---------- History ---------- */
-static char history[HISTORY_MAX][LINE_MAX];
-static size_t history_total = 0;   /* commands ever stored; the newest has this number */
+/* Each console (terminal window) keeps its own history, made the first
+   time it's needed. If there's no memory for one, a shared one is used. */
+struct history {
+    char   lines[HISTORY_MAX][LINE_MAX];
+    size_t total;                  /* commands ever stored; the newest has this number */
+};
+static struct history fallback;
+
+static struct history *hist(void) {
+    void **slot = console_history_slot();
+    if (!*slot) *slot = kzalloc(sizeof(struct history));
+    return *slot ? *slot : &fallback;
+}
+#define history       (hist()->lines)
+#define history_total (hist()->total)
 
 size_t history_newest(void) { return history_total; }
 
@@ -206,6 +220,10 @@ void line_read(const char *prompt, char *buf, size_t max, line_completer complet
             case KEY_CTRL('a'): move_to(&l, 0);      break;
             case KEY_END:
             case KEY_CTRL('e'): move_to(&l, l.len);  break;
+            case KEY_CLOSE:                          /* the window's close box: type "exit" */
+                replace(&l, "exit");
+                kputc('\n');
+                return;
             case KEY_CTRL('c'):                      /* give up on this line */
                 move_to(&l, l.len);
                 kprint("^C\n");

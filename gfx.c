@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include "gfx.h"
+#include "pmm.h"
 
 /* The part of the Multiboot information we need (offsets from the spec). */
 #define MB_MAGIC        0x2BADB002
@@ -87,13 +88,23 @@ uint32_t gfx_width(void)  { return width; }
 uint32_t gfx_height(void) { return height; }
 uint32_t gfx_bpp(void)    { return bpp; }
 
+/* ---------- Where drawing goes ----------
+   At first straight onto the screen. Once the desktop starts, into a
+   copy of the screen in RAM (the "back buffer", always 0x00RRGGBB per
+   pixel); gfx_present() then copies finished areas to the screen. A
+   picture assembled off-screen like that never flickers, even when
+   windows overlap and get drawn on top of each other. */
+static uint32_t *back = NULL;
+static int clip_x0, clip_y0, clip_x1, clip_y1;   /* drawing stays inside this */
+static bool clipping = false;
+
 /* 0xRRGGBB -> the screen's own pixel format. */
-static uint32_t pixel(uint32_t rgb) {
+static uint32_t fb_pixel(uint32_t rgb) {
     uint32_t r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
     return ((r >> (8 - rsize)) << rpos) | ((g >> (8 - gsize)) << gpos) | ((b >> (8 - bsize)) << bpos);
 }
 
-static inline void put(uint8_t *p, uint32_t v) {
+static inline void fb_put(uint8_t *p, uint32_t v) {
     switch (bytes_pp) {
         case 4: *(uint32_t *)p = v; break;
         case 3: p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); break;
@@ -101,15 +112,93 @@ static inline void put(uint8_t *p, uint32_t v) {
     }
 }
 
+/* One row of `n` pixels at x,y, in the drawing target. */
+static inline void row_fill(int x, int y, int n, uint32_t rgb) {
+    if (back) {
+        uint32_t *q = back + (size_t)y * width + x;
+        for (int i = 0; i < n; i++) q[i] = rgb;
+        return;
+    }
+    uint32_t v = fb_pixel(rgb);
+    uint8_t *p = fb + (size_t)y * pitch + (size_t)x * bytes_pp;
+    if (bytes_pp == 4) { uint32_t *q = (uint32_t *)p; for (int i = 0; i < n; i++) q[i] = v; }
+    else for (int i = 0; i < n; i++, p += bytes_pp) fb_put(p, v);
+}
+
+static inline void put_pixel(int x, int y, uint32_t rgb) {
+    if (back) back[(size_t)y * width + x] = rgb;
+    else fb_put(fb + (size_t)y * pitch + (size_t)x * bytes_pp, fb_pixel(rgb));
+}
+
+/* Cuts x,y,w,h down to the part on screen (and inside the clip
+   rectangle); false if none of it is. */
+static bool clip(int *x, int *y, int *w, int *h) {
+    int x0 = 0, y0 = 0, x1 = (int)width, y1 = (int)height;
+    if (clipping) { x0 = clip_x0; y0 = clip_y0; x1 = clip_x1; y1 = clip_y1; }
+    if (*x < x0) { *w -= x0 - *x; *x = x0; }
+    if (*y < y0) { *h -= y0 - *y; *y = y0; }
+    if (*x + *w > x1) *w = x1 - *x;
+    if (*y + *h > y1) *h = y1 - *y;
+    return *w > 0 && *h > 0;
+}
+
+void gfx_clip(int x, int y, int w, int h) {
+    clipping = true;
+    clip_x0 = x < 0 ? 0 : x;
+    clip_y0 = y < 0 ? 0 : y;
+    clip_x1 = x + w > (int)width ? (int)width : x + w;
+    clip_y1 = y + h > (int)height ? (int)height : y + h;
+}
+void gfx_clip_off(void) { clipping = false; }
+
+void gfx_fill(int x, int y, int w, int h, uint32_t rgb) {
+    if (!active || !clip(&x, &y, &w, &h)) return;
+    for (int r = 0; r < h; r++) row_fill(x, y + r, w, rgb);
+}
+
+void gfx_frame(int x, int y, int w, int h, int t, uint32_t rgb) {
+    gfx_fill(x, y, w, t, rgb);
+    gfx_fill(x, y + h - t, w, t, rgb);
+    gfx_fill(x, y + t, t, h - 2 * t, rgb);
+    gfx_fill(x + w - t, y + t, t, h - 2 * t, rgb);
+}
+
+void gfx_char(int x, int y, uint8_t c, uint32_t fg, uint32_t bg) {
+    if (!active) return;
+    int cx = x, cy = y, cw = FONT_W, ch = FONT_H;
+    if (!clip(&cx, &cy, &cw, &ch)) return;
+    const uint8_t *g = &font8x16[c * FONT_H];
+    if (back && cw == FONT_W && ch == FONT_H) {            /* the common case, fast */
+        for (int r = 0; r < FONT_H; r++) {
+            uint8_t bits = g[r];
+            uint32_t *q = back + (size_t)(y + r) * width + x;
+            for (int i = 0; i < 8; i++) q[i] = (bits & (0x80 >> i)) ? fg : bg;
+        }
+        return;
+    }
+    for (int r = cy - y; r < cy - y + ch; r++)
+        for (int i = cx - x; i < cx - x + cw; i++)
+            put_pixel(x + i, y + r, (g[r] & (0x80 >> i)) ? fg : bg);
+}
+
+int gfx_text(int x, int y, const char *s, uint32_t fg, uint32_t bg, int spacing) {
+    int x0 = x;
+    for (; *s; s++) {
+        gfx_char(x, y, (uint8_t)*s, fg, bg);
+        if (spacing > 0 && s[1]) gfx_fill(x + FONT_W, y, spacing, FONT_H, bg);
+        x += FONT_W + spacing;
+    }
+    return x - x0 - (x > x0 ? spacing : 0);
+}
+
 /* ---------- The mouse pointer ----------
-   Drawn straight onto the screen, on top of everything. The pixels under
-   it are saved first, so moving it puts them back. Any drawing that
-   touches the pointer takes it off, draws, and puts it back on top. */
+   Drawn on the real screen, on top of what gfx_present() copied there;
+   moving it just copies that spot from the back buffer again. */
 #define PTR_W 17
 #define PTR_H 17
 #define PTR_HOT_X 8                            /* the point that clicks: the centre */
 #define PTR_HOT_Y 8
-static const char *const arrow[PTR_H] = {     /* a crosshair. X = outline, # = fill */
+static const char *const crosshair[PTR_H] = {  /* X = outline, # = fill */
     ".......X#X.......",
     ".......X#X.......",
     ".......X#X.......",
@@ -128,124 +217,59 @@ static const char *const arrow[PTR_H] = {     /* a crosshair. X = outline, # = f
     ".......X#X.......",
     ".......X#X.......",
 };
-static bool     ptr_visible = false, ptr_drawn = false;
-static int      ptr_x, ptr_y;
-static uint32_t under[PTR_W * PTR_H];
+static bool ptr_visible = false;
+static int  ptr_x, ptr_y;                      /* top-left of the picture */
 
-static inline uint32_t get(const uint8_t *p) {
-    switch (bytes_pp) {
-        case 4: return *(const uint32_t *)p;
-        case 3: return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
-        default: return *(const uint16_t *)p;
+static void ptr_draw(void) {
+    uint32_t outline = fb_pixel(0x000000), fill = fb_pixel(0xFFFFFF);
+    for (int r = 0; r < PTR_H; r++)
+        for (int c = 0; c < PTR_W; c++) {
+            int x = ptr_x + c, y = ptr_y + r;
+            if (crosshair[r][c] == '.' || x < 0 || y < 0 || x >= (int)width || y >= (int)height) continue;
+            fb_put(fb + (size_t)y * pitch + (size_t)x * bytes_pp, crosshair[r][c] == 'X' ? outline : fill);
+        }
+}
+
+/* Copies x,y,w,h from the back buffer to the screen (no pointer). */
+static void copy_out(int x, int y, int w, int h) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > (int)width) w = (int)width - x;
+    if (y + h > (int)height) h = (int)height - y;
+    if (w <= 0 || h <= 0) return;
+    bool same = bytes_pp == 4 && rpos == 16 && gpos == 8 && bpos == 0;   /* the usual layout */
+    for (int r = 0; r < h; r++) {
+        const uint32_t *src = back + (size_t)(y + r) * width + x;
+        uint8_t *dst = fb + (size_t)(y + r) * pitch + (size_t)x * bytes_pp;
+        if (same) { uint32_t *d = (uint32_t *)dst; for (int i = 0; i < w; i++) d[i] = src[i]; }
+        else for (int i = 0; i < w; i++, dst += bytes_pp) fb_put(dst, fb_pixel(src[i]));
     }
 }
 
-static uint32_t pixel(uint32_t rgb);
-static inline void put(uint8_t *p, uint32_t v);
-
-static void ptr_draw(void) {
-    uint32_t outline = pixel(0x000000), fill = pixel(0xFFFFFF);
-    for (int r = 0; r < PTR_H; r++)
-        for (int c = 0; c < PTR_W; c++) {
-            int x = ptr_x + c, y = ptr_y + r;
-            if (arrow[r][c] == '.' || x < 0 || y < 0 || x >= (int)width || y >= (int)height) continue;
-            uint8_t *p = fb + (size_t)y * pitch + (size_t)x * bytes_pp;
-            under[r * PTR_W + c] = get(p);
-            put(p, arrow[r][c] == 'X' ? outline : fill);
-        }
-    ptr_drawn = true;
-}
-
-static void ptr_erase(void) {
-    if (!ptr_drawn) return;
-    for (int r = 0; r < PTR_H; r++)
-        for (int c = 0; c < PTR_W; c++) {
-            int x = ptr_x + c, y = ptr_y + r;
-            if (arrow[r][c] == '.' || x < 0 || y < 0 || x >= (int)width || y >= (int)height) continue;
-            put(fb + (size_t)y * pitch + (size_t)x * bytes_pp, under[r * PTR_W + c]);
-        }
-    ptr_drawn = false;
-}
-
-/* Takes the pointer off if x,y,w,h overlaps it; true if it did. */
-static bool ptr_off_over(int x, int y, int w, int h) {
-    if (!ptr_drawn) return false;
-    if (x >= ptr_x + PTR_W || y >= ptr_y + PTR_H || x + w <= ptr_x || y + h <= ptr_y) return false;
-    ptr_erase();
-    return true;
+void gfx_present(int x, int y, int w, int h) {
+    if (!active || !back) return;
+    copy_out(x, y, w, h);
+    if (ptr_visible && x < ptr_x + PTR_W && y < ptr_y + PTR_H && x + w > ptr_x && y + h > ptr_y)
+        ptr_draw();
 }
 
 void gfx_pointer(bool visible, int x, int y) {
-    if (!active) return;
-    if (ptr_drawn && visible && x - PTR_HOT_X == ptr_x && y - PTR_HOT_Y == ptr_y) return;
-    ptr_erase();
+    if (!active || !back) return;
+    int nx = x - PTR_HOT_X, ny = y - PTR_HOT_Y;   /* x,y is where the centre goes */
+    if (ptr_visible == visible && nx == ptr_x && ny == ptr_y) return;
+    if (ptr_visible) copy_out(ptr_x, ptr_y, PTR_W, PTR_H);   /* take it off */
     ptr_visible = visible;
-    ptr_x = x - PTR_HOT_X; ptr_y = y - PTR_HOT_Y;   /* x,y is where the centre goes */
+    ptr_x = nx; ptr_y = ny;
     if (visible) ptr_draw();
 }
 
-/* Cuts x,y,w,h down to the part on screen; false if none of it is. */
-static bool clip(int *x, int *y, int *w, int *h) {
-    if (*x < 0) { *w += *x; *x = 0; }
-    if (*y < 0) { *h += *y; *y = 0; }
-    if (*x + *w > (int)width)  *w = (int)width - *x;
-    if (*y + *h > (int)height) *h = (int)height - *y;
-    return *w > 0 && *h > 0;
-}
-
-void gfx_fill(int x, int y, int w, int h, uint32_t rgb) {
-    if (!active || !clip(&x, &y, &w, &h)) return;
-    bool lifted = ptr_off_over(x, y, w, h);
-    uint32_t v = pixel(rgb);
-    for (int r = 0; r < h; r++) {
-        uint8_t *p = fb + (size_t)(y + r) * pitch + (size_t)x * bytes_pp;
-        if (bytes_pp == 4) {
-            uint32_t *q = (uint32_t *)p;
-            for (int i = 0; i < w; i++) q[i] = v;
-        } else {
-            for (int i = 0; i < w; i++, p += bytes_pp) put(p, v);
-        }
-    }
-    if (lifted) ptr_draw();
-}
-
-void gfx_frame(int x, int y, int w, int h, int t, uint32_t rgb) {
-    gfx_fill(x, y, w, t, rgb);
-    gfx_fill(x, y + h - t, w, t, rgb);
-    gfx_fill(x, y + t, t, h - 2 * t, rgb);
-    gfx_fill(x + w - t, y + t, t, h - 2 * t, rgb);
-}
-
-void gfx_char(int x, int y, uint8_t c, uint32_t fg, uint32_t bg) {
-    if (!active) return;
-    bool lifted = ptr_off_over(x, y, FONT_W, FONT_H);
-    const uint8_t *g = &font8x16[c * FONT_H];
-    uint32_t vf = pixel(fg), vb = pixel(bg);
-    bool inside = x >= 0 && y >= 0 && x + FONT_W <= (int)width && y + FONT_H <= (int)height;
-    for (int r = 0; r < FONT_H; r++) {
-        uint8_t bits = g[r];
-        if (inside && bytes_pp == 4) {               /* the common case, fast */
-            uint32_t *q = (uint32_t *)(fb + (size_t)(y + r) * pitch) + x;
-            for (int i = 0; i < 8; i++) q[i] = (bits & (0x80 >> i)) ? vf : vb;
-            continue;
-        }
-        int yy = y + r;
-        if (yy < 0 || yy >= (int)height) continue;
-        for (int i = 0; i < 8; i++) {
-            int xx = x + i;
-            if (xx < 0 || xx >= (int)width) continue;
-            put(fb + (size_t)yy * pitch + (size_t)xx * bytes_pp, (bits & (0x80 >> i)) ? vf : vb);
-        }
-    }
-    if (lifted) ptr_draw();
-}
-
-int gfx_text(int x, int y, const char *s, uint32_t fg, uint32_t bg, int spacing) {
-    int x0 = x;
-    for (; *s; s++) {
-        gfx_char(x, y, (uint8_t)*s, fg, bg);
-        if (spacing > 0 && s[1]) gfx_fill(x + FONT_W, y, spacing, FONT_H, bg);
-        x += FONT_W + spacing;
-    }
-    return x - x0 - (x > x0 ? spacing : 0);
+bool gfx_use_back_buffer(void) {
+    if (!active) return false;
+    if (back) return true;
+    uint32_t pages = (uint32_t)(((size_t)width * height * 4 + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint32_t mem = pmm_alloc_pages(pages);
+    if (!mem) return false;
+    back = (uint32_t *)(uintptr_t)mem;
+    for (size_t i = 0; i < (size_t)width * height; i++) back[i] = 0;
+    return true;
 }

@@ -2,9 +2,11 @@
    in graphics mode, 640x400 "pixels" in text mode). Mouse drivers call in
    from interrupt handlers; the desktop reads it from the timer.
 
-   The scroll wheel scrolls the terminal: each notch becomes three
-   Shift+Up or Shift+Down keys, which the console turns into scrolling. */
+   The scroll wheel scrolls the terminal: on the desktop, the window under
+   the pointer (wm.c); in text mode each notch becomes three Shift+Up or
+   Shift+Down keys, which the console turns into scrolling. */
 
+#include <stddef.h>
 #include "mouse.h"
 #include "gfx.h"
 #include "keyboard.h"
@@ -13,6 +15,22 @@ static const char *kinds = "";
 static volatile int px = -1, py = -1;
 static volatile uint8_t btn = 0;
 static volatile uint32_t changes = 0, clicks = 0;
+static void (*listener)(void) = NULL;
+
+#define EVENTS 64
+static struct mouse_event events[EVENTS];
+static volatile uint32_t ev_head = 0, ev_tail = 0;
+
+void mouse_set_listener(void (*fn)(void)) { listener = fn; }
+
+bool mouse_next_event(struct mouse_event *e) {
+    uint64_t f;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(f) :: "memory");
+    bool got = ev_head != ev_tail;
+    if (got) { *e = events[ev_tail]; ev_tail = (ev_tail + 1) % EVENTS; }
+    __asm__ volatile ("push %0; popfq" :: "r"(f) : "memory", "cc");
+    return got;
+}
 
 static int max_x(void) { return gfx_active() ? (int)gfx_width() - 1 : 639; }
 static int max_y(void) { return gfx_active() ? (int)gfx_height() - 1 : 399; }
@@ -29,8 +47,20 @@ static void update(int x, int y, uint8_t buttons, int wheel) {
     if (y > max_y()) y = max_y();
     bool changed = x != px || y != py || buttons != btn;
     if ((buttons & MOUSE_LEFT) && !(btn & MOUSE_LEFT)) clicks++;
+    bool button_change = buttons != btn;
     px = x; py = y; btn = buttons;
     if (changed) changes++;
+    if (listener) {                       /* the desktop: queue clicks and wheel turns */
+        if (button_change || wheel) {
+            uint32_t next = (ev_head + 1) % EVENTS;
+            if (next != ev_tail) {
+                events[ev_head] = (struct mouse_event){ x, y, buttons, wheel };
+                ev_head = next;
+            }
+        }
+        if (changed || wheel) listener();
+        return;
+    }
     for (; wheel < 0; wheel++) for (int i = 0; i < 3; i++) kbd_push(KEY_LINE_UP);    /* wheel up */
     for (; wheel > 0; wheel--) for (int i = 0; i < 3; i++) kbd_push(KEY_LINE_DOWN);
 }

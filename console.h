@@ -56,6 +56,37 @@ void console_lock(void);
 void console_unlock(void);
 bool console_busy(void);
 
+/* ---------- Several consoles (the desktop's terminal windows) ----------
+   Each thread prints to and reads keys from its own console (see
+   thread_console()); the functions above all act on that one. */
+struct console;
+struct console *console_main(void);       /* the first one, made at boot */
+struct console *console_current(void);    /* the running thread's */
+struct console *console_create(size_t cols, size_t rows);   /* NULL if out of memory */
+void            console_destroy(struct console *c);
+size_t          console_width(const struct console *c);
+size_t          console_height(const struct console *c);
+void            console_scroll_by(struct console *c, int lines);
+uint32_t        console_palette(uint8_t attr_colour);   /* 0xRRGGBB of colour 0-15 */
+
+/* Typed keys: drivers push into the focused console (c = NULL) */
+void            console_push_key(struct console *c, char key);
+char            console_read_key(void);   /* waits for a key in the running thread's console */
+bool            console_key_waiting(void);
+const void     *console_key_queue(const struct console *c);   /* what a key reader waits on */
+void            console_set_focus(struct console *c);
+struct console *console_focus(void);
+
+/* For the desktop (wm.c), which draws the consoles once it's running. */
+void console_desktop_mode(void (*wake)(void), void (*panic_draw)(void));
+bool console_take_any_change(void);
+/* Copies the grid (W*H cells) and says where the visible cursor is
+   (W*H: none). True if it changed since the last copy. */
+bool console_snapshot(struct console *c, uint16_t *cells, size_t *cursor);
+
+/* lineedit.c keeps each console's command history here. */
+void **console_history_slot(void);
+
 /* The serial port (COM1), for typing into MyOS from another machine or a
    terminal. console_init() checks whether the port exists. */
 bool console_serial_present(void);

@@ -115,12 +115,18 @@ struct cblock {
 static struct cblock cache[CACHE_BLOCKS];
 static uint32_t use_clock = 0;
 static struct superblock sb;
+
+/* The current folder is kept per thread (each terminal window has its
+   own); 0 or anything out of range means the top folder. */
+static uint32_t cur_dir(void) {
+    uint32_t c = thread_cwd();
+    return (c && c < sb.inode_count) ? c : ROOT_INODE;
+}
 static bool mounted = false;
 static bool super_changed = false;      /* free counts changed since the last sync */
 static bool unclean_on_disk = false;    /* the superblock on the disk says "dirty" */
 static uint32_t block_hint = 0, inode_hint = 0;   /* where to start looking for free ones */
 static enum fs_result err = FS_OK;      /* why the last helper failed */
-static uint32_t cwd = ROOT_INODE;       /* the current folder */
 static const char *io_error = "no error";
 
 static uint32_t checksum(const void *p, size_t n) {
@@ -540,7 +546,7 @@ static uint32_t parent_of(uint32_t dir_ino, const struct inode *dir) {
 static enum fs_result walk(const char *path, bool want_parent, uint32_t *out, char last[FS_NAME_MAX]) {
     if (!mounted) return FS_ERR_NOT_READY;
     if (strlen(path) >= FS_PATH_MAX) return FS_ERR_BAD_NAME;
-    uint32_t cur = path[0] == '/' ? ROOT_INODE : cwd;
+    uint32_t cur = path[0] == '/' ? ROOT_INODE : cur_dir();
     const char *p = path;
     char part[FS_NAME_MAX];
     for (;;) {
@@ -709,7 +715,7 @@ static enum fs_result fs_rmdir_unlocked(const char *path) {
     struct inode in;
     if (!iget(ino, &in)) return err;
     if (in.type != T_DIR) return FS_ERR_NOT_DIR;
-    if (ino == cwd) return FS_ERR_BUSY;
+    if (ino == cur_dir() || thread_cwd_in_use(ino)) return FS_ERR_BUSY;   /* someone is in it */
     bool empty;
     if (!dir_is_empty(ino, &empty)) return err;
     if (!empty) return FS_ERR_NOT_EMPTY;
@@ -774,7 +780,7 @@ static enum fs_result fs_chdir_unlocked(const char *path) {
     uint32_t ino;
     struct inode in;
     enum fs_result r = open_path(path, T_DIR, &ino, &in);
-    if (r == FS_OK) cwd = ino;
+    if (r == FS_OK) thread_set_cwd(ino);
     return r;
 }
 
@@ -782,7 +788,7 @@ static enum fs_result fs_chdir_unlocked(const char *path) {
 static void fs_cwd_unlocked(char *out, size_t max) {
     char names[16][FS_NAME_MAX];
     int depth = 0;
-    uint32_t d = cwd;
+    uint32_t d = cur_dir();
     bool truncated = false;
     while (mounted && d != ROOT_INODE) {
         struct inode in;
@@ -925,7 +931,7 @@ static enum fs_result format_at(uint32_t start, bool write_superblock) {
 
     sb = s;
     block_hint = inode_hint = 0;
-    cwd = ROOT_INODE;
+    thread_reset_all_cwd();
     super_changed = false;
     mounted = true;
     if (write_superblock) {
@@ -1253,7 +1259,7 @@ static bool mount_disk(void) {
     if (primary_ok) {
         sb = s;
         cache_drop_all();
-        cwd = ROOT_INODE;
+        thread_reset_all_cwd();
         mounted = true;
         super_changed = false;
         block_hint = inode_hint = 0;

@@ -33,8 +33,17 @@ int  gfx_text(int x, int y, const char *s, uint32_t fg, uint32_t bg, int spacing
 /* Outline of a rectangle, `thick` pixels wide, drawn inside x,y,w,h. */
 void gfx_frame(int x, int y, int w, int h, int thick, uint32_t rgb);
 
-/* The mouse pointer (a crosshair): shows it centred on x,y, or hides it. Drawing
-   over it keeps it on top. */
+/* Drawing only inside x,y,w,h until gfx_clip_off(). */
+void gfx_clip(int x, int y, int w, int h);
+void gfx_clip_off(void);
+
+/* From now on, draw into a copy of the screen in RAM; gfx_present()
+   shows an area of it. False if there's no memory for it. */
+bool gfx_use_back_buffer(void);
+void gfx_present(int x, int y, int w, int h);
+
+/* The mouse pointer (a crosshair), on top of everything: shows it
+   centred on x,y, or hides it. Needs the back buffer. */
 void gfx_pointer(bool visible, int x, int y);
 
 /* The font itself: 16 bytes per character (font8x16.c). */
