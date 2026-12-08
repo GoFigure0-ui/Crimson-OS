@@ -1,5 +1,5 @@
-/* blockdev.h — where the filesystem keeps its data: the first IDE hard disk
-   if there is one, otherwise a small disk in RAM (lost at power off). */
+/* blockdev.h — where the filesystem keeps its data: the first hard disk
+   (IDE or SATA) if there is one, otherwise a small disk in RAM (lost at power off). */
 #ifndef BLOCKDEV_H
 #define BLOCKDEV_H
 

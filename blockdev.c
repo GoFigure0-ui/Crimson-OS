@@ -17,7 +17,7 @@ bool bdev_open_disk(void) {
     disk = ata_first_disk();
     if (!disk) return false;
     sectors = disk->sectors;
-    if (sectors > (1u << 28)) sectors = 1u << 28;   /* the driver's 28-bit limit: 128 GiB */
+    if (!disk->sata && sectors > (1u << 28)) sectors = 1u << 28;   /* the IDE driver's 28-bit limit: 128 GiB */
     ram = NULL;
     return true;
 }

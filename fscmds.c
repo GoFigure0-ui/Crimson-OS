@@ -265,6 +265,9 @@ void cmd_fs_test(const char *args) {
     kprint("Writing "); print_size(size); kprint("... ");
     uint32_t t0 = timer_ticks();
     enum fs_result r = fs_write(name, "", 0);
+    /* Measure free space with the (empty) file already there: creating it
+       can give its folder a block, which the folder keeps afterwards. */
+    if (r == FS_OK) fs_get_info(&info);
     for (uint64_t off = 0; off < size && r == FS_OK; off += sizeof(copy_buf)) {
         size_t n = size - off < sizeof(copy_buf) ? (size_t)(size - off) : sizeof(copy_buf);
         for (size_t i = 0; i < n; i++) copy_buf[i] = pattern_byte(off + i);

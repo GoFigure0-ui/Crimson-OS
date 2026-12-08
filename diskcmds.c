@@ -34,19 +34,19 @@ static void print_hex_byte(uint8_t b) {
 
 static const struct ata_drive *require_disk(void) {
     const struct ata_drive *d = ata_first_disk();
-    if (!d) kprint("No hard disk found. Add an IDE drive to the VM (see 'disks').\n");
+    if (!d) kprint("No hard disk found. Add an IDE or SATA drive to the VM (see 'disks').\n");
     return d;
 }
 
 void cmd_disk_list(const char *args) {
     (void)args;
     const struct ata_drive *first = ata_first_disk();
-    for (size_t i = 0; i < ATA_POSITIONS; i++) {
-        const struct ata_drive *d = ata_position(i);
+    const struct ata_drive *d;
+    for (size_t i = 0; (d = ata_position(i)) != NULL; i++) {
         kprint("  ");
         kprint(d->position);
         kprint(": ");
-        if (!d->present) { kprint("(none)\n"); continue; }
+        if (!d->present) { kprint("(none)\n"); continue; }   /* only IDE positions can be empty */
         kprint(d->model);
         if (!d->is_atapi) {
             kprint(", ");

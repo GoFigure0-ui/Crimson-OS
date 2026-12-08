@@ -11,6 +11,7 @@
 
 #include "ata.h"
 #include "io.h"
+#include "ahci.h"
 
 /* Register offsets from io_base */
 #define REG_DATA     0
@@ -38,13 +39,14 @@
 
 #define POLL_LIMIT 1000000  /* status checks before giving up */
 
-static struct ata_drive drives[ATA_POSITIONS] = {
+static struct ata_drive drives[ATA_MAX_DRIVES] = {
     { .position = "Primary master",   .io_base = 0x1F0, .ctrl_base = 0x3F6, .slave = false },
     { .position = "Primary slave",    .io_base = 0x1F0, .ctrl_base = 0x3F6, .slave = true  },
     { .position = "Secondary master", .io_base = 0x170, .ctrl_base = 0x376, .slave = false },
     { .position = "Secondary slave",  .io_base = 0x170, .ctrl_base = 0x376, .slave = true  },
 };
 static bool initialized = false;
+static size_t sata_count = 0;
 
 
 /* Drives need ~400 ns after being selected before their status is valid.
@@ -124,17 +126,18 @@ static void identify(struct ata_drive *d) {
 void ata_init(void) {
     if (initialized) return;
     for (size_t i = 0; i < ATA_POSITIONS; i++) identify(&drives[i]);
+    sata_count = ahci_probe(&drives[ATA_POSITIONS], ATA_MAX_DRIVES - ATA_POSITIONS);
     initialized = true;
 }
 
 const struct ata_drive *ata_position(size_t i) {
     ata_init();
-    return i < ATA_POSITIONS ? &drives[i] : NULL;
+    return i < ATA_POSITIONS + sata_count ? &drives[i] : NULL;
 }
 
 const struct ata_drive *ata_first_disk(void) {
     ata_init();
-    for (size_t i = 0; i < ATA_POSITIONS; i++)
+    for (size_t i = 0; i < ATA_POSITIONS + sata_count; i++)
         if (drives[i].present && !drives[i].is_atapi) return &drives[i];
     return NULL;
 }
@@ -163,6 +166,7 @@ static enum ata_result start_command(const struct ata_drive *d, uint32_t lba, ui
 /* Several sectors in one command: the drive signals "data ready" before
    each 512-byte sector, and we move it 2 bytes at a time. */
 enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t count, void *buf) {
+    if (d && d->sata) return ahci_read(d, lba, count, buf);
     enum ata_result r = start_command(d, lba, count, CMD_READ);
     if (r != ATA_OK) return r;
     uint16_t *words = buf;
@@ -176,6 +180,7 @@ enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t 
 }
 
 enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t count, const void *buf) {
+    if (d && d->sata) return ahci_write(d, lba, count, buf);
     enum ata_result r = start_command(d, lba, count, CMD_WRITE);
     if (r != ATA_OK) return r;
     const uint16_t *words = buf;
@@ -194,6 +199,7 @@ enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t
 /* Makes sure everything written so far has reached the disk itself, not
    just the drive's own cache. */
 enum ata_result ata_flush(const struct ata_drive *d) {
+    if (d && d->sata) return ahci_flush(d);
     if (!d || !d->present || d->is_atapi) return ATA_ERR_NO_DISK;
     enum ata_result r = wait_not_busy(d);
     if (r != ATA_OK) return r;

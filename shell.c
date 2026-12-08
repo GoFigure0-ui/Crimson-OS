@@ -189,7 +189,7 @@ static void cmd_about(const char *args) {
     kprint("MyOS Edition 6: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
     kprint("          graphics (or VGA text) + serial console, heap, PCI, and MyFS 2:\n");
-    kprint("          files and folders on an IDE disk, saved after every command,\n");
+    kprint("          files and folders on an IDE or SATA disk, saved after every command,\n");
     kprint("          checked after a crash, and a full-screen text editor.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
@@ -242,7 +242,7 @@ static const struct command commands[] = {
     { "format", "format yes: erase the disk and start an empty filesystem", cmd_fs_format},
     { "fscheck", "check the filesystem for damage and repair it", cmd_fs_check},
     { "fstest", "self-test the filesystem with a 6 MB file", cmd_fs_test},
-    { "disks", "list IDE drives", cmd_disk_list},
+    { "disks", "list IDE and SATA drives", cmd_disk_list},
     { "seccheck", "   seccheck <n> [1|2]: check a disc sector", cmd_disk_read},
     { "secwrite", "   secwrite <n> <text>: overwrite a sector", cmd_disk_write},
     { "meminfo", "page allocator and heap usage", cmd_mem_info},
