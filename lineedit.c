@@ -223,6 +223,7 @@ void line_read(const char *prompt, char *buf, size_t max, line_completer complet
             case KEY_CLOSE:                          /* the window's close box: type "exit" */
                 replace(&l, "exit");
                 kputc('\n');
+                buf[l.len] = '\0';                   /* end the line here, like Enter does */
                 return;
             case KEY_CTRL('c'):                      /* give up on this line */
                 move_to(&l, l.len);
