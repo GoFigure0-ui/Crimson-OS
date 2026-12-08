@@ -67,6 +67,7 @@ void kbd_push(char c) {
 
 static void keyboard_irq(struct registers *regs) {
     (void)regs;
+    if ((inb(KBD_STATUS) & 0x21) == 0x21) return;   /* a mouse byte: IRQ 12 takes it */
     uint8_t sc = inb(KBD_DATA);  /* must read it, or no further IRQs arrive */
 
     if (sc == SC_EXTENDED) { extended = true; return; }

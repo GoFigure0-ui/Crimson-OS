@@ -11,6 +11,7 @@
 #include "console.h"
 #include "timer.h"
 #include "rtc.h"
+#include "mouse.h"
 
 #define C_BG    0x000000
 #define C_FG    0xC2C3C7
@@ -129,8 +130,15 @@ static void draw_desktop(void) {
 /* From the timer: keeps the clock right. Skipped while something else is
    drawing; it tries again on the next tick. */
 static void ui_tick(void) {
-    static uint32_t n = 0;
-    if (!desktop || ++n < 100 || console_busy()) return;
+    static uint32_t n = 0, seen = 0;
+    if (!desktop || console_busy()) return;
+    if (mouse_present() && mouse_changes() != seen) {      /* the pointer follows the mouse */
+        seen = mouse_changes();
+        int x, y; uint8_t b;
+        mouse_get(&x, &y, &b);
+        gfx_pointer(true, x, y);
+    }
+    if (++n < 100) return;
     n = 0;
     draw_clock(false);
 }
@@ -198,8 +206,8 @@ void ui_boot_start(void) {
 
 void ui_boot_finish(void) {
     if (!on) return;
-    /* Keep the boot screen up for at least 2.2 seconds in all. */
-    while (timer_ticks() - boot_start < 220) __asm__ volatile ("hlt");
+    /* Keep the boot screen up for at least 7.2 seconds in all, so it can be enjoyed. */
+    while (timer_ticks() - boot_start < 720) __asm__ volatile ("hlt");
 
     /* Fade the logo and tagline out. */
     for (int k = 240; k >= 0; k -= 24) {
@@ -210,6 +218,11 @@ void ui_boot_finish(void) {
 
     console_lock();                  /* no boot messages drawn over the desktop */
     draw_desktop();
+    if (mouse_present()) {
+        int x, y; uint8_t b;
+        mouse_get(&x, &y, &b);
+        gfx_pointer(true, x, y);
+    }
     desktop = true;
     console_boot_log_off();
     console_unlock();

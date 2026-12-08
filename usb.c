@@ -22,6 +22,7 @@
 #include "uhci.h"
 #include "ehci.h"
 #include "usbkbd.h"
+#include "usbmouse.h"
 #include "timer.h"
 #include "string.h"
 #include "console.h"
@@ -169,7 +170,7 @@ static void enumerate(struct usb_hc *hc, enum usb_speed speed,
 
     d->kind = describe(d, cfg, (size_t)got);
     if (d->device_class == 9) hub_init(d);
-    else usbkbd_probe(d, cfg, (size_t)got);
+    else if (!usbkbd_probe(d, cfg, (size_t)got)) usbmouse_probe(d, cfg, (size_t)got);
 }
 
 /* ---------- Hubs ---------- */

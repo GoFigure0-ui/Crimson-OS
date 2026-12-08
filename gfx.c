@@ -101,6 +101,89 @@ static inline void put(uint8_t *p, uint32_t v) {
     }
 }
 
+/* ---------- The mouse pointer ----------
+   Drawn straight onto the screen, on top of everything. The pixels under
+   it are saved first, so moving it puts them back. Any drawing that
+   touches the pointer takes it off, draws, and puts it back on top. */
+#define PTR_W 12
+#define PTR_H 19
+static const char *const arrow[PTR_H] = {     /* X = outline, # = fill */
+    "X...........",
+    "XX..........",
+    "X#X.........",
+    "X##X........",
+    "X###X.......",
+    "X####X......",
+    "X#####X.....",
+    "X######X....",
+    "X#######X...",
+    "X########X..",
+    "X#########X.",
+    "X######XXXXX",
+    "X###X##X....",
+    "X##XX##X....",
+    "X#X..X##X...",
+    "XX...X##X...",
+    "X.....X##X..",
+    "......X##X..",
+    ".......XX...",
+};
+static bool     ptr_visible = false, ptr_drawn = false;
+static int      ptr_x, ptr_y;
+static uint32_t under[PTR_W * PTR_H];
+
+static inline uint32_t get(const uint8_t *p) {
+    switch (bytes_pp) {
+        case 4: return *(const uint32_t *)p;
+        case 3: return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
+        default: return *(const uint16_t *)p;
+    }
+}
+
+static uint32_t pixel(uint32_t rgb);
+static inline void put(uint8_t *p, uint32_t v);
+
+static void ptr_draw(void) {
+    uint32_t outline = pixel(0x000000), fill = pixel(0xFFFFFF);
+    for (int r = 0; r < PTR_H; r++)
+        for (int c = 0; c < PTR_W; c++) {
+            int x = ptr_x + c, y = ptr_y + r;
+            if (arrow[r][c] == '.' || x >= (int)width || y >= (int)height) continue;
+            uint8_t *p = fb + (size_t)y * pitch + (size_t)x * bytes_pp;
+            under[r * PTR_W + c] = get(p);
+            put(p, arrow[r][c] == 'X' ? outline : fill);
+        }
+    ptr_drawn = true;
+}
+
+static void ptr_erase(void) {
+    if (!ptr_drawn) return;
+    for (int r = 0; r < PTR_H; r++)
+        for (int c = 0; c < PTR_W; c++) {
+            int x = ptr_x + c, y = ptr_y + r;
+            if (arrow[r][c] == '.' || x >= (int)width || y >= (int)height) continue;
+            put(fb + (size_t)y * pitch + (size_t)x * bytes_pp, under[r * PTR_W + c]);
+        }
+    ptr_drawn = false;
+}
+
+/* Takes the pointer off if x,y,w,h overlaps it; true if it did. */
+static bool ptr_off_over(int x, int y, int w, int h) {
+    if (!ptr_drawn) return false;
+    if (x >= ptr_x + PTR_W || y >= ptr_y + PTR_H || x + w <= ptr_x || y + h <= ptr_y) return false;
+    ptr_erase();
+    return true;
+}
+
+void gfx_pointer(bool visible, int x, int y) {
+    if (!active) return;
+    if (ptr_drawn && visible && x == ptr_x && y == ptr_y) return;
+    ptr_erase();
+    ptr_visible = visible;
+    ptr_x = x; ptr_y = y;
+    if (visible) ptr_draw();
+}
+
 /* Cuts x,y,w,h down to the part on screen; false if none of it is. */
 static bool clip(int *x, int *y, int *w, int *h) {
     if (*x < 0) { *w += *x; *x = 0; }
@@ -112,6 +195,7 @@ static bool clip(int *x, int *y, int *w, int *h) {
 
 void gfx_fill(int x, int y, int w, int h, uint32_t rgb) {
     if (!active || !clip(&x, &y, &w, &h)) return;
+    bool lifted = ptr_off_over(x, y, w, h);
     uint32_t v = pixel(rgb);
     for (int r = 0; r < h; r++) {
         uint8_t *p = fb + (size_t)(y + r) * pitch + (size_t)x * bytes_pp;
@@ -122,6 +206,7 @@ void gfx_fill(int x, int y, int w, int h, uint32_t rgb) {
             for (int i = 0; i < w; i++, p += bytes_pp) put(p, v);
         }
     }
+    if (lifted) ptr_draw();
 }
 
 void gfx_frame(int x, int y, int w, int h, int t, uint32_t rgb) {
@@ -133,6 +218,7 @@ void gfx_frame(int x, int y, int w, int h, int t, uint32_t rgb) {
 
 void gfx_char(int x, int y, uint8_t c, uint32_t fg, uint32_t bg) {
     if (!active) return;
+    bool lifted = ptr_off_over(x, y, FONT_W, FONT_H);
     const uint8_t *g = &font8x16[c * FONT_H];
     uint32_t vf = pixel(fg), vb = pixel(bg);
     bool inside = x >= 0 && y >= 0 && x + FONT_W <= (int)width && y + FONT_H <= (int)height;
@@ -151,6 +237,7 @@ void gfx_char(int x, int y, uint8_t c, uint32_t fg, uint32_t bg) {
             put(fb + (size_t)yy * pitch + (size_t)xx * bytes_pp, (bits & (0x80 >> i)) ? vf : vb);
         }
     }
+    if (lifted) ptr_draw();
 }
 
 int gfx_text(int x, int y, const char *s, uint32_t fg, uint32_t bg, int spacing) {

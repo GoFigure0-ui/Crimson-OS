@@ -21,6 +21,7 @@
 #include "acpi.h"
 #include "editor.h"
 #include "gfx.h"
+#include "mouse.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -184,11 +185,31 @@ static void cmd_reboot(const char *args) {
     for (;;) __asm__ volatile ("hlt");
 }
 
+static void cmd_mouse(const char *args) {
+    (void)args;
+    if (!mouse_present()) {
+        kprint("No mouse found. In UTM, turn on USB support (the pointer is a USB tablet),\n");
+        kprint("or leave 'Force PS/2 controller' on for a PS/2 mouse.\n");
+        return;
+    }
+    int x, y; uint8_t b;
+    mouse_get(&x, &y, &b);
+    kprint(mouse_kind());
+    kprint(": pointer at "); kprint_dec((uint32_t)x); kprint(", "); kprint_dec((uint32_t)y);
+    kprint("  buttons:");
+    if (!b) kprint(" none");
+    if (b & MOUSE_LEFT)   kprint(" left");
+    if (b & MOUSE_MIDDLE) kprint(" middle");
+    if (b & MOUSE_RIGHT)  kprint(" right");
+    kprint("  clicks so far: "); kprint_dec(mouse_clicks());
+    kprint("\nThe scroll wheel scrolls the terminal.\n");
+}
+
 static void cmd_about(const char *args) {
     (void)args;
     kprint("MyOS Edition 6: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
-    kprint("          graphics (or VGA text) + serial console, heap, PCI, and MyFS 2:\n");
+    kprint("          graphics (or VGA text) + serial console, PS/2 and USB mice, heap, PCI, MyFS 2:\n");
     kprint("          files and folders on an IDE or SATA disk, saved after every command,\n");
     kprint("          checked after a crash, and a full-screen text editor.\n");
     if (gfx_active()) {
@@ -250,6 +271,7 @@ static const struct command commands[] = {
     { "HARDWARE COMMANDS", NULL, NULL},
     { "pci",    "list the devices on the PCI bus",   cmd_pci_list },
     { "usb",    "list USB controllers and devices",  cmd_usb_list },
+    { "mouse",  "show the mouse, where the pointer is and the buttons", cmd_mouse },
 };
 #define NUM_COMMANDS (sizeof(commands) / sizeof(commands[0]))
 

@@ -17,6 +17,7 @@
 #include "usbkbd.h"
 #include "gfx.h"
 #include "ui.h"
+#include "ps2mouse.h"
 
 /* magic and info_addr come from GRUB, via boot.s. */
 void kernel_main(uint32_t magic, uint32_t info_addr) {
@@ -30,6 +31,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     timer_init();     /* IRQ 0: 100 ticks per second */
     bool have_keyboard = keyboard_init();  /* IRQ 1: key presses */
     bool have_serial = serial_input_init(); /* IRQ 4: typing over the serial port */
+    if (have_keyboard) ps2mouse_init();     /* IRQ 12: a PS/2 mouse, if there is one */
     __asm__ volatile ("sti");  /* interrupts on */
     ui_boot_start();  /* graphics: the boot screen's logo */
 
