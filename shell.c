@@ -384,7 +384,7 @@ static const struct command commands[] = {
     { "spin",    "spin <seconds>: keep the CPU busy (to watch threads share it)", cmd_spin },
     { "AI COMMANDS", NULL, NULL},
     { "ai",      "ai <question>: ask the built-in AI (a small model; Ctrl+C stops it)", cmd_ai },
-    { "do",      "do <request>: the AI picks a command for it, and asks before changing files", cmd_do },
+    { "do",      "do <request>: the AI picks a command, and asks before changing files or switching off", cmd_do },
     { "HARDWARE COMMANDS", NULL, NULL},
     { "pci",    "list the devices on the PCI bus",   cmd_pci_list },
     { "usb",    "list USB controllers and devices",  cmd_usb_list },

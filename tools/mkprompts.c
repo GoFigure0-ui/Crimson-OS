@@ -14,14 +14,9 @@
 static struct llm m;
 static int tok[SEQ];
 
-static bool is_first(int t, void *ctx) {
-    int *f = ctx;
-    for (int i = 0; i < ai_n_commands; i++) if (f[i] == t) return true;
-    return false;
-}
-static bool starts_word(int t, void *ctx) {
-    (void)ctx; int l; const char *s = llm_token(&m, t, &l);
-    return l >= 2 && s[0] == ' ' && s[1] != ' ' && s[1] != '\n';
+static const float *sim_step(int t, void *ctx) {
+    int *pos = ctx;
+    return llm_forward(&m, t, (*pos)++);
 }
 
 /* The same steps as cmd_do in aicmds.c. */
@@ -36,28 +31,10 @@ static void try_do(const char *req) {
     }
     const float *lg = NULL;
     for (int i = prefix; i < n; i++) lg = llm_forward(&m, tok[i], i);
-    int pos = n, f[32];
-    for (int i = 0; i < ai_n_commands; i++) { int t[8]; f[i] = llm_encode(&m, ai_commands[i].name, t, 8) > 0 ? t[0] : -1; }
-    int best = llm_argmax_if(&m, lg, is_first, f);
-    const struct ai_command *cmd = &ai_commands[0];
-    for (int i = 0; i < ai_n_commands; i++) if (f[i] == best) { cmd = &ai_commands[i]; break; }
-    char line[200]; size_t len = 0;
-    int nt[8], k = llm_encode(&m, cmd->name, nt, 8);
-    for (int i = 0; i < k; i++) lg = llm_forward(&m, nt[i], pos++);
-    len = (size_t)sprintf(line, "%s", cmd->name);
-    if (cmd->takes_args)
-        for (int j = 0; j < 40; j++) {
-            int t = j == 0 ? llm_argmax_if(&m, lg, starts_word, NULL) : llm_argmax(&m, lg);
-            if (t == (int)m.h->eos || t == 0) break;
-            int l; const char *s = llm_token(&m, t, &l);
-            int end = 0;
-            for (int i = 0; i < l; i++) { if (s[i] == '\n') { end = 1; break; } if (len < 120 && s[i] >= ' ' && s[i] <= '~') line[len++] = s[i]; }
-            if (end) break;
-            lg = llm_forward(&m, t, pos++);
-        }
-    while (len && line[len - 1] == ' ') len--;
-    line[len] = 0;
-    printf("%-48s => %s%s\n", req, line, cmd->changes ? "   (asks first)" : "");
+    int pos = n;
+    char line[200];
+    const struct ai_command *cmd = ai_do_decode(&m, lg, sim_step, &pos, line, sizeof line);
+    printf("%-48s => %s%s\n", req, line, cmd->ask ? "   (asks first)" : "");
 }
 
 int main(int argc, char **argv) {

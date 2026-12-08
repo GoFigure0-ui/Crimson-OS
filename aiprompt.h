@@ -21,10 +21,24 @@ int ai_turn(const struct llm *m, int *tok, int n, int max, const char *role, con
 /* Writes prompt `which`'s fixed start into tok; returns its length. */
 int ai_prompt_prefix(const struct llm *m, int which, int *tok, int max);
 
-/* The commands "do" may use, in the order the prompt lists them. */
-struct ai_command { const char *name; int takes_args; int changes; };
+/* The commands "do" may use. */
+struct ai_command {
+    const char *name;
+    int takes_args;         /* how many things it needs: 0, 1 (a file) or 2 (file and text, old and new) */
+    const char *ask;        /* NULL: runs straight away; else asked first, e.g. "This changes your files." */
+    const char *run;        /* what actually runs, if not the name plus arguments (e.g. "shutdown now") */
+};
 extern const struct ai_command ai_commands[];
 extern const int ai_n_commands;
+
+/* Works out the command for a "do" request, once the prompt has been fed
+   in and `logits` are the scores for the answer's first token. step(t)
+   adds token t to the conversation and returns the next scores (NULL if
+   the user cancelled). Writes the command line to `line` (at most max-1
+   characters) and returns which command it is, or NULL if cancelled. */
+typedef const float *(*ai_step_fn)(int token, void *ctx);
+const struct ai_command *ai_do_decode(const struct llm *m, const float *logits,
+                                      ai_step_fn step, void *ctx, char *line, int max);
 
 /* ---------- ai.kv: the pre-computed prompt starts ---------- */
 #define AI_KV_MAGIC   0x564B594Du      /* "MYKV" */

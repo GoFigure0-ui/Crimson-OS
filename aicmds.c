@@ -307,85 +307,45 @@ void cmd_ai(const char *args) {
 /* ---------- do <request> ---------- */
 #define CMD_MAX 120
 
-/* For llm_argmax_if: the first tokens of the command names... */
-struct firsts { int tok[32]; int n; };
-static bool is_first(int t, void *ctx) {
-    struct firsts *f = ctx;
-    for (int i = 0; i < f->n; i++) if (f->tok[i] == t) return true;
-    return false;
-}
-/* ...and tokens that are a space followed by the start of a word. */
-static bool starts_word(int t, void *ctx) {
-    (void)ctx;
-    int l;
-    const char *s = llm_token(&model, t, &l);
-    return l >= 2 && s[0] == ' ' && s[1] != ' ' && s[1] != '\n';
+/* For ai_do_decode: adds a token, unless the user pressed Ctrl+C. */
+static const float *do_step(int t, void *ctx) {
+    if (cancelled()) return NULL;
+    return step(t, (int *)ctx);
 }
 
 void cmd_do(const char *args) {
     if (!begin(args, "usage: do <request>   e.g. do show me what files are here\n"
-                     "The AI picks one command. Anything that changes files asks you first.\n"))
+                     "The AI picks one command. Anything that changes files, or switches\n"
+                     "the computer off, asks you first.\n"))
         return;
     static int tok[SEQ];
     int n = build(AI_PROMPT_DO, args, tok);
     const float *logits = feed(tok, n);
     if (!logits) { mutex_unlock(&ai_lock); return; }
     int pos = n;
-
-    /* 1. The command: the answer may only start with one of ours. Pick the
-          one whose first token the model likes best, then put in the rest
-          of the name for it. */
-    struct firsts f = { .n = ai_n_commands };
-    for (int i = 0; i < ai_n_commands; i++) {
-        int t[8];
-        f.tok[i] = llm_encode(&model, ai_commands[i].name, t, 8) > 0 ? t[0] : -1;
-    }
-    int best = llm_argmax_if(&model, logits, is_first, &f);
-    const struct ai_command *cmd = &ai_commands[0];
-    for (int i = 0; i < ai_n_commands; i++) if (f.tok[i] == best) { cmd = &ai_commands[i]; break; }
-
     char line[CMD_MAX + 1];
-    size_t len = 0;
-    int name_tok[8];
-    int nt = llm_encode(&model, cmd->name, name_tok, 8);
-    for (int i = 0; i < nt; i++) logits = step(name_tok[i], &pos);
-    for (const char *s = cmd->name; *s; s++) line[len++] = *s;
-
-    /* 2. Its arguments: the model's own words, except that they must start
-          with a space; they end with the line. */
-    if (cmd->takes_args) {
-        for (int k = 0; k < 40 && pos < SEQ; k++) {
-            int t = k == 0 ? llm_argmax_if(&model, logits, starts_word, NULL) : llm_argmax(&model, logits);
-            if (t == (int)model.h->eos || t == 0) break;
-            int l;
-            const char *s = llm_token(&model, t, &l);
-            bool end_line = false;
-            for (int i = 0; i < l; i++) {
-                if (s[i] == '\n') { end_line = true; break; }
-                if (len < CMD_MAX && s[i] >= ' ' && s[i] <= '~') line[len++] = s[i];
-            }
-            if (end_line) break;
-            if (cancelled()) { kprint("^C\n"); mutex_unlock(&ai_lock); return; }
-            logits = step(t, &pos);
-        }
-    }
-    while (len > 0 && line[len - 1] == ' ') len--;
-    line[len] = '\0';
+    const struct ai_command *cmd = ai_do_decode(&model, logits, do_step, &pos, line, sizeof line);
     mutex_unlock(&ai_lock);
+    if (!cmd) { kprint("^C\n"); return; }
 
-    /* 3. Show it, and run it: straight away if it only looks at things,
-          after a 'y' if it changes anything. */
+    /* Show it, and run it: straight away if it only looks at things,
+       after a 'y' if it changes anything. */
     uint8_t colour = console_get_color();
     console_set_color(0x0B);
     kprint("AI: ");
     kprint(line);
     console_set_color(colour);
-    if (cmd->takes_args && len == strlen(cmd->name)) {
-        kprint("\n(It left out what to use it on; not run.)\n");
+    int words = 0;                                /* after the command's name */
+    for (const char *p = line + strlen(cmd->name); *p; p++)
+        if (*p != ' ' && (p[-1] == ' ')) words++;
+    if (words < cmd->takes_args) {
+        kprint("\n(It left out part of the command, so it wasn't run. Try saying it another way.)\n");
         return;
     }
-    if (cmd->changes) {
-        kprint("\nThis changes your files. Run it? (y/n) ");
+    if (cmd->ask) {
+        kputc('\n');
+        kprint(cmd->ask);
+        kprint(" Run it? (y/n) ");
         char c;
         do c = kbd_getchar(); while (c != 'y' && c != 'Y' && c != 'n' && c != 'N' &&
                                      c != KEY_CTRL('c') && c != '\n' && c != KEY_CLOSE);
@@ -398,5 +358,7 @@ void cmd_do(const char *args) {
     } else {
         kputc('\n');
     }
+    if (strcmp(cmd->name, "help") == 0)
+        kprint("The AI couldn't match that to a command. These are the ones there are:\n");
     shell_execute(line);
 }
