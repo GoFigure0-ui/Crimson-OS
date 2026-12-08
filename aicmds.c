@@ -48,7 +48,7 @@ static const struct ai_kv_header *kv;
 /* ---------- Loading ---------- */
 static void find_kv(void) {
     uint32_t start, end;
-    if (!memmap_module(1, &start, &end)) return;
+    if (!memmap_module_find("ai-kv", &start, &end)) return;
     const struct ai_kv_header *h = (const struct ai_kv_header *)(uintptr_t)start;
     if (end - start < sizeof *h || h->magic != AI_KV_MAGIC || h->version != AI_KV_VERSION) return;
     if (h->model_size != model.h->file_size || h->layers != (uint32_t)model.layers ||
@@ -64,7 +64,7 @@ static void find_kv(void) {
 static bool load(void) {
     if (loaded) return true;
     uint32_t start, end;
-    if (!memmap_module(0, &start, &end)) {
+    if (!memmap_module_find("ai-model", &start, &end)) {
         kprint("There's no AI model on this CD (MyOS was built without one).\n");
         return false;
     }

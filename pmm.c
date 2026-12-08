@@ -20,7 +20,7 @@
 #include "thread.h"
 
 #define MAX_ADDR     0x100000000ULL   /* 4 GiB */
-#define MAX_RESERVED 12
+#define MAX_RESERVED 16
 
 extern char kernel_start[], kernel_end[];   /* from linker.ld */
 

@@ -20,7 +20,24 @@ struct gdt_ptr {
     uint64_t base;         /* address of the table (64-bit in long mode) */
 } __attribute__((packed));
 
-static struct gdt_entry gdt[3];
+/* The TSS ("task state segment"): in 64-bit mode its only job here is to
+   tell the CPU which stack to switch to when an interrupt arrives while a
+   program is running (rsp0). A program's own stack can't be trusted. */
+struct tss {
+    uint32_t reserved0;
+    uint64_t rsp0, rsp1, rsp2;
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} __attribute__((packed));
+
+static struct tss tss;
+
+/* 0 null, 1 kernel code, 2 kernel data, 3 user code, 4 user data, 5-6 the
+   TSS (a system descriptor takes two entries in 64-bit mode). */
+static struct gdt_entry gdt[7];
 static struct gdt_ptr gdtp;
 
 extern void gdt_flush(uint64_t gdt_ptr_address);  /* in interrupts.s */
@@ -41,6 +58,21 @@ void gdt_init(void) {
     gdt_set_entry(0, 0, 0, 0, 0);                 /* null entry (required by the CPU) */
     gdt_set_entry(1, 0, 0xFFFFFFFF, 0x9A, 0xA0);  /* kernel code: ring 0, executable, 64-bit (L bit) */
     gdt_set_entry(2, 0, 0xFFFFFFFF, 0x92, 0xC0);  /* kernel data: ring 0, writable */
+    gdt_set_entry(3, 0, 0xFFFFFFFF, 0xFA, 0xA0);  /* user code: ring 3, executable, 64-bit */
+    gdt_set_entry(4, 0, 0xFFFFFFFF, 0xF2, 0xC0);  /* user data: ring 3, writable */
+
+    /* The TSS: present, ring 0, type 9 ("available 64-bit TSS"). The
+       second entry holds the top 32 bits of its address. */
+    uint64_t base = (uint64_t)(uintptr_t)&tss;
+    tss.iomap_base = sizeof tss;                   /* no I/O permission map */
+    gdt_set_entry(5, (uint32_t)base, sizeof tss - 1, 0x89, 0x00);
+    gdt[5].base_high = (base >> 24) & 0xFF;
+    uint32_t *upper = (uint32_t *)&gdt[6];
+    upper[0] = (uint32_t)(base >> 32);
+    upper[1] = 0;
 
     gdt_flush((uint64_t)(uintptr_t)&gdtp);
+    __asm__ volatile ("ltr %w0" :: "r"(GDT_TSS));
 }
+
+void gdt_set_kernel_stack(uint64_t rsp0) { tss.rsp0 = rsp0; }

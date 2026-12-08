@@ -16,6 +16,7 @@
 #include "pmm.h"
 #include "timer.h"
 #include "string.h"
+#include "gdt.h"
 
 struct thread {
     enum thread_state state;
@@ -34,6 +35,7 @@ struct thread {
        FXSAVE. Only the AI (llm.c) uses them; the rest of the kernel is
        built without floating point. */
     uint8_t  fpu[512] __attribute__((aligned(16)));
+    uint64_t cr3;                 /* its page tables (0: the kernel's, shared by all kernel threads) */
 };
 
 static struct thread threads[THREAD_MAX];
@@ -43,6 +45,19 @@ static int  next_id = 1;
 static bool running = false;
 static volatile bool need_resched = false;
 static uint8_t fpu_clean[512] __attribute__((aligned(16)));   /* what a new thread starts with */
+static uint64_t kernel_cr3;      /* the kernel's page tables, set up in boot.s */
+extern char stack_top[];         /* the boot stack's top (boot.s): thread 1's stack */
+
+uint64_t thread_kernel_cr3(void) { return kernel_cr3; }
+
+static uint64_t cr3_of(const struct thread *t) { return t->cr3 ? t->cr3 : kernel_cr3; }
+
+void thread_set_address_space(uint64_t cr3) {
+    uint64_t f = irq_save();
+    threads[current].cr3 = cr3;
+    __asm__ volatile ("mov %0, %%cr3" :: "r"(cr3_of(&threads[current])) : "memory");
+    irq_restore(f);
+}
 
 #define STACK_PAGES (THREAD_STACK / PAGE_SIZE)
 
@@ -124,6 +139,7 @@ static void sse_init(void) {
 
 void thread_init(void) {
     sse_init();
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(kernel_cr3));
     memset(threads, 0, sizeof threads);
     struct thread *main = &threads[0];
     main->state = T_RUNNING;
@@ -291,6 +307,13 @@ struct registers *thread_schedule(struct registers *r, bool tick) {
     if (next != current) {                    /* swap the SSE registers too */
         __asm__ volatile ("fxsave %0"  : "=m"(threads[current].fpu));
         __asm__ volatile ("fxrstor %0" :: "m"(threads[next].fpu));
+        /* A program's thread has page tables of its own. */
+        if (cr3_of(&threads[next]) != cr3_of(&threads[current]))
+            __asm__ volatile ("mov %0, %%cr3" :: "r"(cr3_of(&threads[next])) : "memory");
+        /* If it's interrupted while running a program, the CPU switches to
+           the top of the thread's own stack. */
+        gdt_set_kernel_stack(threads[next].stack ? (uint64_t)threads[next].stack + THREAD_STACK
+                                                 : (uint64_t)(uintptr_t)stack_top);
     }
     current = next;
     threads[next].state = T_RUNNING;

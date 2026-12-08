@@ -26,6 +26,7 @@ static struct idt_ptr idtp;
 
 extern void idt_load(uint64_t idt_ptr_address);  /* in interrupts.s */
 extern uint64_t isr_stub_table[49];              /* in interrupts.s */
+extern void isr_syscall(void);                    /* int 0x80, also in interrupts.s */
 
 static void idt_set_gate(uint8_t n, uint64_t handler) {
     idt[n].base_low  = handler & 0xFFFF;
@@ -44,6 +45,12 @@ void idt_init(void) {
     /* Unused entries stay zeroed (not present). */
     for (int i = 0; i < 49; i++)          /* 0-47, and 48 for thread switches */
         idt_set_gate((uint8_t)i, isr_stub_table[i]);
+
+    /* System calls: programs ask MyOS for things with "int $0x80". Ring 3
+       may use this gate (and only this one), and it's a "trap gate", which
+       leaves interrupts on, so a long system call doesn't stop the clock. */
+    idt_set_gate(SYSCALL_VECTOR, (uint64_t)(uintptr_t)isr_syscall);
+    idt[SYSCALL_VECTOR].flags = 0xEF;   /* present | ring 3 | 64-bit trap gate */
 
     idt_load((uint64_t)(uintptr_t)&idtp);
 }

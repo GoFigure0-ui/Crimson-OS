@@ -18,11 +18,14 @@ bool memmap_region(size_t i, uint64_t *base, uint64_t *len, uint32_t *type);
 /* Where GRUB's information, memory map and loaded files sit in memory, so
    the allocator can avoid handing those bytes out. Fills up to
    MEMMAP_BOOT_RANGES [start, end) ranges and returns how many. */
-#define MEMMAP_BOOT_RANGES 5
+#define MEMMAP_BOOT_RANGES 8
 size_t memmap_boot_data(uint32_t starts[MEMMAP_BOOT_RANGES], uint32_t ends[MEMMAP_BOOT_RANGES]);
 
 /* File i that GRUB loaded alongside the kernel (a "module"): where it is.
    False if there's no such file. */
 bool memmap_module(size_t i, uint32_t *start, uint32_t *end);
+/* The same, found by its name: the word after the file in grub.cfg's
+   "module" line, e.g. "apps" (GRUB doesn't pass on the file's own name). */
+bool memmap_module_find(const char *name, uint32_t *start, uint32_t *end);
 
 #endif

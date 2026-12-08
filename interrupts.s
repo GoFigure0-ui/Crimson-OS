@@ -95,6 +95,44 @@ ISR_NOERR 46
 ISR_NOERR 47
 ISR_NOERR 48             /* not hardware: threads ask to switch with "int $48" */
 
+/* System calls from programs: "int $0x80" (see process.c). */
+.global isr_syscall
+isr_syscall:
+    pushq $0
+    pushq $0x80
+    jmp isr_common
+
+/* void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv)
+   Starts running a program in ring 3: builds the frame an interrupt from
+   ring 3 would have left (ss, rsp, rflags, cs, rip) and "returns" into it.
+   The program starts with argc in rdi and argv in rsi, as C expects, and
+   every other register cleared, so nothing of the kernel's leaks out. */
+.global enter_user
+enter_user:
+    mov %rdi, %rax           /* rip */
+    mov %rsi, %r8            /* rsp */
+    mov %rdx, %rdi           /* argc */
+    mov %rcx, %rsi           /* argv */
+    pushq $0x23              /* ss: user data, ring 3 */
+    pushq %r8                /* rsp */
+    pushq $0x202             /* rflags: interrupts on */
+    pushq $0x1B              /* cs: user code, ring 3 */
+    pushq %rax               /* rip */
+    xor %eax, %eax
+    xor %ebx, %ebx
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %ebp, %ebp
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
+    xor %r12d, %r12d
+    xor %r13d, %r13d
+    xor %r14d, %r14d
+    xor %r15d, %r15d
+    iretq
+
 /* Saves the interrupted code's state, calls isr_handler(struct registers *)
    in isr.c, then restores everything from the registers it returns and
    goes back to where that code left off.

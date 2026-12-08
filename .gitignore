@@ -3,6 +3,8 @@
 myos.bin
 myos.iso
 isodir/
+apps.bin
+apps/build/
 qemu.log
 
 # Finished ISOs stay in the folder as files, but aren't stored in git:

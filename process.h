@@ -1,0 +1,25 @@
+/* process.h — programs: separate files that MyOS loads and runs in user
+   mode (process.c). */
+#ifndef PROCESS_H
+#define PROCESS_H
+
+#include <stdbool.h>
+#include "isr.h"
+
+/* Where programs live in memory (their own page tables map it). */
+#define USER_BASE       0x0000008000000000ull   /* 512 GiB: the second top-level page table entry */
+#define USER_TOP        0x0000008040000000ull   /* 1 GiB of room */
+#define USER_STACK_SIZE (256 * 1024)
+
+/* Runs the program called `name` (from the apps on the CD) with the given
+   arguments, in this terminal, and waits for it to end. False if there's
+   no program by that name. */
+bool apps_run(const char *name, const char *args);
+void cmd_apps(const char *args);              /* lists them */
+
+/* For isr.c: a program's system call, and an exception that happened
+   while a program was running (it's stopped; MyOS carries on). */
+void syscall_handler(struct registers *r);
+void process_fault(struct registers *r) __attribute__((noreturn));
+
+#endif

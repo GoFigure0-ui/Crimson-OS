@@ -1,0 +1,440 @@
+/* process.c — programs.
+
+   A program is an ordinary ELF file (the standard format for executables,
+   produced by the cross-compiler on the Mac; see apps/). This file:
+
+     1. finds it in the apps bundle GRUB loaded from the CD (/boot/apps.bin);
+     2. gives it page tables of its own: the kernel's (which a program can't
+        touch, since they lack the "user" bit) plus 1 GiB at USER_BASE that
+        only this program sees, holding its code, data and stack;
+     3. starts a thread that drops to ring 3 ("user mode") at its entry
+        point. From then on the program can only ask MyOS for things
+        through system calls ("int $0x80", handled below);
+     4. if the program touches memory that isn't its own, or does anything
+        else not allowed in user mode, the CPU raises an exception: MyOS
+        stops that program, says why, and carries on;
+     5. when it ends, every page it had is given back.
+
+   The shell that started it waits meanwhile; Ctrl+C or the window's close
+   box stops the program. */
+
+#include <stdint.h>
+#include <stddef.h>
+#include "process.h"
+#include "thread.h"
+#include "pmm.h"
+#include "memmap.h"
+#include "console.h"
+#include "keyboard.h"
+#include "timer.h"
+#include "string.h"
+
+extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
+
+#define PTE_PRESENT 0x1
+#define PTE_WRITE   0x2
+#define PTE_USER    0x4
+#define PTE_ADDR    0x000FFFFFFFFFF000ull
+
+#define MAX_PROCS   16
+#define MAX_ARGS    16
+#define NAME_MAX    32
+#define ARGS_BYTES  512            /* the program's name and arguments, as text */
+
+struct process {
+    bool     used;
+    int      thread;                 /* its thread's id */
+    uint64_t cr3;                    /* its top-level page table */
+    char     name[NAME_MAX];
+    uint64_t entry, rsp, argc, argv;
+    uint64_t image_lo, image_hi;     /* where its code and data are */
+    int      exit_code;
+    bool     crashed;
+};
+
+static struct process procs[MAX_PROCS];
+static struct mutex proc_lock = MUTEX_INIT;
+
+/* ---------- Page tables ---------- */
+static uint64_t *table(uint64_t entry) { return (uint64_t *)(uintptr_t)(entry & PTE_ADDR); }
+
+static uint64_t zeroed_page(void) {
+    uint32_t p = pmm_alloc_page();
+    if (p) memset((void *)(uintptr_t)p, 0, PAGE_SIZE);
+    return p;
+}
+
+/* The page table one level down from entry i of t, made if needed. */
+static uint64_t *down(uint64_t *t, int i) {
+    if (!(t[i] & PTE_PRESENT)) {
+        uint64_t p = zeroed_page();
+        if (!p) return NULL;
+        t[i] = p | PTE_PRESENT | PTE_WRITE | PTE_USER;
+    }
+    return table(t[i]);
+}
+
+/* Gives the program a fresh zeroed page at va (if it hasn't one already).
+   Returns the page's physical address, or 0 if memory ran out. */
+static uint64_t map_page(uint64_t cr3, uint64_t va) {
+    uint64_t *t = table(cr3);
+    if (!(t = down(t, (va >> 39) & 511))) return 0;
+    if (!(t = down(t, (va >> 30) & 511))) return 0;
+    if (!(t = down(t, (va >> 21) & 511))) return 0;
+    uint64_t *pte = &t[(va >> 12) & 511];
+    if (!(*pte & PTE_PRESENT)) {
+        uint64_t p = zeroed_page();
+        if (!p) return 0;
+        *pte = p | PTE_PRESENT | PTE_WRITE | PTE_USER;
+    }
+    return *pte & PTE_ADDR;
+}
+
+/* Copies into the program's memory (already mapped) through the kernel's
+   view of physical memory, so it works from any thread. */
+static bool copy_in(uint64_t cr3, uint64_t va, const void *src, size_t len) {
+    const uint8_t *s = src;
+    while (len) {
+        uint64_t pa = map_page(cr3, va & ~(uint64_t)(PAGE_SIZE - 1));
+        if (!pa) return false;
+        size_t off = va & (PAGE_SIZE - 1), n = PAGE_SIZE - off;
+        if (n > len) n = len;
+        memcpy((void *)(uintptr_t)(pa + off), s, n);
+        va += n; s += n; len -= n;
+    }
+    return true;
+}
+
+/* A new set of page tables: the kernel's, plus an empty user area. */
+static uint64_t new_address_space(void) {
+    uint64_t *kernel = table(thread_kernel_cr3());
+    if (kernel[(USER_BASE >> 39) & 511] & PTE_PRESENT) return 0;   /* the kernel never uses that slot */
+    uint64_t cr3 = zeroed_page();
+    if (cr3) memcpy((void *)(uintptr_t)cr3, kernel, PAGE_SIZE);
+    return cr3;
+}
+
+/* Gives back every page of the user area, its page tables, and the top one. */
+static void free_address_space(uint64_t cr3) {
+    uint64_t *l4 = table(cr3);
+    uint64_t e4 = l4[(USER_BASE >> 39) & 511];
+    if (e4 & PTE_PRESENT) {
+        uint64_t *l3 = table(e4);
+        for (int i = 0; i < 512; i++) {
+            if (!(l3[i] & PTE_PRESENT)) continue;
+            uint64_t *l2 = table(l3[i]);
+            for (int j = 0; j < 512; j++) {
+                if (!(l2[j] & PTE_PRESENT)) continue;
+                uint64_t *l1 = table(l2[j]);
+                for (int k = 0; k < 512; k++)
+                    if (l1[k] & PTE_PRESENT) pmm_free_page((uint32_t)(l1[k] & PTE_ADDR));
+                pmm_free_page((uint32_t)(l2[j] & PTE_ADDR));
+            }
+            pmm_free_page((uint32_t)(l3[i] & PTE_ADDR));
+        }
+        pmm_free_page((uint32_t)(e4 & PTE_ADDR));
+    }
+    pmm_free_page((uint32_t)cr3);
+}
+
+/* Programs that have ended get their memory back. */
+static void reap(void) {
+    mutex_lock(&proc_lock);
+    for (int i = 0; i < MAX_PROCS; i++) {
+        struct process *p = &procs[i];
+        if (p->used && p->thread > 0 && !thread_alive(p->thread)) {
+            free_address_space(p->cr3);
+            p->used = false;
+        }
+    }
+    mutex_unlock(&proc_lock);
+}
+
+/* ---------- The apps bundle ----------
+   /boot/apps.bin, made by tools/mkapps.py: a header, a table of names,
+   then the ELF files one after another. */
+#define APPS_MAGIC 0x5041594Du   /* "MYAP" */
+struct apps_header { uint32_t magic, count; };
+struct apps_entry  { char name[NAME_MAX]; uint32_t offset, size; };
+
+static const struct apps_header *apps_bundle(uint32_t *size) {
+    uint32_t start, end;
+    if (!memmap_module_find("apps", &start, &end)) return NULL;
+    const struct apps_header *h = (const struct apps_header *)(uintptr_t)start;
+    if (end - start < sizeof *h || h->magic != APPS_MAGIC ||
+        sizeof *h + (uint64_t)h->count * sizeof(struct apps_entry) > end - start) return NULL;
+    *size = end - start;
+    return h;
+}
+
+static const struct apps_entry *apps_find(const char *name, const void **data, uint32_t *len) {
+    uint32_t size;
+    const struct apps_header *h = apps_bundle(&size);
+    if (!h) return NULL;
+    const struct apps_entry *e = (const struct apps_entry *)(h + 1);
+    for (uint32_t i = 0; i < h->count; i++) {
+        if (strncmp(e[i].name, name, NAME_MAX) != 0) continue;
+        if ((uint64_t)e[i].offset + e[i].size > size) return NULL;
+        *data = (const uint8_t *)h + e[i].offset;
+        *len = e[i].size;
+        return &e[i];
+    }
+    return NULL;
+}
+
+void cmd_apps(const char *args) {
+    (void)args;
+    uint32_t size;
+    const struct apps_header *h = apps_bundle(&size);
+    if (!h || h->count == 0) { kprint("There are no programs on this CD.\n"); return; }
+    const struct apps_entry *e = (const struct apps_entry *)(h + 1);
+    kprint("Programs (type a name to run it; Ctrl+C stops it):\n ");
+    for (uint32_t i = 0; i < h->count; i++) {
+        kputc(' ');
+        char n[NAME_MAX + 1];
+        memcpy(n, e[i].name, NAME_MAX);
+        n[NAME_MAX] = '\0';
+        kprint(n);
+    }
+    kputc('\n');
+}
+
+/* ---------- Loading an ELF file ---------- */
+struct elf_header {
+    uint8_t  ident[16];
+    uint16_t type, machine;
+    uint32_t version;
+    uint64_t entry, phoff, shoff;
+    uint32_t flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+} __attribute__((packed));
+
+struct elf_segment {
+    uint32_t type, flags;
+    uint64_t offset, vaddr, paddr, filesz, memsz, align;
+} __attribute__((packed));
+
+#define PT_LOAD 1
+
+static const char *load_elf(struct process *p, const uint8_t *file, uint32_t size) {
+    const struct elf_header *h = (const struct elf_header *)file;
+    if (size < sizeof *h || h->ident[0] != 0x7F || h->ident[1] != 'E' || h->ident[2] != 'L' || h->ident[3] != 'F')
+        return "it isn't a program (not an ELF file)";
+    if (h->ident[4] != 2 || h->machine != 62 || h->type != 2)
+        return "it isn't a 64-bit x86 program";
+    if (h->phentsize != sizeof(struct elf_segment) || h->phoff + (uint64_t)h->phnum * h->phentsize > size)
+        return "the file is damaged";
+    uint64_t limit = USER_TOP - USER_STACK_SIZE - PAGE_SIZE;   /* a gap below the stack */
+    p->image_lo = ~0ull;
+    p->image_hi = 0;
+    for (int i = 0; i < h->phnum; i++) {
+        const struct elf_segment *s = (const struct elf_segment *)(file + h->phoff + i * sizeof *s);
+        if (s->type != PT_LOAD || s->memsz == 0) continue;
+        if (s->vaddr < USER_BASE || s->vaddr + s->memsz > limit || s->vaddr + s->memsz < s->vaddr ||
+            s->filesz > s->memsz || s->offset + s->filesz > size)
+            return "it wants memory outside the program area";
+        for (uint64_t va = s->vaddr & ~(uint64_t)(PAGE_SIZE - 1); va < s->vaddr + s->memsz; va += PAGE_SIZE)
+            if (!map_page(p->cr3, va)) return "not enough memory";
+        if (!copy_in(p->cr3, s->vaddr, file + s->offset, s->filesz)) return "not enough memory";
+        if (s->vaddr < p->image_lo) p->image_lo = s->vaddr;
+        if (s->vaddr + s->memsz > p->image_hi) p->image_hi = s->vaddr + s->memsz;
+    }
+    if (p->image_hi == 0) return "the file has nothing to load";
+    if (h->entry < p->image_lo || h->entry >= p->image_hi) return "its starting point is outside it";
+    p->entry = h->entry;
+    return NULL;
+}
+
+/* The stack, with the program's name and arguments at the top, as
+   argv[] strings (argc and argv go to main()). */
+static const char *setup_stack(struct process *p, const char *name, const char *args) {
+    for (uint64_t va = USER_TOP - USER_STACK_SIZE; va < USER_TOP; va += PAGE_SIZE)
+        if (!map_page(p->cr3, va)) return "not enough memory";
+    char words[ARGS_BYTES];
+    uint64_t ptr[MAX_ARGS + 1];
+    int argc = 0;
+    size_t used = 0;
+    uint64_t sp = USER_TOP;
+    /* Name first, then each word of the arguments. */
+    const char *src[MAX_ARGS];
+    size_t len[MAX_ARGS];
+    src[0] = name; len[0] = strlen(name); argc = 1;
+    for (const char *s = args; *s && argc < MAX_ARGS; ) {
+        while (*s == ' ') s++;
+        if (!*s) break;
+        const char *w = s;
+        while (*s && *s != ' ') s++;
+        src[argc] = w; len[argc] = (size_t)(s - w); argc++;
+    }
+    for (int i = 0; i < argc; i++) {
+        if (used + len[i] + 1 > sizeof words) { argc = i; break; }
+        memcpy(words + used, src[i], len[i]);
+        words[used + len[i]] = '\0';
+        used += len[i] + 1;
+    }
+    sp -= used;
+    sp &= ~(uint64_t)15;
+    if (!copy_in(p->cr3, sp, words, used)) return "not enough memory";
+    uint64_t at = sp;
+    for (int i = 0; i < argc; i++) { ptr[i] = at; at += len[i] + 1; }
+    ptr[argc] = 0;
+    sp -= (uint64_t)(argc + 1) * 8;
+    sp &= ~(uint64_t)15;                  /* 16-byte aligned at the start, as C expects */
+    if (!copy_in(p->cr3, sp, ptr, (size_t)(argc + 1) * 8)) return "not enough memory";
+    p->rsp = sp;
+    p->argc = (uint64_t)argc;
+    p->argv = sp;
+    return NULL;
+}
+
+/* ---------- Running ---------- */
+static void process_start(void *arg) {
+    struct process *p = arg;
+    thread_set_address_space(p->cr3);
+    enter_user(p->entry, p->rsp, p->argc, p->argv);
+}
+
+static struct process *current_process(void) {
+    int id = thread_id();
+    for (int i = 0; i < MAX_PROCS; i++) if (procs[i].used && procs[i].thread == id) return &procs[i];
+    return NULL;
+}
+
+bool apps_run(const char *name, const char *args) {
+    const void *file;
+    uint32_t size;
+    if (strlen(name) >= NAME_MAX || !apps_find(name, &file, &size)) return false;
+    reap();
+
+    mutex_lock(&proc_lock);
+    struct process *p = NULL;
+    for (int i = 0; i < MAX_PROCS; i++) if (!procs[i].used) { p = &procs[i]; break; }
+    if (!p) { mutex_unlock(&proc_lock); kprint("Too many programs are running.\n"); return true; }
+    memset(p, 0, sizeof *p);
+    p->used = true;
+    p->thread = -1;
+    mutex_unlock(&proc_lock);
+    memcpy(p->name, name, strlen(name) + 1);
+
+    const char *err = NULL;
+    p->cr3 = new_address_space();
+    if (!p->cr3) err = "not enough memory";
+    if (!err) err = load_elf(p, file, size);
+    if (!err) err = setup_stack(p, name, args);
+    int tid = -1;
+    if (!err) {
+        tid = thread_create(name, process_start, p);
+        if (tid < 0) err = "too many threads are running";
+    }
+    if (err) {
+        kprint("Can't run "); kprint(name); kprint(": "); kprint(err); kprint(".\n");
+        if (p->cr3) free_address_space(p->cr3);
+        p->used = false;
+        return true;
+    }
+    p->thread = tid;
+
+    /* Wait for it. Ctrl+C or the close box stop it; other keys are left
+       for the program. */
+    bool stopped = false, closing = false;
+    while (thread_alive(tid)) {
+        char k = console_peek_key();
+        if (k == KEY_CTRL('c') || k == KEY_CLOSE) {
+            kbd_getkey();
+            if (thread_kill(tid)) stopped = true;
+            closing = k == KEY_CLOSE;
+        }
+        thread_sleep_ticks(2);
+    }
+    if (stopped && !p->crashed) kprint("^C\n");
+    else if (!p->crashed && p->exit_code != 0) {
+        kprint("["); kprint(name); kprint(" ended with code "); kprint_dec((uint32_t)p->exit_code); kprint("]\n");
+    }
+    reap();
+    if (closing) console_push_key(console_current(), KEY_CLOSE);
+    return true;
+}
+
+/* A program's exception: stop it and say what happened. */
+static const char *fault_name(uint64_t n) {
+    switch (n) {
+        case 0:  return "it divided by zero";
+        case 6:  return "it ran an instruction that doesn't exist";
+        case 13: return "it did something only MyOS may do";
+        case 14: return "it touched memory that isn't its own";
+        default: return "the CPU stopped it";
+    }
+}
+
+void process_fault(struct registers *r) {
+    __asm__ volatile ("sti");               /* we're just a thread that's ending */
+    struct process *p = current_process();
+    uint8_t colour = console_get_color();
+    console_set_color(0x0C);
+    kprint("\n[");
+    kprint(p ? p->name : "program");
+    kprint(" crashed: ");
+    kprint(fault_name(r->int_no));
+    if (r->int_no == 14) {
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        kprint(" (address "); kprint_hex64(cr2); kputc(')');
+    }
+    kprint(". MyOS is fine.]\n");
+    console_set_color(colour);
+    if (p) { p->crashed = true; p->exit_code = 255; }
+    thread_exit();
+}
+
+/* ---------- System calls ----------
+   rax = which one, arguments in rdi, rsi, rdx; the result goes back in rax.
+   The numbers are shared with apps/myos.h. */
+enum { SYS_EXIT, SYS_WRITE, SYS_GETKEY, SYS_KEY_WAITING, SYS_SLEEP, SYS_UPTIME, SYS_CLEAR, SYS_COLOR };
+
+/* Is [va, va+len) memory the program owns? (Never trust a program's pointers.) */
+static bool user_range(const struct process *p, uint64_t va, uint64_t len) {
+    if (va + len < va) return false;
+    if (va >= p->image_lo && va + len <= p->image_hi) return true;
+    return va >= USER_TOP - USER_STACK_SIZE && va + len <= USER_TOP;
+}
+
+void syscall_handler(struct registers *r) {
+    struct process *p = current_process();
+    if (!p) { r->rax = (uint64_t)-1; return; }
+    switch (r->rax) {
+        case SYS_EXIT:
+            p->exit_code = (int)(r->rdi & 0xFF);
+            thread_exit();
+        case SYS_WRITE: {
+            uint64_t buf = r->rdi, len = r->rsi;
+            if (len > 65536 || !user_range(p, buf, len)) { r->rax = (uint64_t)-1; return; }
+            const char *s = (const char *)(uintptr_t)buf;
+            for (uint64_t i = 0; i < len; i++) kputc(s[i]);
+            r->rax = len;
+            return;
+        }
+        case SYS_GETKEY: {
+            char c = kbd_getchar();
+            if (c == KEY_CTRL('c') || c == KEY_CLOSE) {   /* the program was waiting: stop it here */
+                if (c == KEY_CLOSE) console_push_key(console_current(), KEY_CLOSE);
+                kprint("^C\n");
+                p->exit_code = 0;
+                thread_exit();
+            }
+            r->rax = (uint8_t)c;
+            return;
+        }
+        case SYS_KEY_WAITING: r->rax = kbd_key_waiting(); return;
+        case SYS_SLEEP: {
+            uint64_t ms = r->rdi > 600000 ? 600000 : r->rdi;
+            console_flush();
+            thread_sleep_ticks((uint32_t)((ms * TIMER_HZ + 999) / 1000));
+            r->rax = 0;
+            return;
+        }
+        case SYS_UPTIME: r->rax = (uint64_t)timer_ticks() * (1000 / TIMER_HZ); return;
+        case SYS_CLEAR:  console_clear(); r->rax = 0; return;
+        case SYS_COLOR:  console_set_color((uint8_t)(r->rdi & 0xFF)); r->rax = 0; return;
+        default:         r->rax = (uint64_t)-1; return;
+    }
+}

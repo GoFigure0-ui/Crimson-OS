@@ -88,6 +88,11 @@ static inline void irq_restore(uint64_t f) {
     __asm__ volatile ("push %0; popfq" :: "r"(f) : "memory", "cc");
 }
 
+/* Programs (process.c): the running thread switches to page tables of
+   its own (0: back to the kernel's). They stay with the thread. */
+void     thread_set_address_space(uint64_t cr3);
+uint64_t thread_kernel_cr3(void);
+
 /* For isr.c: called at the end of each interrupt; returns the registers
    of the thread to continue with (often the same one). */
 struct registers *thread_schedule(struct registers *r, bool timer_tick);

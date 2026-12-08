@@ -5,6 +5,8 @@
 #include "pic.h"
 #include "console.h"
 #include "thread.h"
+#include "process.h"
+#include "idt.h"
 
 static irq_handler_t irq_handlers[16];
 
@@ -25,6 +27,13 @@ void irq_install_handler(uint8_t irq, irq_handler_t handler) {
 }
 
 struct registers *isr_handler(struct registers *r) {
+    /* Something a program did (its code runs in ring 3): stop just it. */
+    if (r->int_no < 32 && (r->cs & 3) == 3) process_fault(r);
+    if (r->int_no == SYSCALL_VECTOR) {
+        syscall_handler(r);
+        return thread_schedule(r, false);
+    }
+
     if (r->int_no < 32) {
         console_set_color(0x4F);  /* white on red */
         kprint("\n*** KERNEL PANIC: ");

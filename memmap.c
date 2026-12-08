@@ -135,6 +135,19 @@ bool memmap_region(size_t i, uint64_t *base, uint64_t *len, uint32_t *type) {
     return false;
 }
 
+bool memmap_module_find(const char *name, uint32_t *start, uint32_t *end) {
+    if (!info || !(info->flags & MB_FLAG_MODS)) return false;
+    const struct multiboot_module *m = (const struct multiboot_module *)(uintptr_t)info->mods_addr;
+    for (size_t i = 0; i < info->mods_count; i++) {
+        const char *s = (const char *)(uintptr_t)m[i].name, *n = name;
+        if (!s) continue;
+        while (*s == ' ') s++;
+        while (*n && *s == *n) { s++; n++; }
+        if (*n == '\0' && (*s == '\0' || *s == ' ')) { *start = m[i].start; *end = m[i].end; return true; }
+    }
+    return false;
+}
+
 bool memmap_module(size_t i, uint32_t *start, uint32_t *end) {
     if (!info || !(info->flags & MB_FLAG_MODS) || i >= info->mods_count) return false;
     const struct multiboot_module *m = (const struct multiboot_module *)(uintptr_t)info->mods_addr;

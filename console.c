@@ -529,6 +529,14 @@ void console_push_key(struct console *c, char k) {
 
 const void *console_key_queue(const struct console *c) { return (const void *)c->keys; }
 
+char console_peek_key(void) {
+    struct console *c = me();
+    uint64_t f = irq_save();
+    char k = c->khead != c->ktail ? c->keys[c->ktail] : 0;
+    irq_restore(f);
+    return k;
+}
+
 bool console_key_waiting(void) {
     struct console *c = me();
     return c->khead != c->ktail;

@@ -27,6 +27,7 @@
 #include "wm.h"
 #include "aicmds.h"
 #include "scripts.h"
+#include "process.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -315,7 +316,7 @@ void shell_power_off(void) { cmd_shutdown("now"); }
 
 static void cmd_about(const char *args) {
     (void)args;
-    kprint("MyOS Edition 6: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB.\n");
+    kprint("MyOS Edition 7: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB, runs programs in user mode.\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
     kprint("          graphics (or VGA text) + serial console, PS/2 and USB mice,\n");
     kprint("          threads (multitasking), heap, PCI, and MyFS 2: files and folders on\n");
@@ -345,6 +346,7 @@ static const struct command commands[] = {
     { "history", "recent commands, numbered (Up/Down arrows bring them back)", cmd_history },
     { "rerun",  "rerun <number or name>: run a past command or a preset", cmd_rerun },
     { "run",    "run <script> [words]: run a text file of commands (from here or /scripts)", cmd_run },
+    { "apps",   "list the programs on the CD (type a program's name to run it)", cmd_apps },
     { "echo",   "echo <text>: print the text back",  cmd_echo   },
     { "uptime", "time since boot",                   cmd_uptime },
     { "sleep",  "sleep <seconds>: wait, using the timer", cmd_sleep },
@@ -431,6 +433,14 @@ static void run_line(const char *line) {
             commands[i].run(args);
             return;
         }
+    }
+
+    /* Not a built-in command: maybe a program. */
+    char name[32];
+    if (name_len < sizeof name) {
+        memcpy(name, p, name_len);
+        name[name_len] = '\0';
+        if (apps_run(name, args)) return;
     }
 
     kprint("Unknown command: ");
