@@ -11,9 +11,14 @@
    anything else opens in the text editor. Drag something onto a folder
    (or a place) to move it there.
 
+   Search (Ed7 V4.1): type in the box at the top right (or press Ctrl+F)
+   to find files and folders anywhere on the disk whose names contain
+   what you typed. Results show which folder each is in; open them like
+   anything else. Esc or the [x] goes back to the folder.
+
    Keys: arrows choose, Enter opens, Backspace goes up, Delete deletes,
-   Ctrl+N new folder, Ctrl+R rename, Ctrl+L list/icons, a letter jumps
-   to the first name starting with it. */
+   Ctrl+N new folder, Ctrl+R rename, Ctrl+L list/icons, Ctrl+F search,
+   a letter jumps to the first name starting with it. */
 #include "myos.h"
 
 #define BG    UI_BG
@@ -32,6 +37,7 @@
 #define MAX_ITEMS 512
 #define MAX_PLACES 12
 #define PATH_MAX 256
+#define SEARCH_W 220             /* the search box, with its [x] */
 
 static struct picture pic;
 static int W, H;
@@ -42,6 +48,13 @@ static struct entry items[MAX_ITEMS];
 static int nitems, sel = -1, scroll;
 static int icons;                       /* 1 = icon view */
 static char status[120];
+
+/* Searching: the results replace the folder's contents, and each one
+   remembers the folder it was found in. */
+static int searching, search_focus, search_capped;
+static struct text_box search_box;
+static long search_due;                 /* when typing stops: search then (0 = nothing waiting) */
+static char item_dir[MAX_ITEMS][PATH_MAX];
 
 static char history[16][PATH_MAX];      /* for Back */
 static int nhistory;
@@ -89,6 +102,9 @@ static const char *last_part(const char *p) {
     return b;
 }
 
+static const char *dir_of(int i) { return searching ? item_dir[i] : here; }
+static void item_path(int i, char *out) { join(out, dir_of(i), items[i].name); }
+
 static char *put_size(char *o, long n) {
     if (n < 1024) { o = put_num(o, n); return put(o, n == 1 ? " byte" : " bytes"); }
     if (n < 1024 * 1024) { o = put_num(o, (n + 1023) / 1024); return put(o, " KB"); }
@@ -101,11 +117,10 @@ static char *put_size(char *o, long n) {
 enum { K_FOLDER, K_PICTURE, K_SCRIPT, K_TEXT, K_FILE };
 static const char *const kind_names[] = { "Folder", "Picture", "Script", "Text", "File" };
 
-static int in_scripts(void) { return str_eq(here, "/scripts"); }
 static int kind_of(const struct entry *e) {
     if (e->is_dir) return K_FOLDER;
     if (ends_with(e->name, ".bmp")) return K_PICTURE;
-    if (in_scripts()) return K_SCRIPT;
+    if (str_eq(dir_of((int)(e - items)), "/scripts")) return K_SCRIPT;
     if (ends_with(e->name, ".txt") || ends_with(e->name, ".md") || !contains(e->name, '.')) return K_TEXT;
     return K_FILE;
 }
@@ -148,6 +163,80 @@ static int load(void) {
     sel = -1;
     for (int i = 0; i < nitems; i++) if (keep[0] && str_eq(items[i].name, keep)) sel = i;
     return 1;
+}
+
+/* ---------- Searching ---------- */
+static int name_matches(const char *name, const char *q) {     /* q inside name, ignoring capitals */
+    for (; *name; name++) {
+        int k = 0;
+        while (q[k] && name[k] && lower(name[k]) == lower(q[k])) k++;
+        if (!q[k]) return 1;
+    }
+    return !*q;
+}
+
+static void walk(const char *dir, const char *q, int depth) {
+    long cursor = 0;
+    struct entry e;
+    char sub[PATH_MAX];
+    while (list_folder(dir, &cursor, &e) == 1) {
+        if (name_matches(e.name, q)) {
+            if (nitems < MAX_ITEMS) { items[nitems] = e; put(item_dir[nitems], dir); nitems++; }
+            else search_capped = 1;
+        }
+        if (e.is_dir && depth < 32 && str_len(dir) + str_len(e.name) + 2 < PATH_MAX) {
+            join(sub, dir, e.name);
+            walk(sub, q, depth + 1);
+        }
+    }
+}
+
+static void sort_results(void) {                            /* folders first, then name, then folder */
+    static char dir_tmp[PATH_MAX];
+    for (int i = 1; i < nitems; i++) {
+        struct entry e = items[i];
+        put(dir_tmp, item_dir[i]);
+        int j = i - 1;
+        for (; j >= 0; j--) {
+            int c = items[j].is_dir != e.is_dir ? (items[j].is_dir ? -1 : 1) : compare(items[j].name, e.name);
+            if (c == 0) c = compare(item_dir[j], dir_tmp);
+            if (c <= 0) break;
+            items[j + 1] = items[j];
+            put(item_dir[j + 1], item_dir[j]);
+        }
+        items[j + 1] = e;
+        put(item_dir[j + 1], dir_tmp);
+    }
+}
+
+static void set_title(void);
+static void run_search(void) {
+    search_box.text[search_box.len] = 0;
+    searching = 1;
+    search_capped = 0;
+    nitems = 0; scroll = 0;
+    walk("/", search_box.text, 0);
+    sort_results();
+    sel = nitems ? 0 : -1;
+    set_title();
+}
+
+static void stop_search(void) {
+    if (!searching && !search_box.len) { search_focus = 0; return; }
+    searching = 0; search_focus = 0; search_due = 0;
+    text_box_set(&search_box, "");
+    nitems = 0; sel = -1; scroll = 0;
+    load();
+    if (nitems) sel = 0;
+    set_title();
+}
+
+/* After a change: the folder again, or the search again. */
+static void refresh(void) {
+    if (!searching) { load(); return; }
+    int was = sel;
+    run_search();
+    sel = was < nitems ? was : nitems - 1;
 }
 
 static void load_places(void) {
@@ -261,7 +350,7 @@ static int drop_target = -1, drop_place = -1;
 
 static void draw_items(void) {
     fill_rect(&pic, lx, ly, lw, lh, BG);
-    if (nitems == 0) draw_text(&pic, lx + 20, ly + 20, "This folder is empty.", DIM, 1);
+    if (nitems == 0) draw_text(&pic, lx + 20, ly + 20, searching ? "Nothing found." : "This folder is empty.", DIM, 1);
     for (int i = 0; i < nitems; i++) {
         int x, y, w, h;
         item_box(i, &x, &y, &w, &h);
@@ -279,9 +368,13 @@ static void draw_items(void) {
             if (target) draw_rect(&pic, x, y, w, h, WHITE);
             unsigned c = on ? BG : FG;
             small_icon(x + 8, y + 2, k, c);
-            int name_w = w - 32 - 190;
+            int name_w = w - 32 - 190 - (searching ? 190 : 0);
             fit_text(t, items[i].name, name_w / 8);
             draw_text(&pic, x + 32, y + 2, t, c, 1);
+            if (searching) {                                /* where it is */
+                fit_text(t, item_dir[i], 22);
+                draw_text(&pic, x + w - 376, y + 2, t, on ? BG : DIM, 1);
+            }
             draw_text(&pic, x + w - 186, y + 2, kind_names[k], on ? BG : DIM, 1);
             if (!items[i].is_dir) {
                 put_size(t, items[i].size);
@@ -331,7 +424,26 @@ static void draw_top(void) {
         p += n;
         if (*p == '/') p++;
     }
-    int right = W - 170, x = 80;
+    int right = W - 178 - SEARCH_W, x = 80;
+    /* The search box, left of List/Icons. */
+    int sx = W - 164 - SEARCH_W;
+    text_box_draw(&pic, &search_box, sx, 8, SEARCH_W - 26, search_focus);
+    if (!search_box.len && !search_focus) draw_text(&pic, sx + 6, 11, "Search all folders", DIM, 1);
+    ui_button(&pic, sx + SEARCH_W - 24, 8, 22, 22, "x", searching || search_box.len ? UI_NORMAL : UI_OFF);
+    if (searching) {                                            /* instead of the path */
+        char t[200], *o = put(t, "Found ");
+        o = put_num(o, nitems);
+        o = put(o, search_capped ? "+ for \"" : " for \"");
+        char q[40];
+        fit_text(q, search_box.text, 24);
+        o = put(o, q);
+        put(o, "\"");
+        char shown[200];
+        fit_text(shown, t, (right - 80) / 8);
+        draw_text(&pic, 80, 11, shown, WHITE, 1);
+        ncrumbs = 0;
+        goto buttons;
+    }
     int first = 0, need;
     do {                                                        /* drop parts on the left until it fits */
         need = 80;
@@ -353,6 +465,7 @@ static void draw_top(void) {
         if (!last && i > 0) { draw_text(&pic, x, 11, "/", DIM, 1); x += 6; }
         else if (!last) x += 0;
     }
+buttons:
     ui_button(&pic, W - 156, 7, 70, 24, "List", icons ? UI_NORMAL : UI_ACTIVE);
     ui_button(&pic, W - 82, 7, 70, 24, "Icons", icons ? UI_ACTIVE : UI_NORMAL);
     fill_rect(&pic, 0, TOP_H - 1, W, 1, DIM);
@@ -360,6 +473,7 @@ static void draw_top(void) {
         fill_rect(&pic, lx, TOP_H, lw + SBW, ROW_H, BG);
         draw_text(&pic, lx + 32, TOP_H + 2, "NAME", DIM, 1);
         draw_text(&pic, lx + lw - 186, TOP_H + 2, "KIND", DIM, 1);
+        if (searching) draw_text(&pic, lx + lw - 376, TOP_H + 2, "FOLDER", DIM, 1);
         draw_text(&pic, lx + lw - 8 - text_width("SIZE", 1), TOP_H + 2, "SIZE", DIM, 1);
     }
 }
@@ -401,7 +515,8 @@ static void draw_bottom(void) {
     if (status[0]) put(t, status);
     else if (sel >= 0) {
         o = put(o, kind_names[kind_of(&items[sel])]);
-        if (!items[sel].is_dir) { o = put(o, ", "); put_size(o, items[sel].size); }
+        if (!items[sel].is_dir) { o = put(o, ", "); o = put_size(o, items[sel].size); }
+        if (searching) { o = put(o, ", in "); put(o, item_dir[sel]); }
     } else {
         o = put_num(o, nitems);
         put(o, nitems == 1 ? " item" : " items");
@@ -425,13 +540,18 @@ static void draw_all(void) {
 
 static void set_title(void) {
     char t[PATH_MAX + 16], *o = put(t, "Files - ");
-    put(o, str_eq(here, "/") ? "Top folder" : last_part(here));
+    put(o, searching ? "Search" : str_eq(here, "/") ? "Top folder" : last_part(here));
     window_title(t, "Files");
 }
 
 /* ---------- Moving around ---------- */
 static void go(const char *folder, int remember) {
-    if (str_eq(folder, here)) return;
+    int was_searching = searching;
+    if (searching || search_box.len) { searching = 0; search_focus = 0; search_due = 0; text_box_set(&search_box, ""); }
+    if (str_eq(folder, here)) {
+        if (was_searching) { nitems = 0; sel = -1; scroll = 0; load(); if (nitems) sel = 0; set_title(); }
+        return;
+    }
     if (!is_folder(folder) && !str_eq(folder, "/")) {
         char msg[PATH_MAX + 40], *o = put(msg, "There's no folder ");
         put(o, folder);
@@ -481,7 +601,7 @@ static void say(const char *s) { put(status, s); }
 static void open_item(int i) {
     if (i < 0 || i >= nitems) return;
     char p[PATH_MAX], cmd[PATH_MAX + 8], msg[PATH_MAX + 40];
-    join(p, here, items[i].name);
+    item_path(i, p);
     int k = kind_of(&items[i]), r;
     if (k == K_FOLDER) { go(p, 1); return; }
     char *o;
@@ -496,7 +616,7 @@ static void open_item(int i) {
 static void edit_item(int i) {
     if (i < 0 || items[i].is_dir) return;
     char p[PATH_MAX], cmd[PATH_MAX + 8];
-    join(p, here, items[i].name);
+    item_path(i, p);
     put(put(cmd, "edit "), p);
     open_terminal(cmd);
     say("Opening it in the editor");
@@ -524,7 +644,7 @@ static void new_folder(void) {
         tell("New folder", msg);
         return;
     }
-    load();
+    refresh();
     load_places();
     select_name(name);
     say("Folder made");
@@ -535,8 +655,8 @@ static void rename_item(void) {
     char name[64], from[PATH_MAX], to[PATH_MAX];
     put(name, items[sel].name);
     if (!ask_text("Rename", "New name:", name, sizeof name) || !good_name(name) || str_eq(name, items[sel].name)) return;
-    join(from, here, items[sel].name);
-    join(to, here, name);
+    item_path(sel, from);
+    join(to, dir_of(sel), name);
     int r = file_rename(from, to);
     if (r < 0) {
         char msg[120], *o = put(msg, "Can't rename it: ");
@@ -544,7 +664,7 @@ static void rename_item(void) {
         tell("Rename", msg);
         return;
     }
-    load();
+    refresh();
     load_places();
     select_name(name);
     say("Renamed");
@@ -585,7 +705,7 @@ static long delete_all(const char *p, int depth) {
 static void delete_item(void) {
     if (sel < 0) return;
     char p[PATH_MAX], msg[200], *o;
-    join(p, here, items[sel].name);
+    item_path(sel, p);
     if (items[sel].is_dir) {
         long n = count_inside(p, 0);
         o = put(msg, "Delete the folder ");
@@ -605,7 +725,7 @@ static void delete_item(void) {
         tell("Delete", msg);
     } else say("Deleted");
     int was = sel;
-    load();
+    refresh();
     load_places();
     sel = was < nitems ? was : nitems - 1;
 }
@@ -613,8 +733,8 @@ static void delete_item(void) {
 /* Moves item i into folder `to`. */
 static void move_to(int i, const char *to) {
     char from[PATH_MAX], dest[PATH_MAX], msg[PATH_MAX + 60], *o;
-    join(from, here, items[i].name);
-    if (str_eq(to, here) || str_eq(from, to)) return;
+    item_path(i, from);
+    if (str_eq(to, dir_of(i)) || str_eq(from, to)) return;
     if (str_len(to) + str_len(items[i].name) + 2 >= PATH_MAX) { tell("Move", "The path would be too long."); return; }
     join(dest, to, items[i].name);
     int r = file_rename(from, dest);
@@ -629,7 +749,7 @@ static void move_to(int i, const char *to) {
     o = put(o, " to ");
     put(o, str_eq(to, "/") ? "the top folder" : last_part(to));
     say(msg);
-    load();
+    refresh();
     load_places();
 }
 
@@ -658,6 +778,14 @@ static void button(int b) {
 
 static void press(int x, int y) {
     status[0] = 0;
+    int sx = W - 164 - SEARCH_W;
+    if (ui_inside(x, y, sx + SEARCH_W - 24, 8, 22, 22)) { stop_search(); return; }   /* [x] */
+    if (ui_inside(x, y, sx, 8, SEARCH_W - 26, 22)) {
+        search_focus = 1;
+        text_box_click(&search_box, x - sx);
+        return;
+    }
+    search_focus = 0;
     if (ui_inside(x, y, 8, 7, 28, 24)) { back(); return; }
     if (ui_inside(x, y, 40, 7, 28, 24)) { up(); return; }
     if (ui_inside(x, y, W - 156, 7, 70, 24)) { icons = 0; scroll = 0; reveal(); return; }
@@ -678,7 +806,7 @@ static void press(int x, int y) {
     }
     last_item = i; last_ms = now;
     sel = i;
-    if (i >= 0) { drag_item = i; drag_on = 0; down_x = x; down_y = y; }
+    if (i >= 0 && !searching) { drag_item = i; drag_on = 0; down_x = x; down_y = y; }
 }
 
 static int drag(int x, int y) {                             /* 1 if anything to redraw */
@@ -703,7 +831,7 @@ static void release(void) {
     if (drag_item >= 0 && drag_on) {
         status[0] = 0;
         char to[PATH_MAX];
-        if (drop_target >= 0) { join(to, here, items[drop_target].name); move_to(drag_item, to); }
+        if (drop_target >= 0) { item_path(drop_target, to); move_to(drag_item, to); }
         else if (drop_place >= 0) move_to(drag_item, places[drop_place]);
         last_item = -1;
     }
@@ -712,6 +840,25 @@ static void release(void) {
 
 static void key(int k) {
     status[0] = 0;
+    if (k == KEY_CTRL('f')) { search_focus = 1; return; }
+    if (search_focus) {                                     /* typing in the search box */
+        if (k == KEY_DOWN || k == '\t') { search_focus = 0; if (nitems && sel < 0) sel = 0; reveal(); return; }
+        int before = search_box.len;
+        char old[128];
+        put(old, search_box.text);
+        int r = text_box_key(&search_box, k);
+        search_box.text[search_box.len] = 0;
+        if (r == -1) { stop_search(); return; }
+        if (r == 1) {                                       /* Enter: now, and into the results */
+            search_due = 0;
+            if (search_box.len) { run_search(); search_focus = 0; } else stop_search();
+            return;
+        }
+        if (search_box.len != before || !str_eq(old, search_box.text))
+            search_due = uptime_ms() + 350;                 /* when typing pauses */
+        return;
+    }
+    if (k == KEY_ESCAPE && searching) { stop_search(); return; }
     int step = icons ? per_row() : 1;
     switch (k) {
     case KEY_UP:    sel = sel < 0 ? 0 : (sel - step >= 0 ? sel - step : sel); break;
@@ -762,8 +909,14 @@ int main(int argc, char **argv) {
     struct event e;
     long last_look = uptime_ms();
     for (;;) {
-        if (!wait_event(&e, 1000)) {
-            if (uptime_ms() - last_look >= 2000) {         /* other programs may have changed things */
+        if (search_due && uptime_ms() >= search_due) {      /* typing paused: search */
+            search_due = 0;
+            if (search_box.len) run_search(); else stop_search();
+            search_focus = 1;
+            draw_all();
+        }
+        if (!wait_event(&e, search_due ? 50 : 1000)) {
+            if (!searching && uptime_ms() - last_look >= 2000) {   /* other programs may have changed things */
                 last_look = uptime_ms();
                 if (load()) draw_all();
             }
