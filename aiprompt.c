@@ -19,7 +19,7 @@ int ai_turn(const struct llm *m, int *tok, int n, int max, const char *role, con
 }
 
 static const char ask_system[] =
-    "You are the assistant built into MyOS, a small hobby operating system. "
+    "You are the assistant built into Crimson OS, a small hobby operating system. "
     "Answer in a few sentences.";
 
 /* Anything not in this list (format, secwrite, kill, panic...) the AI
@@ -50,7 +50,7 @@ const struct ai_command ai_commands[] = {
 const int ai_n_commands = sizeof ai_commands / sizeof ai_commands[0];
 
 static const char do_system[] =
-    "You turn requests into MyOS commands. Reply with one command only.\n"
+    "You turn requests into Crimson OS commands. Reply with one command only.\n"
     "Commands: list, read <file>, author <file> <text>, addon <file> <text>, "
     "delete <file>, rename <old> <new>, copy <file> <new>, mkdir <folder>, "
     "rmdir <folder>, cd <folder>, pwd, uptime, meminfo, threads, disks, "

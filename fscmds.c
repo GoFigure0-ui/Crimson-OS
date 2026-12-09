@@ -220,7 +220,7 @@ void cmd_fs_save(const char *args) {
     fs_get_info(&info);
     enum fs_result r = fs_sync();
     if (r != FS_OK) { report(r); return; }
-    if (info.persistent) kprint("Everything is saved on the disk. (MyOS also does this after every command.)\n");
+    if (info.persistent) kprint("Everything is saved on the disk. (Crimson OS also does this after every command.)\n");
     else kprint("Files are on a RAM disk: there's no hard disk to save them to.\n");
 }
 

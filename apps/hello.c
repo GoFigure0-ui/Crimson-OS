@@ -13,7 +13,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; i++) { print(" "); print(argv[i]); }
         print("\n");
     }
-    print("MyOS has been up for ");
+    print("Crimson OS has been up for ");
     print_num(uptime_ms() / 1000);
     print(" seconds.\n");
     return 0;

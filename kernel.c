@@ -59,7 +59,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
         kprint("USB keyboard ready.\n\n");
     } else if (!have_keyboard) {
         console_set_color(0x0E);  /* yellow */
-        kprint("No keyboard found: no PS/2 controller, and no USB keyboard MyOS can use.\n");
+        kprint("No keyboard found: no PS/2 controller, and no USB keyboard Crimson OS can use.\n");
         kprint("  In UTM: turn on 'Force PS/2 controller', or turn on USB support.\n");
         kprint(have_serial ? "  You can still type over the serial port.\n"
                            : "  There's no serial port either, so there's no way to type.\n");

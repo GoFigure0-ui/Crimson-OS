@@ -187,7 +187,7 @@ static int bmp_unrle8(const unsigned char *d, long len, int w, int h, int bottom
 static const char *bmp_decode(const unsigned char *f, long len, int *pw, int *ph, unsigned **ppx) {
     if (len < 54 || f[0] != 'B' || f[1] != 'M') return "it isn't a BMP picture";
     unsigned off = bmp_get32(f + 10), hsize = bmp_get32(f + 14);
-    if (hsize < 40 || 14 + (long)hsize > len) return "it's a kind of BMP MyOS can't read";
+    if (hsize < 40 || 14 + (long)hsize > len) return "it's a kind of BMP Crimson OS can't read";
     int w = (int)bmp_get32(f + 18), h = (int)bmp_get32(f + 22);
     unsigned bits = bmp_get16(f + 28), comp = bmp_get32(f + 30), used = bmp_get32(f + 46);
     int bottom_up = h > 0;
@@ -195,8 +195,8 @@ static const char *bmp_decode(const unsigned char *f, long len, int *pw, int *ph
     if (w <= 0 || h <= 0 || w > BMP_MAX_SIDE || h > BMP_MAX_SIDE) return "it's too big (the limit is 4096 x 4096)";
     if (off >= (unsigned long)len) return "the file is damaged";
     int indexed = bits == 1 || bits == 4 || bits == 8;
-    if (!(indexed || bits == 24 || bits == 32)) return "it uses a colour depth MyOS can't read";
-    if (!(comp == 0 || (comp == 1 && bits == 8) || (comp == 3 && bits == 32))) return "it uses a compression MyOS can't read";
+    if (!(indexed || bits == 24 || bits == 32)) return "it uses a colour depth Crimson OS can't read";
+    if (!(comp == 0 || (comp == 1 && bits == 8) || (comp == 3 && bits == 32))) return "it uses a compression Crimson OS can't read";
 
     unsigned pal[256];
     for (int i = 0; i < 256; i++) pal[i] = 0;

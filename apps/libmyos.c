@@ -46,7 +46,7 @@ const char *error_text(long e) {
         "already exists", "disk error", "no filesystem", "not a folder", "it's a folder",
         "the folder isn't empty", "in use", "can't move a folder into itself",
     };
-    if (e == -1) return "MyOS refused (a bad pointer or size)";
+    if (e == -1) return "Crimson OS refused (a bad pointer or size)";
     if (e < 0 && -e < (long)(sizeof text / sizeof text[0])) return text[-e];
     return "unknown error";
 }

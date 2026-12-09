@@ -18,19 +18,19 @@ static bool on = false;          /* graphics mode */
 static int  sw, sh;              /* screen size */
 
 /* ---------- The logo ----------
-   "MyOS" in big square pixels, 23 x 9 of them ('y' hangs below the line). */
-#define LOGO_W 23
-#define LOGO_H 9
+   "CRIMSON OS" in big square pixels, 54 x 7 of them, in crimson (the
+   desktop's red). Until Edition 7 V7 it said "MyOS". */
+#define LOGO_W 54
+#define LOGO_H 7
+#define C_LOGO 0xFF004D
 static const char *const logo[LOGO_H] = {
-    "#...#........###...####",
-    "##.##.......#...#.#....",
-    "#.#.#.#...#.#...#.#....",
-    "#...#.#...#.#...#..###.",
-    "#...#.#...#.#...#.....#",
-    "#...#.#...#.#...#.....#",
-    "#...#..####..###..####.",
-    "..........#............",
-    "......####.............",
+    ".###..####..###.#...#..####..###..#...#.....###...####",
+    "#...#.#...#..#..##.##.#.....#...#.##..#....#...#.#....",
+    "#.....#...#..#..#.#.#.#.....#...#.#.#.#....#...#.#....",
+    "#.....####...#..#.#.#..###..#...#.#..##....#...#..###.",
+    "#.....#.#....#..#...#.....#.#...#.#...#....#...#.....#",
+    "#...#.#..#...#..#...#.....#.#...#.#...#....#...#.....#",
+    ".###..#...#.###.#...#.####...###..#...#.....###..####.",
 };
 static int block, logo_x, logo_top, tagline_y;
 static uint32_t boot_start;
@@ -89,7 +89,7 @@ void ui_init(void) {
 
     /* The boot screen's layout: logo and tagline in the middle, boot
        messages at the bottom left (shown from the very first one). */
-    block = sw / 56;
+    block = sw / (LOGO_W + 16);   /* the logo fills most of the width */
     logo_x = (sw - LOGO_W * block) / 2;
     int group = LOGO_H * block + sh / 25 + FONT_H;
     logo_top = sh * 45 / 100 - group / 2;
@@ -112,7 +112,7 @@ void ui_boot_start(void) {
         uint32_t u = D - t;
         int top = logo_top + (int)((uint64_t)rise * u * u * u / ((uint64_t)D * D * D));
         int k = (int)(t * 256 / (D * 6 / 10));
-        draw_logo(top, prev, dim(C_FG, k));
+        draw_logo(top, prev, dim(C_LOGO, k));
         prev = top;
         if (t == D) break;
         __asm__ volatile ("hlt");                /* until the next tick */
@@ -135,7 +135,7 @@ void ui_boot_finish(void) {
 
     /* Fade the logo and tagline out. */
     for (int k = 240; k >= 0; k -= 24) {
-        draw_logo(logo_top, logo_top, dim(C_FG, k));
+        draw_logo(logo_top, logo_top, dim(C_LOGO, k));
         gfx_text(tagline_x(), tagline_y, tagline, dim(C_FG, k), C_BG, TAG_SPACING);
         timer_sleep_ms(20);
     }

@@ -416,7 +416,7 @@ static const char *fault_name(uint64_t n) {
     switch (n) {
         case 0:  return "it divided by zero";
         case 6:  return "it ran an instruction that doesn't exist";
-        case 13: return "it did something only MyOS may do";
+        case 13: return "it did something only Crimson OS may do";
         case 14: return "it touched memory that isn't its own";
         default: return "the CPU stopped it";
     }
@@ -436,7 +436,7 @@ void process_fault(struct registers *r) {
         __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
         kprint(" (address "); kprint_hex64(cr2); kputc(')');
     }
-    kprint(". MyOS is fine.]\n");
+    kprint(". Crimson OS is fine.]\n");
     console_set_color(colour);
     if (p) { p->crashed = true; p->exit_code = 255; }
     thread_exit();

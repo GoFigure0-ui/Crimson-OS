@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     else if (str_eq(how, "divide")) { volatile int z = 0; print_num(10 / z); }
     else if (str_eq(how, "pointer")) {
         long r = file_write("stolen", (const void *)0x100000, 4096);   /* "save the kernel's code to a file" */
-        print("MyOS said: "); print(error_text(r)); print(". Nothing crashed, nothing leaked.\n");
+        print("Crimson OS said: "); print(error_text(r)); print(". Nothing crashed, nothing leaked.\n");
         return 0;
     }
     else *(volatile long *)0 = 42;

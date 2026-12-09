@@ -291,7 +291,7 @@ static void put_number(char *out, size_t *n, size_t v) {
 static void draw(const char *prompt_text, size_t prompt_cursor) {
     /* Title bar: the file, whether it's changed, and where the cursor is. */
     for (size_t x = 0; x < COLS; x++) console_cell(x, 0, ' ', ATTR_BAR);
-    put_text(1, 0, "MyOS edit: ", ATTR_BAR);
+    put_text(1, 0, "Crimson OS edit: ", ATTR_BAR);
     put_text(12, 0, path, ATTR_BAR);
     size_t after = 12 + strlen(path);
     if (modified) put_text(after + 1, 0, "[modified]", ATTR_BAR);

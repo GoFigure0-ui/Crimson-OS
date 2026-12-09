@@ -316,7 +316,7 @@ void shell_power_off(void) { cmd_shutdown("now"); }
 
 static void cmd_about(const char *args) {
     (void)args;
-    kprint("MyOS Edition 7: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
+    kprint("Crimson OS Edition 7: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
     kprint("Booted by ");
     kprint(memmap_loader_name());
     kprint(".\n");

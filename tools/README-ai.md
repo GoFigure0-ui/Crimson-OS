@@ -1,7 +1,7 @@
 # The built-in AI: making its files
 
-MyOS's `ai` and `do` commands run SmolLM2-135M-Instruct (by Hugging Face,
-Apache-2.0 licence) inside MyOS. The model isn't stored in git (it's
+Crimson OS's `ai` and `do` commands run SmolLM2-135M-Instruct (by Hugging Face,
+Apache-2.0 licence) inside Crimson OS. The model isn't stored in git (it's
 144 MB); these steps rebuild it. Everything here runs on the Mac.
 
 1. Download the model (about 271 MB) into `model-src/`, which git ignores:
@@ -10,7 +10,7 @@ Apache-2.0 licence) inside MyOS. The model isn't stored in git (it's
    mkdir -p model-src && cd model-src && for f in config.json tokenizer.json model.safetensors; do curl -LfO "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/$f"; done; cd ..
    ```
 
-2. Convert it to MyOS's 8-bit "MYAI" format (`llm.h`):
+2. Convert it to Crimson OS's 8-bit "MYAI" format (`llm.h`):
 
    ```bash
    python3 -I tools/export.py model-src model-src/out
@@ -21,7 +21,7 @@ Apache-2.0 licence) inside MyOS. The model isn't stored in git (it's
    ```
 
 3. Pre-read the AI's instructions (`aiprompt.c`) into `ai.kv`. Redo this
-   whenever `aiprompt.c` changes; until you do, MyOS notices that the file
+   whenever `aiprompt.c` changes; until you do, Crimson OS notices that the file
    is out of date and reads the instructions itself, which is slow
    (`do` takes about 3 minutes instead of 10 seconds).
 

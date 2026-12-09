@@ -1151,7 +1151,7 @@ static bool convert_legacy(const uint8_t *sector1) {
     uint32_t bytes = sizeof(struct legacy_file) * LEGACY_FILES;
     if (h.version != 1 || h.max_files != LEGACY_FILES || h.name_max != 32 ||
         h.file_max != 1024 || h.data_bytes != bytes) {
-        kprint("The disk holds files from an older MyOS with different limits; can't convert them.\n");
+        kprint("The disk holds files from an older version with different limits; can't convert them.\n");
         return false;
     }
     uint32_t sectors = (bytes + 511) / 512;
@@ -1163,7 +1163,7 @@ static bool convert_legacy(const uint8_t *sector1) {
         return false;
     }
     if (checksum(old, bytes) != h.checksum) {
-        kprint("The files saved by an older MyOS are damaged (checksum mismatch).\n");
+        kprint("The files saved by an older version are damaged (checksum mismatch).\n");
         kfree(old);
         return false;
     }
@@ -1186,7 +1186,7 @@ static bool convert_legacy(const uint8_t *sector1) {
     }
     kprint("Converted "); kprint_dec(count);
     kprint(count == 1 ? " file" : " files");
-    kprint(" saved by an older MyOS to the new filesystem (MyFS 2).\n");
+    kprint(" saved by an older version to the new filesystem (MyFS 2).\n");
     return true;
 }
 
@@ -1270,7 +1270,7 @@ static bool mount_disk(void) {
             super_changed = true;
         }
         if (unclean_on_disk) {
-            if (!from_backup) kprint("MyOS wasn't shut down properly last time. ");
+            if (!from_backup) kprint("Crimson OS wasn't shut down properly last time. ");
             kprint("Checking the disk... ");
             uint32_t fixed;
             enum fs_result r = fs_check(&fixed);
@@ -1296,7 +1296,7 @@ static bool mount_disk(void) {
     if (blank && bdev_read(0, 1, sector)) blank = all_zero(sector, 512);
     if (blank && bdev_sectors() > DISK_START && bdev_read(DISK_START, 1, sector)) blank = all_zero(sector, 512);
     if (!blank) {
-        kprint("The disk holds data MyOS doesn't recognize, so it was left alone.\n");
+        kprint("The disk holds data Crimson OS doesn't recognize, so it was left alone.\n");
         kprint("Type 'format yes' to erase it and use it for files.\n");
         return false;
     }

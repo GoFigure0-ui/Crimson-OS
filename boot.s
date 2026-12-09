@@ -142,7 +142,7 @@ no_long_mode:
 .size _start, . - _start
 
 .section .rodata
-no_lm_msg: .asciz "MyOS needs a 64-bit (x86-64) CPU. In UTM/QEMU, pick an x86_64 machine."
+no_lm_msg: .asciz "Crimson OS needs a 64-bit (x86-64) CPU. In UTM/QEMU, pick an x86_64 machine."
 
 /* ---------------------------------------------------------------------- */
 .section .text

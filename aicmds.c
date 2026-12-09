@@ -71,7 +71,7 @@ static bool load(void) {
     }
     const void *file = (const void *)(uintptr_t)start;
     size_t need = llm_mem_needed(file, end - start, SEQ);
-    if (!need) { kprint("The file the bootloader loaded isn't a MyOS AI model.\n"); return false; }
+    if (!need) { kprint("The file the bootloader loaded isn't a Crimson OS AI model.\n"); return false; }
     uint32_t pages = (uint32_t)((need + PAGE_SIZE - 1) / PAGE_SIZE);
     uint32_t mem = pmm_alloc_pages(pages);
     if (!mem) {

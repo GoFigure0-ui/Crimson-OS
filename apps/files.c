@@ -609,7 +609,7 @@ static void open_item(int i) {
     else if (k == K_SCRIPT) { o = put(cmd, "run "); put(o, p); r = open_terminal(cmd); o = put(msg, "Running "); }
     else { r = launch("editor", p); o = put(msg, "Opening "); }
     put(o, items[i].name);
-    if (r < 0) put(msg, "MyOS couldn't open it (too many windows?)");
+    if (r < 0) put(msg, "Crimson OS couldn't open it (too many windows?)");
     say(msg);
 }
 

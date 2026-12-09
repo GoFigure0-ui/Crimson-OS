@@ -47,6 +47,8 @@
 #define TITLE_MAX   40
 #define TASK_MAX    16
 #define TB_H        32           /* taskbar height */
+#define MENU_LABEL  "Crimson OS"  /* the button that opens the sidebar */
+#define MENU_W      ((int)(sizeof MENU_LABEL - 1) * FONT_W + 12)
 #define PAD_X       10           /* border + gap, left and right of the text */
 #define PAD_TOP     16           /* top border + title, above the text */
 #define PAD_BOTTOM  10
@@ -276,7 +278,7 @@ static void task_label(const struct window *w, char *out) {
 
 /* Taskbar buttons: x and width of window i's button; false if there's no room. */
 static bool task_button(int i, int *bx, int *bw) {
-    int x = 12 + 4 * FONT_W + 12 + 16;
+    int x = 12 + MENU_W + 16;
     for (int k = 0; k < MAX_WINDOWS; k++) {
         if (!wins[k].used) continue;
         char label[TASK_MAX + 2];
@@ -296,8 +298,8 @@ static void draw_taskbar(void) {
     gfx_fill(0, tb_y, sw, TB_H, C_BG);
     gfx_fill(0, tb_y, sw, 1, C_DIM);
     int ty = tb_y + (TB_H - FONT_H) / 2;
-    gfx_fill(12, ty - 1, 4 * FONT_W + 12, FONT_H + 2, sb_open ? C_FG : C_RED);   /* the MyOS button */
-    gfx_text(18, ty, "MyOS", C_BG, sb_open ? C_FG : C_RED, 0);
+    gfx_fill(12, ty - 1, MENU_W, FONT_H + 2, sb_open ? C_FG : C_RED);   /* the Crimson OS button */
+    gfx_text(18, ty, MENU_LABEL, C_BG, sb_open ? C_FG : C_RED, 0);
     for (int i = 0; i < MAX_WINDOWS; i++) {
         int bx, bw;
         if (!wins[i].used || !task_button(i, &bx, &bw)) continue;
@@ -919,7 +921,7 @@ static int  sb_scroll = 0;       /* rows scrolled past at the top */
 static int  sb_last_mx = -1, sb_last_my = -1;
 static struct console *sb_keys;  /* keys typed while it's open come here */
 static const char *const sb_section_names[3] = { "APPS", "PROGRAMS", "SCRIPTS" };
-static const char *const sb_foot[SB_FOOT_N] = { "About MyOS", "Restart", "Shut down" };
+static const char *const sb_foot[SB_FOOT_N] = { "About Crimson OS", "Restart", "Shut down" };
 
 static int sb_foot_y(void) { return tb_y - 10 - SB_FOOT_N * SB_ROW; }       /* first footer row */
 static int sb_fit(void)    { return (sb_foot_y() - 10 - SB_TOP) / SB_ROW; } /* list rows that fit */
@@ -1236,10 +1238,10 @@ static void press(int x, int y) {
     if (sb_open) {
         if (x < SB_W && y < tb_y) { sb_activate(sb_row_at(y)); return; }
         show_sidebar(false);
-        if (inside(x, y, 12, tb_y, 4 * FONT_W + 12, TB_H)) return;   /* the button closes it */
+        if (inside(x, y, 12, tb_y, MENU_W, TB_H)) return;   /* the button closes it */
     }
     if (y >= tb_y) {                                         /* the taskbar */
-        if (inside(x, y, 12, tb_y, 4 * FONT_W + 12, TB_H)) { show_sidebar(true); return; }
+        if (inside(x, y, 12, tb_y, MENU_W, TB_H)) { show_sidebar(true); return; }
         for (int i = 0; i < MAX_WINDOWS; i++) {
             int bx, bw;
             if (!wins[i].used || !task_button(i, &bx, &bw) || x < bx || x >= bx + bw) continue;
