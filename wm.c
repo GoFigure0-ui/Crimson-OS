@@ -121,6 +121,11 @@ static bool sb_open = false;
 #define SB_W 240
 static void draw_sidebar(void);
 
+/* After the sidebar starts something, the second click of a double-click
+   is ignored: it would land on the window behind and bury the new one. */
+static uint32_t swallow_until;
+static int  swallow_x, swallow_y;
+
 /* The window whose picture is being clicked or dragged in (it gets the
    mouse until the button is let go). */
 static int  capture = -1;
@@ -552,7 +557,14 @@ static bool start_shell(int i, const char *command) {
     size_t n = 7;
     for (const char *p = wins[i].task; *p && n < sizeof name - 1; p++) name[n++] = *p;
     name[n] = '\0';
+    /* A new thread starts on its creator's console. Lend it the window's
+       for the moment of creation, so it's on it from the start: otherwise
+       check_closing() could see an empty window and close it before the
+       shell has run once, leaving the shell on a console that's gone. */
+    void *mine = thread_console();
+    thread_set_console(s->con);
     wins[i].shell = thread_create(name, terminal_thread, s);
+    thread_set_console(mine);
     return wins[i].shell > 0;
 }
 
@@ -960,6 +972,8 @@ static void sb_activate(int v) {
     if (v >= sb_nvis) {                                     /* the footer */
         int k = v - sb_nvis;
         show_sidebar(false);
+        swallow_until = timer_ticks() + TIMER_HZ / 2;
+        swallow_x = mx; swallow_y = my;
         if (k == 0) wm_new_terminal(80, 25, "about\n");
         else if (k == 1) shell_reboot();
         else shell_power_off();
@@ -972,6 +986,8 @@ static void sb_activate(int v) {
     memcpy(arg, r->arg, sizeof arg);
     uint8_t action = r->action;
     show_sidebar(false);
+    swallow_until = timer_ticks() + TIMER_HZ / 2;
+    swallow_x = mx; swallow_y = my;
     if (action == A_TERMINAL) wm_new_terminal(80, 25, arg[0] ? arg : NULL);
     else apps_spawn(arg, "");
 }
@@ -1065,6 +1081,8 @@ static int edges_at(const struct window *w, int px, int py) {
 }
 
 static void press(int x, int y) {
+    if ((int32_t)(timer_ticks() - swallow_until) < 0 &&
+        x > swallow_x - 10 && x < swallow_x + 10 && y > swallow_y - 10 && y < swallow_y + 10) return;
     if (sb_open) {
         if (x < SB_W && y < tb_y) { sb_activate(sb_row_at(y)); return; }
         show_sidebar(false);
