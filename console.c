@@ -523,8 +523,17 @@ void console_push_key(struct console *c, char k) {
         c->keys[c->khead] = k;
         c->khead = next;
         thread_wake((const void *)c->keys);   /* whoever is waiting for a key */
+        if (desktop_wake) desktop_wake();     /* the desktop may be the one (its sidebar) */
     }
     irq_restore(f);
+}
+
+char console_take_key(struct console *c) {
+    uint64_t f = irq_save();
+    char k = 0;
+    if (c->khead != c->ktail) { k = c->keys[c->ktail]; c->ktail = (c->ktail + 1) % KEY_QUEUE; }
+    irq_restore(f);
+    return k;
 }
 
 const void *console_key_queue(const struct console *c) { return (const void *)c->keys; }

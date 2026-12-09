@@ -156,6 +156,17 @@ void gfx_fill(int x, int y, int w, int h, uint32_t rgb) {
     for (int r = 0; r < h; r++) row_fill(x, y + r, w, rgb);
 }
 
+void gfx_blit(int x, int y, int w, int h, const uint32_t *pixels, int stride) {
+    if (!active || !back) return;
+    int cx = x, cy = y, cw = w, ch = h;
+    if (!clip(&cx, &cy, &cw, &ch)) return;
+    for (int r = 0; r < ch; r++) {
+        const uint32_t *src = pixels + (size_t)(cy - y + r) * stride + (cx - x);
+        uint32_t *dst = back + (size_t)(cy + r) * width + cx;
+        for (int i = 0; i < cw; i++) dst[i] = src[i] & 0xFFFFFF;
+    }
+}
+
 void gfx_frame(int x, int y, int w, int h, int t, uint32_t rgb) {
     gfx_fill(x, y, w, t, rgb);
     gfx_fill(x, y + h - t, w, t, rgb);

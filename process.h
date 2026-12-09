@@ -17,6 +17,15 @@
 bool apps_run(const char *name, const char *args);
 void cmd_apps(const char *args);              /* lists them */
 
+/* Starts a program without a terminal waiting for it (the sidebar). */
+bool apps_spawn(const char *name, const char *args);
+/* The programs on the CD, for the sidebar: name, and whether it opens a
+   window of its own (an "app") or works in a terminal. */
+int  apps_count(void);
+bool apps_info(int i, char *name, bool *windowed);
+/* Gives back the memory of programs that have ended. */
+void process_reap(void);
+
 /* For isr.c: a program's system call, and an exception that happened
    while a program was running (it's stopped; MyOS carries on). */
 void syscall_handler(struct registers *r);

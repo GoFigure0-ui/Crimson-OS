@@ -321,7 +321,8 @@ static void cmd_about(const char *args) {
     kprint("          graphics (or VGA text) + serial console, PS/2 and USB mice,\n");
     kprint("          threads (multitasking), heap, PCI, and MyFS 2: files and folders on\n");
     kprint("          an IDE or SATA disk, saved after every command, checked after a\n");
-    kprint("          crash, a full-screen text editor, and a desktop with windows.\n");
+    kprint("          crash, a full-screen text editor, a desktop with windows and a\n");
+    kprint("          sidebar, and programs with windows of their own.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
@@ -462,13 +463,11 @@ void shell_execute(const char *line) { run_line(line); }
 /* Calls fn for each line of the presets file, with the name and command
    split apart (not '\0'-terminated; lengths given). Stops early if fn
    returns false. */
-typedef bool (*preset_fn)(const char *name, size_t name_len,
-                          const char *cmd, size_t cmd_len, void *ctx);
 
 #define PRESET_FILE_MAX 4096
 static char preset_text[PRESET_FILE_MAX];
 
-static void preset_each(preset_fn fn, void *ctx) {
+void shell_preset_each(preset_fn fn, void *ctx) {
     size_t size = 0;
     if (fs_read(PRESET_FILE, 0, preset_text, sizeof(preset_text), &size) != FS_OK) return;
     const char *d = preset_text;
@@ -506,7 +505,7 @@ static bool lookup_one(const char *name, size_t nl, const char *cmd, size_t cl, 
 /* Copies the preset's command into out (LINE_MAX bytes). */
 static bool preset_get(const char *name, char *out) {
     struct preset_lookup q = { name, out, false };
-    preset_each(lookup_one, &q);
+    shell_preset_each(lookup_one, &q);
     return q.found;
 }
 
@@ -534,7 +533,7 @@ static void print_fs_error(enum fs_result r) {
 static bool preset_set(const char *name, const char *cmd) {
     static char buf[PRESET_FILE_MAX];
     struct preset_rebuild r = { name, buf, 0, false };
-    preset_each(keep_one, &r);
+    shell_preset_each(keep_one, &r);
     size_t nl = strlen(name), cl = strlen(cmd);
     if (r.len + nl + 1 + cl + 1 > PRESET_FILE_MAX) {
         kprint("The presets file is full (it holds up to ");
@@ -554,7 +553,7 @@ static bool preset_set(const char *name, const char *cmd) {
 static bool preset_delete(const char *name) {
     static char buf[PRESET_FILE_MAX];
     struct preset_rebuild r = { name, buf, 0, false };
-    preset_each(keep_one, &r);
+    shell_preset_each(keep_one, &r);
     if (!r.skipped) return false;
     if (r.len == 0) fs_delete(PRESET_FILE);
     else fs_write(PRESET_FILE, buf, r.len);
@@ -578,7 +577,7 @@ static bool list_one(const char *name, size_t nl, const char *cmd, size_t cl, vo
 
 static size_t preset_load_names(void) {
     struct preset_list pl = { 0 };
-    preset_each(list_one, &pl);
+    shell_preset_each(list_one, &pl);
     return pl.count;
 }
 
@@ -640,7 +639,7 @@ static void cmd_rerun(const char *args) {
         rerun_usage();
         size_t count = 0;
         kprint("Presets:\n");
-        preset_each(print_preset, &count);
+        shell_preset_each(print_preset, &count);
         if (count == 0) kprint("  (none yet)\n");
         else kprint("They're kept in the file 'presets'.\n");
         return;

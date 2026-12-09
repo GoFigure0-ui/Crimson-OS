@@ -43,3 +43,26 @@ bool rtc_read(struct rtc_time *t) {
     t->hour = h; t->minute = m; t->second = s;
     return h < 24 && m < 60 && s < 60;
 }
+
+static uint8_t from_bcd(uint8_t v, uint8_t b) { return (b & 0x04) ? v : (uint8_t)((v & 0x0F) + (v >> 4) * 10); }
+
+bool rtc_read_date(struct rtc_date *d) {
+    uint8_t day, mon, yr, day2, mon2, yr2;
+    int tries = 0;
+    do {
+        for (int i = 0; i < 100000 && updating(); i++) { }
+        day = cmos(0x07); mon = cmos(0x08); yr = cmos(0x09);
+        for (int i = 0; i < 100000 && updating(); i++) { }
+        day2 = cmos(0x07); mon2 = cmos(0x08); yr2 = cmos(0x09);
+        if (++tries > 5) return false;
+    } while (day != day2 || mon != mon2 || yr != yr2);
+    uint8_t b = cmos(0x0B);
+    /* The century register (0x32) isn't on every PC; assume the 2000s
+       unless it says otherwise. */
+    uint8_t c = from_bcd(cmos(0x32), b);
+    int century = (c >= 19 && c <= 30) ? c : 20;
+    d->day = from_bcd(day, b);
+    d->month = from_bcd(mon, b);
+    d->year = century * 100 + from_bcd(yr, b);
+    return d->month >= 1 && d->month <= 12 && d->day >= 1 && d->day <= 31;
+}

@@ -46,6 +46,7 @@ myos.bin: $(OBJS) linker.ld
 APP_CFLAGS  = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fpie -fno-stack-protector
 APP_SOURCES = $(filter-out apps/libmyos.c,$(wildcard apps/*.c))
 APP_BINS    = $(APP_SOURCES:apps/%.c=apps/build/%)
+WINDOW_APPS = calendar                 # these open a window: "apps" in the sidebar (comma-separated)
 
 apps/build/%: apps/%.c apps/libmyos.c apps/myos.h apps/crt0.s apps/app.ld
 	mkdir -p apps/build
@@ -53,7 +54,7 @@ apps/build/%: apps/%.c apps/libmyos.c apps/myos.h apps/crt0.s apps/app.ld
 		-o $@ apps/crt0.s $< apps/libmyos.c -lgcc
 
 apps.bin: $(APP_BINS) tools/mkapps.py
-	python3 -I tools/mkapps.py $@ $(APP_BINS)
+	python3 -I tools/mkapps.py $@ --window "$(strip $(WINDOW_APPS))" $(APP_BINS)
 
 # The built-in AI's model, made by tools/export.py and tools/mkmodel.c (see
 # tools/README-ai.md). If it's missing, the ISO is built without it and

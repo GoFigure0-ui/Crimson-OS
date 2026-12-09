@@ -5,7 +5,7 @@
    second passed), then:
      1. handles mouse clicks and drags: focusing and raising windows,
         moving them by the title bar, the close box, the taskbar and the
-        MyOS menu;
+        sidebar (opened with the MyOS button);
      2. copies each window's console grid and redraws the characters that
         changed;
      3. copies the changed parts of the back buffer to the screen, and
@@ -35,6 +35,7 @@
 #include "keyboard.h"
 #include "shell.h"
 #include "fs.h"
+#include "process.h"
 
 #define C_BG    0x000000
 #define C_FG    0xC2C3C7
@@ -69,7 +70,18 @@ struct window {
     bool     maximized;          /* filling the desktop */
     int      saved_x, saved_y;   /* where it was before maximizing */
     size_t   saved_cols, saved_rows;
+    /* A program's window (Ed7 V3): a picture the program draws, instead
+       of text. Its console only carries the keys. */
+    uint32_t *canvas;            /* cw x ch pixels; NULL for a terminal */
+    int      cw, ch;
+    int      ch_x0, ch_y0, ch_x1, ch_y1;   /* the part that changed (x1 = 0: none) */
+    struct wm_event ev[32];      /* mouse events waiting for the program */
+    int      ev_head, ev_tail;
 };
+#define EV_MAX 32
+#define CV_SIDE   6              /* a program window's picture: border + gap around it */
+#define CV_TOP    14
+#define CV_BOTTOM 6
 
 #define MIN_COLS 20              /* the smallest a window can be made */
 #define MIN_ROWS 5
@@ -104,14 +116,14 @@ static uint32_t last_title_tick;
 static uint8_t buttons = 0;
 static int  mx, my;               /* the pointer */
 
-/* The MyOS menu */
-static bool menu_open = false;
-static int  menu_hover = -1;
-static const char *const menu_items[] = { "New terminal", "About MyOS", "Restart", "Shut down" };
-#define MENU_N 4
-#define MENU_W 200
-#define MENU_ITEM_H 22
-static int  menu_x, menu_y, menu_h;
+/* The sidebar: see "The sidebar" below. */
+static bool sb_open = false;
+#define SB_W 240
+static void draw_sidebar(void);
+
+/* The window whose picture is being clicked or dragged in (it gets the
+   mouse until the button is let go). */
+static int  capture = -1;
 
 static int  last_minute = -1;
 
@@ -131,6 +143,7 @@ static void full_rect(const struct window *w, int *x, int *y, int *ww, int *hh) 
 #define BTN_MAX   1
 #define BTN_MIN   2
 static void button_pos(const struct window *w, int k, int *x, int *y) {
+    if (w->canvas && k == BTN_MIN) k = BTN_MAX;   /* program windows have no maximize: [_][x] */
     *x = w->x + w->w - 12 - 24 * (k + 1);
     *y = w->y - TITLE_UP;
 }
@@ -191,6 +204,7 @@ static void draw_title(struct window *w, bool active) {
     }
     static const char *const labels[3] = { "[x]", "[^]", "[_]" };
     for (int k = 0; k < 3; k++) {                                   /* [_][^][x] */
+        if (w->canvas && k == BTN_MAX) continue;
         int bx, by;
         button_pos(w, k, &bx, &by);
         gfx_text(bx, by, (k == BTN_MAX && w->maximized) ? "[v]" : labels[k], active ? C_FG : C_DIM, C_BG, 0);
@@ -204,6 +218,10 @@ static void draw_window(struct window *w, int rx, int ry, int rw, int rh) {
     gfx_frame(w->x, w->y, w->w, w->h, 2, border);
     gfx_fill(w->x + 2, w->y + 2, w->w - 4, w->h - 4, C_BG);
     draw_title(w, active);
+    if (w->canvas) {                         /* a program's picture */
+        gfx_blit(w->x + CV_SIDE, w->y + CV_TOP, w->cw, w->ch, w->canvas, w->cw);
+        return;
+    }
     if (!w->maximized) {                     /* a little grip in the corner you can drag */
         gfx_fill(w->x + w->w - 7, w->y + w->h - 5, 2, 2, border);
         gfx_fill(w->x + w->w - 5, w->y + w->h - 7, 2, 2, border);
@@ -265,8 +283,8 @@ static void draw_taskbar(void) {
     gfx_fill(0, tb_y, sw, TB_H, C_BG);
     gfx_fill(0, tb_y, sw, 1, C_DIM);
     int ty = tb_y + (TB_H - FONT_H) / 2;
-    gfx_fill(12, ty - 1, 4 * FONT_W + 12, FONT_H + 2, menu_open ? C_FG : C_RED);   /* the MyOS button */
-    gfx_text(18, ty, "MyOS", C_BG, menu_open ? C_FG : C_RED, 0);
+    gfx_fill(12, ty - 1, 4 * FONT_W + 12, FONT_H + 2, sb_open ? C_FG : C_RED);   /* the MyOS button */
+    gfx_text(18, ty, "MyOS", C_BG, sb_open ? C_FG : C_RED, 0);
     for (int i = 0; i < MAX_WINDOWS; i++) {
         int bx, bw;
         if (!wins[i].used || !task_button(i, &bx, &bw)) continue;
@@ -277,20 +295,6 @@ static void draw_taskbar(void) {
         if (active) gfx_fill(bx + 8, ty + FONT_H + 1, text_len(label) * FONT_W, 2, C_RED);
     }
     draw_clock();
-}
-
-static void draw_menu(void) {
-    gfx_fill(menu_x, menu_y, MENU_W, menu_h, C_BG);
-    gfx_frame(menu_x, menu_y, MENU_W, menu_h, 1, C_FG);
-    gfx_fill(menu_x + 10, menu_y - 8, 6 * FONT_W, 16, C_BG);       /* the title, set into the border */
-    gfx_text(menu_x + 18, menu_y - 8, "MYOS", C_FG, C_BG, 0);
-    for (int k = 0; k < MENU_N; k++) {
-        int iy = menu_y + 14 + k * MENU_ITEM_H;
-        bool hot = k == menu_hover;
-        if (hot) gfx_fill(menu_x + 4, iy, MENU_W - 8, MENU_ITEM_H - 2, C_RED);
-        gfx_text(menu_x + 14, iy + (MENU_ITEM_H - 2 - FONT_H) / 2, menu_items[k],
-                 hot ? C_BG : C_FG, hot ? C_RED : C_BG, 0);
-    }
 }
 
 /* The outline shown while resizing, with the new size in characters. */
@@ -327,7 +331,7 @@ static void compose(int x, int y, int w, int h) {
     }
     if (outline && overlap(x, y, w, h, ol_x, ol_y, ol_w, ol_h)) draw_outline();
     if (overlap(x, y, w, h, 0, tb_y, sw, TB_H)) draw_taskbar();
-    if (menu_open && overlap(x, y, w, h, menu_x, menu_y - 8, MENU_W, menu_h + 8)) draw_menu();
+    if (sb_open && overlap(x, y, w, h, 0, 0, SB_W, tb_y)) draw_sidebar();
     gfx_clip_off();
     mark(x, y, w, h);
 }
@@ -350,7 +354,7 @@ static bool covered(int i, int x, int y, int w, int h) {
         full_rect(&wins[order[k]], &fx, &fy, &fw, &fh);
         if (overlap(x, y, w, h, fx, fy, fw, fh)) return true;
     }
-    if (menu_open && overlap(x, y, w, h, menu_x, menu_y - 8, MENU_W, menu_h + 8)) return true;
+    if (sb_open && overlap(x, y, w, h, 0, 0, SB_W, tb_y)) return true;
     if (outline && overlap(x, y, w, h, ol_x, ol_y, ol_w, ol_h)) return true;
     return y + h > tb_y;                                   /* behind the taskbar */
 }
@@ -389,7 +393,7 @@ static void focus_window(int i) {
     int old = focused;
     if (i >= 0 && wins[i].minimized) {        /* un-minimize it */
         wins[i].minimized = false;
-        refresh_contents(i);
+        if (!wins[i].canvas) refresh_contents(i);
     }
     if (i >= 0) raise(i);
     focused = i;
@@ -443,6 +447,7 @@ static void remove_window(int i) {
     pmm_free_pages(w->mem, w->mem_pages);
     console_destroy(w->con);          /* (the main console is kept) */
     if (drag == i) drag = -1;
+    if (capture == i) capture = -1;
     if (rs == i) { rs = -1; outline = false; }
     if (focused == i) focused = -1;
     compose(fx, fy, fw, fh);
@@ -501,6 +506,7 @@ static bool set_geometry(int i, int x, int y, size_t cols, size_t rows) {
 /* Fills the desktop, or goes back to where it was. */
 static void toggle_maximize(int i) {
     struct window *w = &wins[i];
+    if (w->canvas) return;                   /* a program's picture has one size */
     if (w->maximized) {
         w->maximized = false;
         set_geometry(i, w->saved_x, w->saved_y, w->saved_cols, w->saved_rows);
@@ -593,22 +599,410 @@ void wm_set_title(const char *title, const char *task) {
 }
 
 /* ---------- The mouse ---------- */
-static void open_menu(bool open) {
-    if (open == menu_open) return;
-    menu_open = open;
-    menu_hover = -1;
-    compose(menu_x, menu_y - 8, MENU_W, menu_h + 8);
+/* ---------- Program windows ---------- */
+static void push_event(struct window *w, int type, int x, int y, int value) {
+    uint64_t f = irq_save();
+    int last = (w->ev_head + EV_MAX - 1) % EV_MAX;
+    if (type == WM_EV_MOVE && w->ev_head != w->ev_tail && w->ev[last].type == WM_EV_MOVE) {
+        w->ev[last].x = x; w->ev[last].y = y;     /* moves pile up into one */
+    } else {
+        int next = (w->ev_head + 1) % EV_MAX;
+        if (next != w->ev_tail) {                 /* full: dropped */
+            w->ev[w->ev_head].type = type; w->ev[w->ev_head].x = x;
+            w->ev[w->ev_head].y = y; w->ev[w->ev_head].value = value;
+            w->ev_head = next;
+        }
+    }
+    irq_restore(f);
+}
+
+bool wm_take_event(int id, struct wm_event *e) {
+    if (id < 0 || id >= MAX_WINDOWS || !wins[id].used || !wins[id].canvas) return false;
+    struct window *w = &wins[id];
+    uint64_t f = irq_save();
+    bool got = w->ev_head != w->ev_tail;
+    if (got) { *e = w->ev[w->ev_tail]; w->ev_tail = (w->ev_tail + 1) % EV_MAX; }
+    irq_restore(f);
+    return got;
+}
+
+uint32_t *wm_window_pixels(int id, int *w, int *h) {
+    if (id < 0 || id >= MAX_WINDOWS || !wins[id].used || !wins[id].canvas) return NULL;
+    *w = wins[id].cw; *h = wins[id].ch;
+    return wins[id].canvas;
+}
+
+void wm_window_changed(int id, int x, int y, int w, int h) {
+    if (id < 0 || id >= MAX_WINDOWS || !wins[id].used || !wins[id].canvas) return;
+    struct window *win = &wins[id];
+    uint64_t f = irq_save();
+    if (win->ch_x1 == 0) { win->ch_x0 = x; win->ch_y0 = y; win->ch_x1 = x + w; win->ch_y1 = y + h; }
+    else {
+        if (x < win->ch_x0) win->ch_x0 = x;
+        if (y < win->ch_y0) win->ch_y0 = y;
+        if (x + w > win->ch_x1) win->ch_x1 = x + w;
+        if (y + h > win->ch_y1) win->ch_y1 = y + h;
+    }
+    irq_restore(f);
+    pending = true;
+    thread_wake(&wake_obj);
+}
+
+/* A program asks for a window from its own thread; the desktop thread
+   makes it (only it changes the window list) and answers. */
+static struct {
+    volatile int state;                  /* 0 idle, 1 asked, 2 answered */
+    int w, h, owner, result;
+    char title[TITLE_MAX];
+    struct console *con;
+} oreq;
+static struct mutex oreq_lock = MUTEX_INIT;
+
+int wm_open_window(int w, int h, const char *title) {
+    if (!running) return -1;
+    if (w < 64 || h < 32 || w > sw - 2 * CV_SIDE - 8 || h > tb_y - CV_TOP - CV_BOTTOM - TITLE_UP - 8) return -1;
+    struct console *c = console_create(MIN_COLS, MIN_ROWS);
+    if (!c) return -1;
+    mutex_lock(&oreq_lock);
+    void *old = thread_console();
+    thread_set_console(c);               /* first, so the window never looks empty of threads */
+    oreq.w = w; oreq.h = h; oreq.con = c; oreq.owner = thread_id();
+    size_t k;
+    for (k = 0; title[k] && k < TITLE_MAX - 1; k++) oreq.title[k] = title[k];
+    oreq.title[k] = '\0';
+    oreq.state = 1;
+    pending = true;
+    thread_wake(&wake_obj);
+    for (;;) {
+        uint64_t f = irq_save();
+        if (oreq.state == 2) { irq_restore(f); break; }
+        thread_wait(&oreq, TIMER_HZ);
+        irq_restore(f);
+    }
+    int id = oreq.result;
+    oreq.state = 0;
+    mutex_unlock(&oreq_lock);
+    if (id < 0) { thread_set_console(old); console_destroy(c); }
+    return id;
+}
+
+static int add_program_window(void) {
+    int i = -1;
+    for (int k = 0; k < MAX_WINDOWS; k++) if (!wins[k].used) { i = k; break; }
+    if (i < 0) return -1;
+    struct window *w = &wins[i];
+    memset(w, 0, sizeof *w);
+    w->cw = oreq.w; w->ch = oreq.h;
+    w->mem_pages = (uint32_t)(((size_t)w->cw * w->ch * 4 + PAGE_SIZE - 1) / PAGE_SIZE);
+    w->mem = pmm_alloc_pages(w->mem_pages);
+    if (!w->mem) return -1;
+    w->canvas = (uint32_t *)(uintptr_t)w->mem;
+    memset(w->canvas, 0, (size_t)w->cw * w->ch * 4);
+    w->con = oreq.con;
+    w->shell = oreq.owner;
+    w->w = w->cw + 2 * CV_SIDE;
+    w->h = w->ch + CV_TOP + CV_BOTTOM;
+    static int opened = 0;                   /* each one a little further along */
+    int step = opened++ % 6;
+    w->x = (sw - w->w) / 2 + step * 24;
+    w->y = (tb_y - w->h) / 2 + step * 20;
+    if (w->x + w->w > sw) w->x = sw - w->w;
+    if (w->y + w->h > tb_y) w->y = tb_y - w->h;
+    if (w->x < 0) w->x = 0;
+    if (w->y < TITLE_UP + 2) w->y = TITLE_UP + 2;
+    size_t k;
+    for (k = 0; oreq.title[k] && k < TITLE_MAX - 1; k++) {
+        char c = oreq.title[k];
+        w->title[k] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+    }
+    w->title[k] = '\0';
+    for (k = 0; oreq.title[k] && k < TASK_MAX - 1; k++) w->task[k] = oreq.title[k];
+    w->task[k] = '\0';
+    w->used = true;
+    order[norder++] = i;
+    return i;
+}
+
+static void answer_open_request(void) {
+    if (oreq.state != 1) return;
+    int i = add_program_window();
+    if (i >= 0) focus_window(i);
+    oreq.result = i;
+    oreq.state = 2;
+    thread_wake(&oreq);
+}
+
+/* Draws the part of a program's picture that changed. */
+static void update_canvas(struct window *w) {
+    uint64_t f = irq_save();
+    int x0 = w->ch_x0, y0 = w->ch_y0, x1 = w->ch_x1, y1 = w->ch_y1;
+    w->ch_x1 = 0;
+    irq_restore(f);
+    if (x1 == 0 || w->minimized) return;
+    compose(w->x + CV_SIDE + x0, w->y + CV_TOP + y0, x1 - x0, y1 - y0);
+}
+
+/* ---------- The sidebar (Ed7 V3) ----------
+   The MyOS button opens it: a panel down the left side with three
+   sections that fold away when you click their heading:
+     APPS      big things with windows of their own: the terminal, the
+               editor, and programs that open a window (like calendar);
+     PROGRAMS  small programs that work in a terminal (hello, guess...);
+     SCRIPTS   your scripts in /scripts, and your rerun presets.
+   Then About, Restart and Shut down at the bottom. The list is made
+   afresh each time it opens, so new scripts and presets show up. It
+   scrolls with the wheel when it's longer than the screen. Keys work
+   too while it's open: Up/Down, Enter, Left/Right to fold, Esc. */
+#define SB_ROW    22
+#define SB_MAX    96
+#define SB_TOP    12
+#define SB_FOOT_N 3
+enum { R_HEAD, R_ITEM };
+enum { A_NONE, A_TERMINAL, A_SPAWN };
+struct sb_row {
+    uint8_t kind, section, action;
+    char label[32];
+    char note[12];               /* shown dim after the label, e.g. "rerun" */
+    char arg[64];                /* what to type in the new terminal, or the program */
+};
+static struct sb_row sb_rows[SB_MAX];
+static int  sb_n = 0;
+static int  sb_vis[SB_MAX];      /* the rows showing (folded sections hide theirs) */
+static int  sb_nvis = 0;
+static bool sb_folded[3];
+static int  sb_hot = -1;         /* highlighted: a visible row, or sb_nvis + k for the footer */
+static int  sb_scroll = 0;       /* rows scrolled past at the top */
+static int  sb_last_mx = -1, sb_last_my = -1;
+static struct console *sb_keys;  /* keys typed while it's open come here */
+static const char *const sb_section_names[3] = { "APPS", "PROGRAMS", "SCRIPTS" };
+static const char *const sb_foot[SB_FOOT_N] = { "About MyOS", "Restart", "Shut down" };
+
+static int sb_foot_y(void) { return tb_y - 10 - SB_FOOT_N * SB_ROW; }       /* first footer row */
+static int sb_fit(void)    { return (sb_foot_y() - 10 - SB_TOP) / SB_ROW; } /* list rows that fit */
+
+static void sb_copy(char *dst, size_t max, const char *src, size_t n) {
+    if (n > max - 1) n = max - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void sb_add(uint8_t kind, uint8_t section, uint8_t action, const char *label, size_t label_len,
+                   const char *note, const char *arg) {
+    if (sb_n == SB_MAX) return;
+    struct sb_row *r = &sb_rows[sb_n++];
+    r->kind = kind; r->section = section; r->action = action;
+    sb_copy(r->label, sizeof r->label, label, label_len);
+    sb_copy(r->note, sizeof r->note, note, strlen(note));
+    sb_copy(r->arg, sizeof r->arg, arg, strlen(arg));
+}
+
+/* "word" + ' ' + name + "\n" into out. */
+static void sb_command(char *out, size_t max, const char *word, const char *name, size_t len) {
+    size_t n = 0;
+    for (; *word && n < max - 2; word++) out[n++] = *word;
+    if (n && n < max - 2) out[n++] = ' ';
+    for (size_t i = 0; i < len && n < max - 2; i++) out[n++] = name[i];
+    out[n++] = '\n';
+    out[n] = '\0';
+}
+
+static bool sb_add_preset(const char *name, size_t name_len, const char *cmd, size_t cmd_len, void *ctx) {
+    (void)cmd; (void)cmd_len; (void)ctx;
+    char arg[64];
+    sb_command(arg, sizeof arg, "rerun", name, name_len);
+    sb_add(R_ITEM, 2, A_TERMINAL, name, name_len, "rerun", arg);
+    return sb_n < SB_MAX;
+}
+
+static void sb_layout(void) {
+    sb_nvis = 0;
+    for (int i = 0; i < sb_n; i++)
+        if (sb_rows[i].kind == R_HEAD || !sb_folded[sb_rows[i].section]) sb_vis[sb_nvis++] = i;
+    int max = sb_nvis - sb_fit();
+    if (sb_scroll > max) sb_scroll = max;
+    if (sb_scroll < 0) sb_scroll = 0;
+    if (sb_hot >= sb_nvis + SB_FOOT_N) sb_hot = -1;
+}
+
+static void sb_build(void) {
+    sb_n = 0;
+    char name[32], arg[64];
+    bool windowed;
+    int count = apps_count();
+    sb_add(R_HEAD, 0, A_NONE, "", 0, "", "");
+    sb_add(R_ITEM, 0, A_TERMINAL, "Terminal", 8, "", "");
+    sb_add(R_ITEM, 0, A_TERMINAL, "Editor", 6, "", "edit ");     /* you type the file's name */
+    for (int i = 0; i < count; i++) {
+        if (!apps_info(i, name, &windowed) || !windowed) continue;
+        char label[32];
+        size_t n = strlen(name);
+        sb_copy(label, sizeof label, name, n);
+        if (label[0] >= 'a' && label[0] <= 'z') label[0] = (char)(label[0] - 32);
+        sb_add(R_ITEM, 0, A_SPAWN, label, n, "", name);
+    }
+    sb_add(R_HEAD, 1, A_NONE, "", 0, "", "");
+    for (int i = 0; i < count; i++) {
+        if (!apps_info(i, name, &windowed) || windowed) continue;
+        sb_command(arg, sizeof arg, "", name, strlen(name));
+        sb_add(R_ITEM, 1, A_TERMINAL, name, strlen(name), "", arg);
+    }
+    sb_add(R_HEAD, 2, A_NONE, "", 0, "", "");
+    int before = sb_n;
+    size_t cursor = 0;
+    struct fs_entry e;
+    while (sb_n < SB_MAX && fs_list("/scripts", &cursor, &e)) {
+        if (e.is_dir) continue;
+        size_t n = strlen(e.name);
+        sb_command(arg, sizeof arg, "run", e.name, n);
+        sb_add(R_ITEM, 2, A_TERMINAL, e.name, n, "", arg);
+    }
+    shell_preset_each(sb_add_preset, NULL);
+    if (sb_n == before) sb_add(R_ITEM, 2, A_NONE, "(none yet)", 10, "", "");
+    sb_layout();
+}
+
+/* y of visible row v on screen (it may be scrolled off). */
+static int sb_row_y(int v) {
+    if (v >= sb_nvis) return sb_foot_y() + (v - sb_nvis) * SB_ROW;
+    return SB_TOP + (v - sb_scroll) * SB_ROW;
+}
+
+static int sb_section_size(int section) {
+    int n = 0;
+    for (int i = 0; i < sb_n; i++) if (sb_rows[i].kind == R_ITEM && sb_rows[i].section == section) n++;
+    return n;
+}
+
+static void draw_sidebar(void) {
+    gfx_fill(0, 0, SB_W, tb_y, C_BG);
+    gfx_fill(SB_W - 2, 0, 2, tb_y, C_FG);
+    int fit = sb_fit(), foot = sb_foot_y();
+    for (int v = sb_scroll; v < sb_nvis && v < sb_scroll + fit; v++) {
+        const struct sb_row *r = &sb_rows[sb_vis[v]];
+        int y = sb_row_y(v), ty = y + (SB_ROW - 2 - FONT_H) / 2;
+        bool hot = v == sb_hot;
+        uint32_t bg = hot ? C_RED : C_BG;
+        if (hot) gfx_fill(6, y, SB_W - 22, SB_ROW - 2, C_RED);
+        if (r->kind == R_HEAD) {
+            char t[24];
+            size_t n = 0;
+            t[n++] = sb_folded[r->section] ? '>' : 'v';
+            t[n++] = ' ';
+            for (const char *p = sb_section_names[r->section]; *p; p++) t[n++] = *p;
+            int size = sb_section_size(r->section);
+            if (sb_folded[r->section] && size > 0) {
+                t[n++] = ' '; t[n++] = '(';
+                if (size >= 10) t[n++] = (char)('0' + size / 10 % 10);
+                t[n++] = (char)('0' + size % 10);
+                t[n++] = ')';
+            }
+            t[n] = '\0';
+            gfx_text(14, ty, t, hot ? C_BG : C_RED, bg, 0);
+        } else {
+            uint32_t fg = r->action == A_NONE ? C_DIM : (hot ? C_BG : C_FG);
+            int wdt = gfx_text(34, ty, r->label, fg, bg, 0);
+            if (r->note[0]) gfx_text(34 + wdt + FONT_W, ty, r->note, hot ? C_BG : C_DIM, bg, 0);
+        }
+    }
+    if (sb_nvis > fit) {                                    /* a scroll bar */
+        int track = fit * SB_ROW, th = track * fit / sb_nvis;
+        if (th < 12) th = 12;
+        int ty = SB_TOP + (track - th) * sb_scroll / (sb_nvis - fit);
+        gfx_fill(SB_W - 10, SB_TOP, 2, track, C_DIM);
+        gfx_fill(SB_W - 11, ty, 4, th, C_FG);
+    }
+    gfx_fill(10, foot - 6, SB_W - 28, 1, C_DIM);
+    for (int k = 0; k < SB_FOOT_N; k++) {
+        int y = foot + k * SB_ROW, ty = y + (SB_ROW - 2 - FONT_H) / 2;
+        bool hot = sb_hot == sb_nvis + k;
+        if (hot) gfx_fill(6, y, SB_W - 22, SB_ROW - 2, C_RED);
+        gfx_text(14, ty, sb_foot[k], hot ? C_BG : C_FG, hot ? C_RED : C_BG, 0);
+    }
+}
+
+static void compose_sidebar(void) { compose(0, 0, SB_W, tb_y); }
+
+static void show_sidebar(bool open) {
+    if (open == sb_open) return;
+    sb_open = open;
+    if (open) {
+        sb_build();
+        sb_hot = -1;
+        sb_last_mx = mx; sb_last_my = my;
+        console_set_focus(sb_keys);
+        while (console_take_key(sb_keys)) { }               /* nothing old */
+    } else {
+        console_set_focus(focused >= 0 ? wins[focused].con : NULL);
+    }
+    compose_sidebar();
     compose_taskbar();
 }
 
-static void menu_action(int k) {
-    open_menu(false);
-    switch (k) {
-        case 0: wm_new_terminal(80, 25, NULL); break;
-        case 1: wm_new_terminal(80, 25, "about\n"); break;
-        case 2: shell_reboot(); break;
-        case 3: shell_power_off(); break;
+/* The visible row (or footer row) at y, or -1. */
+static int sb_row_at(int y) {
+    int foot = sb_foot_y();
+    if (y >= foot && y < foot + SB_FOOT_N * SB_ROW) return sb_nvis + (y - foot) / SB_ROW;
+    if (y < SB_TOP || y >= SB_TOP + sb_fit() * SB_ROW) return -1;
+    int v = sb_scroll + (y - SB_TOP) / SB_ROW;
+    return v < sb_nvis ? v : -1;
+}
+
+static void sb_fold(int section, bool fold) {
+    if (sb_folded[section] == fold) return;
+    sb_folded[section] = fold;
+    sb_layout();
+    for (int v = 0; v < sb_nvis; v++)                       /* keep the heading highlighted */
+        if (sb_rows[sb_vis[v]].kind == R_HEAD && sb_rows[sb_vis[v]].section == section) sb_hot = v;
+}
+
+static void sb_activate(int v) {
+    if (v < 0) return;
+    if (v >= sb_nvis) {                                     /* the footer */
+        int k = v - sb_nvis;
+        show_sidebar(false);
+        if (k == 0) wm_new_terminal(80, 25, "about\n");
+        else if (k == 1) shell_reboot();
+        else shell_power_off();
+        return;
     }
+    const struct sb_row *r = &sb_rows[sb_vis[v]];
+    if (r->kind == R_HEAD) { sb_fold(r->section, !sb_folded[r->section]); compose_sidebar(); return; }
+    if (r->action == A_NONE) return;
+    char arg[64];
+    memcpy(arg, r->arg, sizeof arg);
+    uint8_t action = r->action;
+    show_sidebar(false);
+    if (action == A_TERMINAL) wm_new_terminal(80, 25, arg[0] ? arg : NULL);
+    else apps_spawn(arg, "");
+}
+
+/* Keeps the highlighted row on screen. */
+static void sb_reveal(void) {
+    if (sb_hot < 0 || sb_hot >= sb_nvis) return;
+    if (sb_hot < sb_scroll) sb_scroll = sb_hot;
+    if (sb_hot >= sb_scroll + sb_fit()) sb_scroll = sb_hot - sb_fit() + 1;
+}
+
+static void sb_key(char k) {
+    int total = sb_nvis + SB_FOOT_N;
+    if (k == KEY_ESC) { show_sidebar(false); return; }
+    if (k == KEY_DOWN) sb_hot = sb_hot < 0 || sb_hot >= total - 1 ? 0 : sb_hot + 1;
+    else if (k == KEY_UP) sb_hot = sb_hot <= 0 ? total - 1 : sb_hot - 1;
+    else if ((k == '\n' || k == '\r' || k == ' ') && sb_hot >= 0) { sb_activate(sb_hot); return; }
+    else if ((k == KEY_LEFT || k == KEY_RIGHT) && sb_hot >= 0 && sb_hot < sb_nvis)
+        sb_fold(sb_rows[sb_vis[sb_hot]].section, k == KEY_LEFT);
+    else return;
+    sb_reveal();
+    compose_sidebar();
+}
+
+static void sb_scroll_by(int rows) {
+    int old = sb_scroll;
+    sb_scroll += rows;
+    sb_layout();
+    if (sb_scroll == old) return;
+    if (mx < SB_W) sb_hot = sb_row_at(my);                 /* the row now under the pointer */
+    compose_sidebar();
 }
 
 /* ---------- Resizing ---------- */
@@ -661,7 +1055,7 @@ static void finish_resize(void) {
 
 /* Which edges of window w are under px,py (within a few pixels). */
 static int edges_at(const struct window *w, int px, int py) {
-    if (w->maximized || py < w->y + PAD_TOP) return 0;
+    if (w->canvas || w->maximized || py < w->y + PAD_TOP) return 0;
     int e = 0;
     if (px < w->x + 6) e |= EDGE_L;
     if (px >= w->x + w->w - 6) e |= EDGE_R;
@@ -671,17 +1065,13 @@ static int edges_at(const struct window *w, int px, int py) {
 }
 
 static void press(int x, int y) {
-    if (menu_open) {
-        if (inside(x, y, menu_x, menu_y, MENU_W, menu_h)) {
-            int k = (y - menu_y - 14) / MENU_ITEM_H;
-            if (k >= 0 && k < MENU_N && y >= menu_y + 14) menu_action(k);
-            return;
-        }
-        open_menu(false);
+    if (sb_open) {
+        if (x < SB_W && y < tb_y) { sb_activate(sb_row_at(y)); return; }
+        show_sidebar(false);
         if (inside(x, y, 12, tb_y, 4 * FONT_W + 12, TB_H)) return;   /* the button closes it */
     }
     if (y >= tb_y) {                                         /* the taskbar */
-        if (inside(x, y, 12, tb_y, 4 * FONT_W + 12, TB_H)) { open_menu(true); return; }
+        if (inside(x, y, 12, tb_y, 4 * FONT_W + 12, TB_H)) { show_sidebar(true); return; }
         for (int i = 0; i < MAX_WINDOWS; i++) {
             int bx, bw;
             if (!wins[i].used || !task_button(i, &bx, &bw) || x < bx || x >= bx + bw) continue;
@@ -701,12 +1091,18 @@ static void press(int x, int y) {
         if (!inside(x, y, fx, fy, fw, fh)) continue;
         if (i != focused) focus_window(i);
         for (int k = 0; k < 3; k++) {                        /* the title-bar buttons, with a little slack */
+            if (w->canvas && k == BTN_MAX) continue;
             int bx, by;
             button_pos(w, k, &bx, &by);
             if (!inside(x, y, bx - 1, by - 3, 26, 22)) continue;
             if (k == BTN_CLOSE) close_window(i);
             else if (k == BTN_MAX) toggle_maximize(i);
             else minimize_window(i);
+            return;
+        }
+        if (w->canvas && inside(x, y, w->x + CV_SIDE, w->y + CV_TOP, w->cw, w->ch)) {   /* in its picture */
+            capture = i;
+            push_event(w, WM_EV_DOWN, x - w->x - CV_SIDE, y - w->y - CV_TOP, buttons);
             return;
         }
         int e = edges_at(w, x, y);
@@ -717,7 +1113,7 @@ static void press(int x, int y) {
         }
         if (y < w->y + PAD_TOP - 2) {                        /* the title bar */
             uint32_t now = timer_ticks();
-            if (last_title_win == i && now - last_title_tick < TIMER_HZ * 4 / 10) {   /* double-click */
+            if (last_title_win == i && now - last_title_tick < TIMER_HZ * 4 / 10 && !w->canvas) {   /* double-click */
                 last_title_win = -1;
                 toggle_maximize(i);
                 return;
@@ -757,7 +1153,8 @@ static void handle_mouse(void) {
     struct mouse_event e;
     while (mouse_next_event(&e)) {
         mx = e.x; my = e.y;
-        if (e.wheel) {                                       /* scroll the window under the pointer */
+        if (e.wheel && sb_open && mx < SB_W) sb_scroll_by(e.wheel * 2);   /* positive = down */
+        else if (e.wheel) {                                  /* scroll the window under the pointer */
             for (int k = norder - 1; k >= 0; k--) {
                 struct window *w = &wins[order[k]];
                 if (!w->minimized && inside(mx, my, w->x, w->y, w->w, w->h)) { console_scroll_by(w->con, -e.wheel * 3); break; }
@@ -767,22 +1164,27 @@ static void handle_mouse(void) {
         bool up = !(e.buttons & MOUSE_LEFT) && (buttons & MOUSE_LEFT);
         buttons = e.buttons;
         if (down) press(mx, my);
-        if (up) { drag = -1; finish_resize(); }
+        else if (capture >= 0) {                             /* the program sees its drags */
+            struct window *w = &wins[capture];
+            push_event(w, up ? WM_EV_UP : WM_EV_MOVE, mx - w->x - CV_SIDE, my - w->y - CV_TOP, e.buttons);
+        }
+        if (up) { drag = -1; capture = -1; finish_resize(); }
     }
     uint8_t b;
     mouse_get(&mx, &my, &b);
     if (drag >= 0 && (b & MOUSE_LEFT)) move_window(drag, mx - drag_dx, my - drag_dy);
     if (rs >= 0 && (b & MOUSE_LEFT)) resize_to(mx, my);
-    if (menu_open) {                                         /* highlight the item under the pointer */
-        int k = -1;
-        if (inside(mx, my, menu_x, menu_y + 14, MENU_W, MENU_N * MENU_ITEM_H)) k = (my - menu_y - 14) / MENU_ITEM_H;
-        if (k != menu_hover) { menu_hover = k; compose(menu_x, menu_y, MENU_W, menu_h); }
+    if (sb_open && (mx != sb_last_mx || my != sb_last_my)) {   /* highlight the row under the pointer */
+        sb_last_mx = mx; sb_last_my = my;
+        int v = mx < SB_W ? sb_row_at(my) : -1;
+        if (v != sb_hot && (v >= 0 || mx < SB_W)) { sb_hot = v; compose_sidebar(); }
     }
 }
 
 /* ---------- Window contents ---------- */
 static void update_window(int i) {
     struct window *w = &wins[i];
+    if (w->canvas) { update_canvas(w); return; }
     if (w->minimized) return;                 /* caught up when it comes back */
     size_t cursor;
     console_snapshot(w->con, w->cells, &cursor);
@@ -805,12 +1207,17 @@ static void check_closing(void) {
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &wins[i];
         if (!w->used) continue;
-        if (thread_count_on_console(w->con) == 0) { remove_window(i); continue; }
+        if (thread_count_on_console(w->con) == 0) {
+            bool program = w->canvas != NULL;
+            remove_window(i);
+            if (program) process_reap();      /* its memory back now */
+            continue;
+        }
         if (!w->closing || (int32_t)(now - w->close_at) < 0) continue;
         /* Still there after 2 seconds: if it's waiting for a key (say, the
            editor asking whether to save), that's an answer pending; leave
            it. Otherwise it's busy: stop it. */
-        if (thread_alive(w->shell) && !thread_waiting_on(w->shell, console_key_queue(w->con))) {
+        if (w->canvas || (thread_alive(w->shell) && !thread_waiting_on(w->shell, console_key_queue(w->con)))) {
             thread_kill_console(w->con);
         } else {
             w->closing = false;           /* they chose to stay */
@@ -826,6 +1233,7 @@ static void wake(void) {
 
 static void panic_draw(void) {
     for (int k = 0; k < norder; k++) {
+        if (wins[order[k]].canvas) continue;
         size_t cur;
         console_snapshot(wins[order[k]].con, wins[order[k]].cells, &cur);
         size_t n = wins[order[k]].cols * wins[order[k]].rows;
@@ -852,9 +1260,8 @@ bool wm_start(void) {
     sw = (int)gfx_width();
     sh = (int)gfx_height();
     tb_y = sh - TB_H;
-    menu_h = 14 + MENU_N * MENU_ITEM_H + 6;
-    menu_x = 8;
-    menu_y = tb_y - 6 - menu_h;
+    sb_keys = console_create(MIN_COLS, MIN_ROWS);
+    if (!sb_keys) return false;
 
     /* The first terminal shows the main console (with the boot messages)
        and gets its own shell thread, like every other terminal. */
@@ -883,6 +1290,8 @@ void wm_run(void) {
         irq_restore(f);
 
         handle_mouse();
+        if (sb_open) { char k; while (sb_open && (k = console_take_key(sb_keys))) sb_key(k); }
+        answer_open_request();
         check_closing();
         console_take_any_change();
         for (int k = 0; k < norder; k++) update_window(order[k]);

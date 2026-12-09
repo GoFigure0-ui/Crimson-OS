@@ -75,7 +75,8 @@ uint32_t        console_palette(uint8_t attr_colour);   /* 0xRRGGBB of colour 0-
 void            console_push_key(struct console *c, char key);
 char            console_read_key(void);   /* waits for a key in the running thread's console */
 bool            console_key_waiting(void);
-char            console_peek_key(void);   /* the next key without taking it; 0 if none */
+char            console_peek_key(void);
+char            console_take_key(struct console *c);   /* the next key of console c, or 0; doesn't wait */   /* the next key without taking it; 0 if none */
 const void     *console_key_queue(const struct console *c);   /* what a key reader waits on */
 void            console_set_focus(struct console *c);
 struct console *console_focus(void);

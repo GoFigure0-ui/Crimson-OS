@@ -6,6 +6,7 @@
 enum {
     SYS_EXIT, SYS_WRITE, SYS_GETKEY, SYS_KEY_WAITING, SYS_SLEEP, SYS_UPTIME, SYS_CLEAR, SYS_COLOR,
     SYS_SBRK, SYS_FILE_READ, SYS_FILE_WRITE, SYS_FILE_INFO, SYS_FILE_DELETE, SYS_DIR_LIST, SYS_MKDIR, SYS_RENAME,
+    SYS_WIN_OPEN, SYS_WIN_SHOW, SYS_EVENT, SYS_DATE_TIME, SYS_FONT,
 };
 
 static long syscall4(long n, long a, long b, long c, long d) {
@@ -121,3 +122,89 @@ unsigned random_number(void) {
 /* gcc may turn loops into calls to these. */
 void *memset(void *d, int c, unsigned long n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
 void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; const unsigned char *q = s; while (n--) *p++ = *q++; return d; }
+
+/* ---------- Date, windows and events ---------- */
+int date_time(struct date_time *t) { return (int)syscall3(SYS_DATE_TIME, (long)t, 0, 0); }
+
+int window_open(int width, int height, const char *title, struct picture *pic) {
+    pic->width = width;
+    pic->height = height;
+    pic->pixels = malloc((long)width * height * 4);
+    if (!pic->pixels) return -1;
+    fill_rect(pic, 0, 0, width, height, 0x000000);
+    return (int)syscall3(SYS_WIN_OPEN, width, height, (long)title);
+}
+void window_show(struct picture *pic) { syscall4(SYS_WIN_SHOW, (long)pic->pixels, 0, 0, 0); }
+void window_show_part(struct picture *pic, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    syscall4(SYS_WIN_SHOW, (long)pic->pixels, x, y, ((long)w << 32) | (unsigned)h);
+}
+int wait_event(struct event *e, long wait_ms) { return (int)syscall3(SYS_EVENT, (long)e, wait_ms, 0); }
+
+/* ---------- Drawing ---------- */
+void draw_pixel(struct picture *p, int x, int y, unsigned c) {
+    if (x >= 0 && y >= 0 && x < p->width && y < p->height) p->pixels[y * p->width + x] = c;
+}
+void fill_rect(struct picture *p, int x, int y, int w, int h, unsigned c) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > p->width) w = p->width - x;
+    if (y + h > p->height) h = p->height - y;
+    for (int r = 0; r < h; r++) {
+        unsigned *q = p->pixels + (y + r) * p->width + x;
+        for (int i = 0; i < w; i++) q[i] = c;
+    }
+}
+void draw_rect(struct picture *p, int x, int y, int w, int h, unsigned c) {
+    fill_rect(p, x, y, w, 1, c);
+    fill_rect(p, x, y + h - 1, w, 1, c);
+    fill_rect(p, x, y, 1, h, c);
+    fill_rect(p, x + w - 1, y, 1, h, c);
+}
+void draw_line(struct picture *p, int x0, int y0, int x1, int y1, unsigned c) {   /* Bresenham's */
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+    int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        draw_pixel(p, x0, y0, c);
+        if (x0 == x1 && y0 == y1) return;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+void draw_circle(struct picture *p, int cx, int cy, int r, unsigned c) {   /* midpoint circle */
+    int x = r, y = 0, err = 1 - r;
+    while (x >= y) {
+        draw_pixel(p, cx + x, cy + y, c); draw_pixel(p, cx - x, cy + y, c);
+        draw_pixel(p, cx + x, cy - y, c); draw_pixel(p, cx - x, cy - y, c);
+        draw_pixel(p, cx + y, cy + x, c); draw_pixel(p, cx - y, cy + x, c);
+        draw_pixel(p, cx + y, cy - x, c); draw_pixel(p, cx - y, cy - x, c);
+        y++;
+        if (err < 0) err += 2 * y + 1;
+        else { x--; err += 2 * (y - x) + 1; }
+    }
+}
+void fill_circle(struct picture *p, int cx, int cy, int r, unsigned c) {
+    for (int y = -r; y <= r; y++) {
+        int x = 0;
+        while ((x + 1) * (x + 1) + y * y <= r * r) x++;
+        fill_rect(p, cx - x, cy + y, 2 * x + 1, 1, c);
+    }
+}
+
+static unsigned char font[4096];
+static int font_loaded;
+int text_width(const char *s, int scale) { return str_len(s) * 8 * (scale < 1 ? 1 : scale); }
+int draw_text(struct picture *p, int x, int y, const char *s, unsigned c, int scale) {
+    if (!font_loaded) { syscall3(SYS_FONT, (long)font, 0, 0); font_loaded = 1; }
+    if (scale < 1) scale = 1;
+    int x0 = x;
+    for (; *s; s++, x += 8 * scale) {
+        const unsigned char *g = font + (unsigned char)*s * 16;
+        for (int r = 0; r < 16; r++)
+            for (int i = 0; i < 8; i++)
+                if (g[r] & (0x80 >> i)) fill_rect(p, x + i * scale, y + r * scale, scale, scale, c);
+    }
+    return x - x0;
+}

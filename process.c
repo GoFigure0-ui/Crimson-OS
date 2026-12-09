@@ -16,7 +16,9 @@
      5. when it ends, every page it had is given back.
 
    The shell that started it waits meanwhile; Ctrl+C or the window's close
-   box stops the program. */
+   box stops the program. A program that opens a window of its own (Ed7
+   V3, see wm.c) is let go: it carries on by itself, the window's close box
+   ends it, and the desktop gives its memory back. */
 
 #include <stdint.h>
 #include <stddef.h>
@@ -29,6 +31,9 @@
 #include "timer.h"
 #include "string.h"
 #include "fs.h"
+#include "wm.h"
+#include "rtc.h"
+#include "gfx.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
 
@@ -53,6 +58,8 @@ struct process {
     int      exit_code;
     bool     crashed;
     uint8_t  colour;                 /* the text colour when it started */
+    int      window;                 /* its window on the desktop (Ed7 V3), or -1 */
+    bool     windowed;               /* it opened one: the terminal stops waiting */
 };
 
 static struct process procs[MAX_PROCS];
@@ -141,7 +148,7 @@ static void free_address_space(uint64_t cr3) {
 }
 
 /* Programs that have ended get their memory back. */
-static void reap(void) {
+void process_reap(void) {
     mutex_lock(&proc_lock);
     for (int i = 0; i < MAX_PROCS; i++) {
         struct process *p = &procs[i];
@@ -158,7 +165,8 @@ static void reap(void) {
    then the ELF files one after another. */
 #define APPS_MAGIC 0x5041594Du   /* "MYAP" */
 struct apps_header { uint32_t magic, count; };
-struct apps_entry  { char name[NAME_MAX]; uint32_t offset, size; };
+struct apps_entry  { char name[NAME_MAX]; uint32_t offset, size; };   /* name[31]: 1 = has a window */
+#define KIND(e) ((uint8_t)(e)->name[NAME_MAX - 1])
 
 static const struct apps_header *apps_bundle(uint32_t *size) {
     uint32_t start, end;
@@ -183,6 +191,23 @@ static const struct apps_entry *apps_find(const char *name, const void **data, u
         return &e[i];
     }
     return NULL;
+}
+
+int apps_count(void) {
+    uint32_t size;
+    const struct apps_header *h = apps_bundle(&size);
+    return h ? (int)h->count : 0;
+}
+
+bool apps_info(int i, char *name, bool *windowed) {
+    uint32_t size;
+    const struct apps_header *h = apps_bundle(&size);
+    if (!h || i < 0 || (uint32_t)i >= h->count) return false;
+    const struct apps_entry *e = (const struct apps_entry *)(h + 1) + i;
+    memcpy(name, e->name, NAME_MAX - 1);
+    name[NAME_MAX - 1] = '\0';
+    *windowed = KIND(e) == 1;
+    return true;
 }
 
 void cmd_apps(const char *args) {
@@ -304,22 +329,22 @@ static struct process *current_process(void) {
     return NULL;
 }
 
-bool apps_run(const char *name, const char *args) {
-    const void *file;
-    uint32_t size;
-    if (strlen(name) >= NAME_MAX || !apps_find(name, &file, &size)) return false;
-    reap();
+/* Loads program `name` and starts its thread. Returns it, or NULL after
+   saying why not. */
+static struct process *start_program(const char *name, const char *args, const void *file, uint32_t size) {
+    process_reap();
 
     mutex_lock(&proc_lock);
     struct process *p = NULL;
     for (int i = 0; i < MAX_PROCS; i++) if (!procs[i].used) { p = &procs[i]; break; }
-    if (!p) { mutex_unlock(&proc_lock); kprint("Too many programs are running.\n"); return true; }
+    if (!p) { mutex_unlock(&proc_lock); kprint("Too many programs are running.\n"); return NULL; }
     memset(p, 0, sizeof *p);
     p->used = true;
     p->thread = -1;
     mutex_unlock(&proc_lock);
     memcpy(p->name, name, strlen(name) + 1);
     p->colour = console_get_color();
+    p->window = -1;
 
     const char *err = NULL;
     p->cr3 = new_address_space();
@@ -335,14 +360,32 @@ bool apps_run(const char *name, const char *args) {
         kprint("Can't run "); kprint(name); kprint(": "); kprint(err); kprint(".\n");
         if (p->cr3) free_address_space(p->cr3);
         p->used = false;
-        return true;
+        return NULL;
     }
     p->thread = tid;
+    return p;
+}
+
+/* From the sidebar: starts it without a terminal to wait in. */
+bool apps_spawn(const char *name, const char *args) {
+    const void *file;
+    uint32_t size;
+    if (strlen(name) >= NAME_MAX || !apps_find(name, &file, &size)) return false;
+    return start_program(name, args, file, size) != NULL;
+}
+
+bool apps_run(const char *name, const char *args) {
+    const void *file;
+    uint32_t size;
+    if (strlen(name) >= NAME_MAX || !apps_find(name, &file, &size)) return false;
+    struct process *p = start_program(name, args, file, size);
+    if (!p) return true;
+    int tid = p->thread;
 
     /* Wait for it. Ctrl+C or the close box stop it; other keys are left
        for the program. */
     bool stopped = false, closing = false;
-    while (thread_alive(tid)) {
+    while (thread_alive(tid) && !p->windowed) {
         char k = console_peek_key();
         if (k == KEY_CTRL('c') || k == KEY_CLOSE) {
             kbd_getkey();
@@ -351,12 +394,16 @@ bool apps_run(const char *name, const char *args) {
         }
         thread_sleep_ticks(2);
     }
+    if (p->windowed && !stopped && thread_alive(tid)) {
+        kprint(name); kprint(" is open in its own window.\n");
+        return true;                     /* it carries on without us */
+    }
     if (stopped && !p->crashed) kprint("^C\n");
     else if (!p->crashed && p->exit_code != 0) {
         kprint("["); kprint(name); kprint(" ended with code "); kprint_dec((uint32_t)p->exit_code); kprint("]\n");
     }
     console_set_color(p->colour);    /* whatever it changed, put it back */
-    reap();
+    process_reap();
     if (closing) console_push_key(console_current(), KEY_CLOSE);
     return true;
 }
@@ -401,6 +448,7 @@ enum {
     SYS_SBRK,                                        /* V2: memory */
     SYS_FILE_READ, SYS_FILE_WRITE, SYS_FILE_INFO, SYS_FILE_DELETE,   /* V2: files */
     SYS_DIR_LIST, SYS_MKDIR, SYS_RENAME,
+    SYS_WIN_OPEN, SYS_WIN_SHOW, SYS_EVENT, SYS_DATE_TIME, SYS_FONT,   /* V3: windows */
 };
 
 #define HEAP_LIMIT (USER_TOP - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
@@ -496,6 +544,82 @@ static uint64_t sys_files(struct process *p, struct registers *r) {
     return BAD;
 }
 
+/* ---------- Windows (Ed7 V3) ----------
+   A program may open one window: a picture it draws itself, in its own
+   memory, and hands to MyOS with SYS_WIN_SHOW. Clicks and keys come back
+   as events. What apps/myos.h calls struct event and struct date_time. */
+struct user_event { int32_t type, x, y, key; };
+struct user_time  { int32_t year, month, day, hour, minute, second, weekday; };
+
+static uint64_t sys_win_open(struct process *p, struct registers *r) {
+    char title[FS_PATH_MAX];
+    if (p->window >= 0 || !get_path(p, r->rdx, title)) return BAD;
+    int id = wm_open_window((int)r->rdi, (int)r->rsi, title);
+    if (id < 0) return BAD;
+    p->window = id;
+    p->windowed = true;
+    return 0;
+}
+
+/* (pixels, x, y, w << 32 | h): copies that part of the program's picture
+   (or all of it, if w and h are 0) into its window. */
+static uint64_t sys_win_show(struct process *p, struct registers *r) {
+    int cw, ch;
+    uint32_t *canvas = p->window >= 0 ? wm_window_pixels(p->window, &cw, &ch) : NULL;
+    if (!canvas || !user_range(p, r->rdi, (uint64_t)cw * ch * 4)) return BAD;
+    int x = (int)r->rsi, y = (int)r->rdx, w = (int)(r->r10 >> 32), h = (int)(r->r10 & 0xFFFFFFFF);
+    if (w == 0 && h == 0) { x = 0; y = 0; w = cw; h = ch; }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > cw) w = cw - x;
+    if (y + h > ch) h = ch - y;
+    if (w <= 0 || h <= 0) return 0;
+    const uint32_t *src = (const uint32_t *)(uintptr_t)r->rdi;
+    for (int row = y; row < y + h; row++)
+        memcpy(canvas + (size_t)row * cw + x, src + (size_t)row * cw + x, (size_t)w * 4);
+    wm_window_changed(p->window, x, y, w, h);
+    return 0;
+}
+
+/* (struct user_event *, wait in ms): 1 = got one, 0 = none came in time. */
+static uint64_t sys_event(struct process *p, struct registers *r) {
+    if (!user_range(p, r->rdi, sizeof(struct user_event))) return BAD;
+    uint64_t ms = r->rsi > 600000 ? 600000 : r->rsi;
+    uint32_t end = timer_ticks() + (uint32_t)((ms * TIMER_HZ + 999) / 1000);
+    struct wm_event e;
+    console_flush();
+    for (;;) {
+        if (p->window >= 0 && wm_take_event(p->window, &e)) break;
+        char k = console_take_key(console_current());
+        if (k) {
+            e.type = k == KEY_CLOSE ? WM_EV_CLOSE : WM_EV_KEY;
+            e.x = e.y = 0;
+            e.value = (uint8_t)k;
+            break;
+        }
+        if ((int32_t)(timer_ticks() - end) >= 0) return 0;
+        thread_sleep_ticks(1);
+    }
+    struct user_event *ue = (struct user_event *)(uintptr_t)r->rdi;
+    ue->type = e.type; ue->x = e.x; ue->y = e.y; ue->key = e.value;
+    return 1;
+}
+
+static uint64_t sys_date_time(struct process *p, struct registers *r) {
+    if (!user_range(p, r->rdi, sizeof(struct user_time))) return BAD;
+    struct rtc_time t;
+    struct rtc_date d;
+    if (!rtc_read(&t) || !rtc_read_date(&d)) return BAD;
+    struct user_time *u = (struct user_time *)(uintptr_t)r->rdi;
+    u->year = d.year; u->month = d.month; u->day = d.day;
+    u->hour = t.hour; u->minute = t.minute; u->second = t.second;
+    /* Day of the week (0 = Sunday), Sakamoto's method. */
+    static const int k[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    int y = d.year - (d.month < 3);
+    u->weekday = (y + y / 4 - y / 100 + y / 400 + k[d.month - 1] + d.day) % 7;
+    return 0;
+}
+
 void syscall_handler(struct registers *r) {
     struct process *p = current_process();
     if (!p) { r->rax = BAD; return; }
@@ -540,6 +664,14 @@ void syscall_handler(struct registers *r) {
         case SYS_DIR_LIST: case SYS_MKDIR: case SYS_RENAME:
             r->rax = sys_files(p, r);
             return;
+        case SYS_WIN_OPEN:  r->rax = sys_win_open(p, r); return;
+        case SYS_WIN_SHOW:  r->rax = sys_win_show(p, r); return;
+        case SYS_EVENT:     r->rax = sys_event(p, r); return;
+        case SYS_DATE_TIME: r->rax = sys_date_time(p, r); return;
+        case SYS_FONT:                                 /* (buffer of 4096 bytes): the 8x16 font */
+            if (!user_range(p, r->rdi, sizeof font8x16)) { r->rax = BAD; return; }
+            memcpy((void *)(uintptr_t)r->rdi, font8x16, sizeof font8x16);
+            r->rax = 0; return;
         default:         r->rax = BAD; return;
     }
 }
