@@ -1,4 +1,4 @@
-/* boot/stage1.s — the first part of MyOS's own bootloader (replacing GRUB).
+/* boot/stage1.s — the first part of Crimson OS's own bootloader (replacing GRUB).
 
    The CD's boot record (El Torito, "no emulation" mode) points at
    /boot/loader.bin. The BIOS copies its first 2 KB (one CD sector: this
@@ -226,7 +226,7 @@ putc:
     ret
 
 /* serial_init: COM1 at 38400 baud, 8 data bits, no parity, 1 stop bit.
-   (MyOS sets the port up again its own way once it is running.) */
+   (Crimson OS sets the port up again its own way once it is running.) */
 serial_init:
     mov $0x3F9, %dx
     mov $0x00, %al               /* no interrupts */
@@ -265,7 +265,7 @@ dap_off:        .word 0          /* where to: offset ... */
 dap_seg:        .word 0          /* ... and segment */
 dap_lba:        .long 0, 0       /* first sector (64-bit) */
 
-msg_hello:      .asciz "MyOS loader\n"
+msg_hello:      .asciz "Crimson OS loader\n"
 msg_disk_error: .asciz "Couldn't read the CD. BIOS error "
 msg_no_stage2:  .asciz "loader.bin has no stage 2 (was the CD built with -boot-info-table?)\n"
 msg_bad_stage2: .asciz "Stage 2 didn't load completely.\n"
