@@ -29,12 +29,19 @@ void wm_set_title(const char *title, const char *task_name);
    window w x h pixels with that title, focused, and moves the calling
    thread onto the window's console (so its keys arrive there, and the
    window closes when the thread ends). Returns its number, or -1. */
-int       wm_open_window(int w, int h, const char *title);
+int       wm_open_window(int w, int h, const char *title, bool resizable);
 uint32_t *wm_window_pixels(int id, int *w, int *h);     /* its picture, 0xRRGGBB */
 void      wm_window_changed(int id, int x, int y, int w, int h);   /* redraw that part */
+/* (Ed7 V4) Copies part of a program's pw x ph picture in (all of it if w
+   and h are 0); 1 if the window has another size by now, -1 if it's gone. */
+int       wm_window_put(int id, const uint32_t *src, int pw, int ph, int x, int y, int w, int h);
+void      wm_close_seen(int id);                         /* the program got its close event */
+/* A program asks for a new terminal with `command` typed into it. */
+bool      wm_request_terminal(const char *command);
 
-enum { WM_EV_NONE, WM_EV_KEY, WM_EV_DOWN, WM_EV_UP, WM_EV_MOVE, WM_EV_CLOSE };
-struct wm_event { int type, x, y, value; };   /* value: the key, or the mouse buttons */
+/* RESIZE: x, y = the picture's new size. WHEEL: value = the wheel (+ = down). */
+enum { WM_EV_NONE, WM_EV_KEY, WM_EV_DOWN, WM_EV_UP, WM_EV_MOVE, WM_EV_CLOSE, WM_EV_RESIZE, WM_EV_WHEEL };
+struct wm_event { int type, x, y, value; };   /* value: the key, the mouse buttons, or the wheel */
 bool      wm_take_event(int id, struct wm_event *e);   /* a mouse event, if any */
 
 /* Size of the first terminal window, for the main console at boot. */

@@ -46,6 +46,10 @@ const char *error_text(long error);
 #define KEY_RIGHT  0x87
 #define KEY_HOME   0x88
 #define KEY_END    0x89
+#define KEY_DELETE 0x8A
+#define KEY_PAGE_UP   0x80
+#define KEY_PAGE_DOWN 0x81
+#define KEY_CTRL(c) ((c) & 0x1F)             /* e.g. KEY_CTRL('s') */
 
 /* Date and time, from the PC's clock. weekday: 0 = Sunday ... 6 = Saturday. */
 struct date_time { int year, month, day, hour, minute, second, weekday; };
@@ -58,14 +62,28 @@ int  date_time(struct date_time *t);             /* 0, or negative if the clock 
    that started it carries on without it. */
 struct picture { int width, height; unsigned *pixels; };
 int  window_open(int width, int height, const char *title, struct picture *pic);   /* 0 = done */
+/* (Edition 7 V4) A window the user can resize (and maximize). It's made to
+   fit the screen, so check pic->width and pic->height. After a resize you
+   get EVENT_RESIZE (x, y = the new size): call window_resize() with it
+   and draw everything again. */
+int  window_open_resizable(int width, int height, const char *title, struct picture *pic);
+int  window_resize(struct picture *pic, int width, int height);   /* a new, black picture */
+void window_title(const char *title, const char *task);   /* new title; task = taskbar name (0 = same) */
 void window_show(struct picture *pic);
 void window_show_part(struct picture *pic, int x, int y, int w, int h);   /* faster, for small changes */
 
 /* What happened: a key, the mouse (x, y inside the picture), or the close
    box. wait_event() waits up to wait_ms; 1 = got one, 0 = nothing yet. */
-enum { EVENT_NONE, EVENT_KEY, EVENT_MOUSE_DOWN, EVENT_MOUSE_UP, EVENT_MOUSE_MOVE, EVENT_CLOSE };
+enum { EVENT_NONE, EVENT_KEY, EVENT_MOUSE_DOWN, EVENT_MOUSE_UP, EVENT_MOUSE_MOVE, EVENT_CLOSE,
+       EVENT_RESIZE, EVENT_WHEEL };      /* WHEEL: key = how far, positive = down */
 struct event { int type, x, y, key; };
 int  wait_event(struct event *e, long wait_ms);
+
+/* Starting other programs (Edition 7 V4): launch() starts a program from
+   the CD, with arguments; open_terminal() opens a terminal window and
+   types a command into it (e.g. "edit /notes"). 0 = done. */
+int  launch(const char *program, const char *args);
+int  open_terminal(const char *command);
 
 /* Drawing on a picture (anything outside it is cut off) */
 void draw_pixel(struct picture *p, int x, int y, unsigned colour);
@@ -77,6 +95,37 @@ void fill_circle(struct picture *p, int cx, int cy, int r, unsigned colour);
 /* Text in MyOS's 8x16 font, `scale` times bigger (1 = normal); returns its width. */
 int  draw_text(struct picture *p, int x, int y, const char *s, unsigned colour, int scale);
 int  text_width(const char *s, int scale);
+
+/* ---------- Window pieces (Edition 7 V4, libui.c) ----------
+   Buttons, a text box and dialogs in the MyOS look, for programs with
+   windows. Dialogs wait for an answer themselves; they draw over your
+   picture, so set ui_redraw to a function that draws your whole window:
+   it's called when the dialog goes, and after a resize. */
+#define UI_BG    0x000000
+#define UI_FG    0xC2C3C7
+#define UI_DIM   0x5F5E5A
+#define UI_RED   0xFF004D
+#define UI_WHITE 0xFFFFFF
+extern void (*ui_redraw)(void);
+extern struct picture *ui_picture;           /* the picture dialogs draw on (set it) */
+
+enum { UI_NORMAL, UI_ACTIVE, UI_OFF };
+void ui_button(struct picture *p, int x, int y, int w, int h, const char *label, int state);
+int  ui_inside(int px, int py, int x, int y, int w, int h);
+
+struct text_box { char text[128]; int len, cursor, scroll; };
+void text_box_set(struct text_box *t, const char *s);
+int  text_box_key(struct text_box *t, int key);       /* 1 = Enter, -1 = Esc, 0 = anything else */
+void text_box_click(struct text_box *t, int x);       /* x from the box's left edge */
+void text_box_draw(struct picture *p, struct text_box *t, int x, int y, int w, int focused);
+
+/* A question with buttons: "Save|Don't save|Cancel". Returns the button's
+   number (0 = the first), or -1 for Esc / the close box. */
+int  ask_choice(const char *title, const char *message, const char *buttons);
+/* Asks for a line of text (answer starts as what's in it). 1 = OK, 0 = cancelled. */
+int  ask_text(const char *title, const char *message, char *answer, int max);
+/* Says something, with an OK button. */
+void tell(const char *title, const char *message);
 
 /* Ending */
 void exit(int code) __attribute__((noreturn));

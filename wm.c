@@ -77,11 +77,17 @@ struct window {
     int      ch_x0, ch_y0, ch_x1, ch_y1;   /* the part that changed (x1 = 0: none) */
     struct wm_event ev[32];      /* mouse events waiting for the program */
     int      ev_head, ev_tail;
+    bool     resizable;          /* (Ed7 V4) the program can take a new size */
 };
 #define EV_MAX 32
 #define CV_SIDE   6              /* a program window's picture: border + gap around it */
 #define CV_TOP    14
 #define CV_BOTTOM 6
+#define CV_MIN_W  200            /* the smallest a resizable program window gets */
+#define CV_MIN_H  120
+/* A program copies into its picture while the desktop may be giving the
+   picture a new size: this keeps the two apart. */
+static struct mutex canvas_lock = MUTEX_INIT;
 
 #define MIN_COLS 20              /* the smallest a window can be made */
 #define MIN_ROWS 5
@@ -129,6 +135,7 @@ static int  swallow_x, swallow_y;
 /* The window whose picture is being clicked or dragged in (it gets the
    mouse until the button is let go). */
 static int  capture = -1;
+static int  cap_x, cap_y;         /* where its program last heard the pointer was */
 
 static int  last_minute = -1;
 
@@ -148,7 +155,7 @@ static void full_rect(const struct window *w, int *x, int *y, int *ww, int *hh) 
 #define BTN_MAX   1
 #define BTN_MIN   2
 static void button_pos(const struct window *w, int k, int *x, int *y) {
-    if (w->canvas && k == BTN_MIN) k = BTN_MAX;   /* program windows have no maximize: [_][x] */
+    if (w->canvas && !w->resizable && k == BTN_MIN) k = BTN_MAX;   /* fixed-size programs: just [_][x] */
     *x = w->x + w->w - 12 - 24 * (k + 1);
     *y = w->y - TITLE_UP;
 }
@@ -209,7 +216,7 @@ static void draw_title(struct window *w, bool active) {
     }
     static const char *const labels[3] = { "[x]", "[^]", "[_]" };
     for (int k = 0; k < 3; k++) {                                   /* [_][^][x] */
-        if (w->canvas && k == BTN_MAX) continue;
+        if (w->canvas && !w->resizable && k == BTN_MAX) continue;
         int bx, by;
         button_pos(w, k, &bx, &by);
         gfx_text(bx, by, (k == BTN_MAX && w->maximized) ? "[v]" : labels[k], active ? C_FG : C_DIM, C_BG, 0);
@@ -225,13 +232,14 @@ static void draw_window(struct window *w, int rx, int ry, int rw, int rh) {
     draw_title(w, active);
     if (w->canvas) {                         /* a program's picture */
         gfx_blit(w->x + CV_SIDE, w->y + CV_TOP, w->cw, w->ch, w->canvas, w->cw);
-        return;
+        if (!w->resizable || w->maximized) return;
     }
     if (!w->maximized) {                     /* a little grip in the corner you can drag */
         gfx_fill(w->x + w->w - 7, w->y + w->h - 5, 2, 2, border);
         gfx_fill(w->x + w->w - 5, w->y + w->h - 7, 2, 2, border);
         gfx_fill(w->x + w->w - 5, w->y + w->h - 5, 2, 2, border);
     }
+    if (w->canvas) return;
     /* Only the characters in the area. */
     int c0 = (rx - (w->x + PAD_X)) / FONT_W, c1 = (rx + rw - (w->x + PAD_X) + FONT_W - 1) / FONT_W;
     int r0 = (ry - (w->y + PAD_TOP)) / FONT_H, r1 = (ry + rh - (w->y + PAD_TOP) + FONT_H - 1) / FONT_H;
@@ -509,9 +517,23 @@ static bool set_geometry(int i, int x, int y, size_t cols, size_t rows) {
 }
 
 /* Fills the desktop, or goes back to where it was. */
+static bool set_canvas_size(int i, int x, int y, int cw, int ch);
 static void toggle_maximize(int i) {
     struct window *w = &wins[i];
-    if (w->canvas) return;                   /* a program's picture has one size */
+    if (w->canvas) {                         /* a program's picture: only if it can change size */
+        if (!w->resizable) return;
+        if (w->maximized) {
+            w->maximized = false;
+            set_canvas_size(i, w->saved_x, w->saved_y, (int)w->saved_cols, (int)w->saved_rows);
+            return;
+        }
+        w->saved_x = w->x; w->saved_y = w->y;
+        w->saved_cols = (size_t)w->cw; w->saved_rows = (size_t)w->ch;
+        w->maximized = true;
+        if (!set_canvas_size(i, 4, TITLE_UP + 2, sw - 8 - 2 * CV_SIDE, tb_y - TITLE_UP - 6 - CV_TOP - CV_BOTTOM))
+            w->maximized = false;
+        return;
+    }
     if (w->maximized) {
         w->maximized = false;
         set_geometry(i, w->saved_x, w->saved_y, w->saved_cols, w->saved_rows);
@@ -536,7 +558,7 @@ static void close_window(int i) {
 }
 
 /* Each window's shell; starts in the top folder with the window's console. */
-struct start { struct console *con; char command[64]; };
+struct start { struct console *con; char command[FS_PATH_MAX + 16]; };
 static struct start starts[MAX_WINDOWS];
 
 static void terminal_thread(void *arg) {
@@ -644,6 +666,67 @@ uint32_t *wm_window_pixels(int id, int *w, int *h) {
     return wins[id].canvas;
 }
 
+/* Copies part of a program's picture (pw x ph pixels) into its window.
+   1 if the window has a different size by now (it was just resized: the
+   program hears about it as an event and draws again). */
+int wm_window_put(int id, const uint32_t *src, int pw, int ph, int x, int y, int w, int h) {
+    mutex_lock(&canvas_lock);
+    int cw, ch;
+    uint32_t *canvas = wm_window_pixels(id, &cw, &ch);
+    if (!canvas || cw != pw || ch != ph) { mutex_unlock(&canvas_lock); return canvas ? 1 : -1; }
+    if (w == 0 && h == 0) { x = 0; y = 0; w = cw; h = ch; }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > cw) w = cw - x;
+    if (y + h > ch) h = ch - y;
+    if (w > 0 && h > 0)
+        for (int row = y; row < y + h; row++)
+            memcpy(canvas + (size_t)row * cw + x, src + (size_t)row * cw + x, (size_t)w * 4);
+    mutex_unlock(&canvas_lock);
+    if (w > 0 && h > 0) wm_window_changed(id, x, y, w, h);
+    return 0;
+}
+
+/* The program read its close event: it decides for itself now (it may
+   ask about saving), so the desktop doesn't stop it after 2 seconds. */
+void wm_close_seen(int id) {
+    if (id >= 0 && id < MAX_WINDOWS && wins[id].used) wins[id].closing = false;
+}
+
+/* A program asks for a terminal running `command` (Files opening a text
+   file in the editor, say). Only the desktop thread makes windows, so it
+   waits in this little queue until the desktop's next round. */
+#define TREQ_MAX 4
+static char treq[TREQ_MAX][FS_PATH_MAX + 16];
+static int  treq_n = 0;
+
+bool wm_request_terminal(const char *command) {
+    if (!running) return false;
+    uint64_t f = irq_save();
+    bool ok = treq_n < TREQ_MAX;
+    if (ok) {
+        size_t k;
+        for (k = 0; command[k] && k < sizeof treq[0] - 1; k++) treq[treq_n][k] = command[k];
+        treq[treq_n][k] = '\0';
+        treq_n++;
+    }
+    irq_restore(f);
+    if (ok) { pending = true; thread_wake(&wake_obj); }
+    return ok;
+}
+
+static void answer_terminal_requests(void) {
+    while (treq_n) {
+        char cmd[FS_PATH_MAX + 16];
+        uint64_t f = irq_save();
+        memcpy(cmd, treq[0], sizeof cmd);
+        for (int k = 1; k < treq_n; k++) memcpy(treq[k - 1], treq[k], sizeof cmd);
+        treq_n--;
+        irq_restore(f);
+        wm_new_terminal(80, 25, cmd);
+    }
+}
+
 void wm_window_changed(int id, int x, int y, int w, int h) {
     if (id < 0 || id >= MAX_WINDOWS || !wins[id].used || !wins[id].canvas) return;
     struct window *win = &wins[id];
@@ -665,20 +748,28 @@ void wm_window_changed(int id, int x, int y, int w, int h) {
 static struct {
     volatile int state;                  /* 0 idle, 1 asked, 2 answered */
     int w, h, owner, result;
+    bool resizable;
     char title[TITLE_MAX];
     struct console *con;
 } oreq;
 static struct mutex oreq_lock = MUTEX_INIT;
 
-int wm_open_window(int w, int h, const char *title) {
+int wm_open_window(int w, int h, const char *title, bool resizable) {
     if (!running) return -1;
-    if (w < 64 || h < 32 || w > sw - 2 * CV_SIDE - 8 || h > tb_y - CV_TOP - CV_BOTTOM - TITLE_UP - 8) return -1;
+    int max_w = sw - 2 * CV_SIDE - 8, max_h = tb_y - CV_TOP - CV_BOTTOM - TITLE_UP - 8;
+    if (resizable) {                     /* it copes with any size: make it fit */
+        if (w > max_w) w = max_w;
+        if (h > max_h) h = max_h;
+        if (w < CV_MIN_W) w = CV_MIN_W;
+        if (h < CV_MIN_H) h = CV_MIN_H;
+    }
+    if (w < 64 || h < 32 || w > max_w || h > max_h) return -1;
     struct console *c = console_create(MIN_COLS, MIN_ROWS);
     if (!c) return -1;
     mutex_lock(&oreq_lock);
     void *old = thread_console();
     thread_set_console(c);               /* first, so the window never looks empty of threads */
-    oreq.w = w; oreq.h = h; oreq.con = c; oreq.owner = thread_id();
+    oreq.w = w; oreq.h = h; oreq.con = c; oreq.owner = thread_id(); oreq.resizable = resizable;
     size_t k;
     for (k = 0; title[k] && k < TITLE_MAX - 1; k++) oreq.title[k] = title[k];
     oreq.title[k] = '\0';
@@ -712,6 +803,7 @@ static int add_program_window(void) {
     memset(w->canvas, 0, (size_t)w->cw * w->ch * 4);
     w->con = oreq.con;
     w->shell = oreq.owner;
+    w->resizable = oreq.resizable;
     w->w = w->cw + 2 * CV_SIDE;
     w->h = w->ch + CV_TOP + CV_BOTTOM;
     static int opened = 0;                   /* each one a little further along */
@@ -752,6 +844,46 @@ static void update_canvas(struct window *w) {
     irq_restore(f);
     if (x1 == 0 || w->minimized) return;
     compose(w->x + CV_SIDE + x0, w->y + CV_TOP + y0, x1 - x0, y1 - y0);
+}
+
+/* Gives a resizable program window a new place and picture size. The old
+   picture is kept in the top-left corner until the program, told by a
+   resize event, draws the new one. */
+static bool set_canvas_size(int i, int x, int y, int cw, int ch) {
+    struct window *w = &wins[i];
+    if (cw < CV_MIN_W) cw = CV_MIN_W;
+    if (ch < CV_MIN_H) ch = CV_MIN_H;
+    if (cw > sw - 8 - 2 * CV_SIDE) cw = sw - 8 - 2 * CV_SIDE;
+    if (ch > tb_y - TITLE_UP - 6 - CV_TOP - CV_BOTTOM) ch = tb_y - TITLE_UP - 6 - CV_TOP - CV_BOTTOM;
+    int ox, oy, ow, oh;
+    full_rect(w, &ox, &oy, &ow, &oh);
+    if (cw != w->cw || ch != w->ch) {
+        uint32_t pages = (uint32_t)(((size_t)cw * ch * 4 + PAGE_SIZE - 1) / PAGE_SIZE);
+        uint32_t mem = pmm_alloc_pages(pages);
+        if (!mem) return false;
+        uint32_t *canvas = (uint32_t *)(uintptr_t)mem;
+        memset(canvas, 0, (size_t)cw * ch * 4);
+        mutex_lock(&canvas_lock);
+        int keep_w = cw < w->cw ? cw : w->cw, keep_h = ch < w->ch ? ch : w->ch;
+        for (int r = 0; r < keep_h; r++)
+            memcpy(canvas + (size_t)r * cw, w->canvas + (size_t)r * w->cw, (size_t)keep_w * 4);
+        pmm_free_pages(w->mem, w->mem_pages);
+        w->mem = mem; w->mem_pages = pages;
+        w->canvas = canvas;
+        w->cw = cw; w->ch = ch;
+        w->ch_x1 = 0;
+        mutex_unlock(&canvas_lock);
+        w->w = cw + 2 * CV_SIDE;
+        w->h = ch + CV_TOP + CV_BOTTOM;
+        push_event(w, WM_EV_RESIZE, cw, ch, 0);
+    }
+    w->x = x; w->y = y;
+    int nx, ny, nw, nh;
+    full_rect(w, &nx, &ny, &nw, &nh);
+    int x0 = ox < nx ? ox : nx, y0 = oy < ny ? oy : ny;
+    int x1 = ox + ow > nx + nw ? ox + ow : nx + nw, y1 = oy + oh > ny + nh ? oy + oh : ny + nh;
+    compose(x0, y0, x1 - x0, y1 - y0);
+    return true;
 }
 
 /* ---------- The sidebar (Ed7 V3) ----------
@@ -1040,6 +1172,24 @@ static void resize_to(int px, int py) {
     if (rs_edges & EDGE_R) nw = rs_w + dx;
     if (rs_edges & EDGE_L) nw = rs_w - dx;
     if (rs_edges & EDGE_B) nh = rs_h + dy;
+    if (w->canvas) {                         /* a program's picture: any size, in pixels */
+        int cw = nw - 2 * CV_SIDE, ch = nh - CV_TOP - CV_BOTTOM;
+        int max_w = sw - 8 - 2 * CV_SIDE, max_h = tb_y - w->y - CV_TOP - CV_BOTTOM;
+        if (cw > max_w) cw = max_w;
+        if (ch > max_h) ch = max_h;
+        if (cw < CV_MIN_W) cw = CV_MIN_W;
+        if (ch < CV_MIN_H) ch = CV_MIN_H;
+        nw = cw + 2 * CV_SIDE;
+        nh = ch + CV_TOP + CV_BOTTOM;
+        int nx = (rs_edges & EDGE_L) ? rs_x + rs_w - nw : rs_x;
+        if (outline && nx == ol_x && nw == ol_w && nh == ol_h) return;
+        if (outline) { outline = false; compose_outline(); }
+        outline = true;
+        ol_x = nx; ol_y = w->y; ol_w = nw; ol_h = nh;
+        ol_cols = (size_t)cw; ol_rows = (size_t)ch;
+        compose_outline();
+        return;
+    }
     int cols = (nw - 2 * PAD_X) / FONT_W, rows = (nh - PAD_TOP - PAD_BOTTOM) / FONT_H;
     int max_cols = (sw - 2 * PAD_X) / FONT_W, max_rows = (tb_y - w->y - PAD_TOP - PAD_BOTTOM) / FONT_H;
     if (max_cols > CONSOLE_MAX_COLS) max_cols = CONSOLE_MAX_COLS;
@@ -1066,12 +1216,13 @@ static void finish_resize(void) {
     if (!outline) return;
     outline = false;
     compose_outline();                       /* the outline goes */
-    set_geometry(i, ol_x, ol_y, ol_cols, ol_rows);
+    if (wins[i].canvas) set_canvas_size(i, ol_x, ol_y, (int)ol_cols, (int)ol_rows);
+    else set_geometry(i, ol_x, ol_y, ol_cols, ol_rows);
 }
 
 /* Which edges of window w are under px,py (within a few pixels). */
 static int edges_at(const struct window *w, int px, int py) {
-    if (w->canvas || w->maximized || py < w->y + PAD_TOP) return 0;
+    if ((w->canvas && !w->resizable) || w->maximized || py < w->y + (w->canvas ? CV_TOP : PAD_TOP)) return 0;
     int e = 0;
     if (px < w->x + 6) e |= EDGE_L;
     if (px >= w->x + w->w - 6) e |= EDGE_R;
@@ -1109,7 +1260,7 @@ static void press(int x, int y) {
         if (!inside(x, y, fx, fy, fw, fh)) continue;
         if (i != focused) focus_window(i);
         for (int k = 0; k < 3; k++) {                        /* the title-bar buttons, with a little slack */
-            if (w->canvas && k == BTN_MAX) continue;
+            if (w->canvas && !w->resizable && k == BTN_MAX) continue;
             int bx, by;
             button_pos(w, k, &bx, &by);
             if (!inside(x, y, bx - 1, by - 3, 26, 22)) continue;
@@ -1120,6 +1271,7 @@ static void press(int x, int y) {
         }
         if (w->canvas && inside(x, y, w->x + CV_SIDE, w->y + CV_TOP, w->cw, w->ch)) {   /* in its picture */
             capture = i;
+            cap_x = x; cap_y = y;
             push_event(w, WM_EV_DOWN, x - w->x - CV_SIDE, y - w->y - CV_TOP, buttons);
             return;
         }
@@ -1131,7 +1283,7 @@ static void press(int x, int y) {
         }
         if (y < w->y + PAD_TOP - 2) {                        /* the title bar */
             uint32_t now = timer_ticks();
-            if (last_title_win == i && now - last_title_tick < TIMER_HZ * 4 / 10 && !w->canvas) {   /* double-click */
+            if (last_title_win == i && now - last_title_tick < TIMER_HZ * 4 / 10 && (!w->canvas || w->resizable)) {   /* double-click */
                 last_title_win = -1;
                 toggle_maximize(i);
                 return;
@@ -1175,7 +1327,10 @@ static void handle_mouse(void) {
         else if (e.wheel) {                                  /* scroll the window under the pointer */
             for (int k = norder - 1; k >= 0; k--) {
                 struct window *w = &wins[order[k]];
-                if (!w->minimized && inside(mx, my, w->x, w->y, w->w, w->h)) { console_scroll_by(w->con, -e.wheel * 3); break; }
+                if (w->minimized || !inside(mx, my, w->x, w->y, w->w, w->h)) continue;
+                if (w->canvas) push_event(w, WM_EV_WHEEL, mx - w->x - CV_SIDE, my - w->y - CV_TOP, e.wheel);
+                else console_scroll_by(w->con, -e.wheel * 3);
+                break;
             }
         }
         bool down = (e.buttons & MOUSE_LEFT) && !(buttons & MOUSE_LEFT);
@@ -1192,6 +1347,13 @@ static void handle_mouse(void) {
     mouse_get(&mx, &my, &b);
     if (drag >= 0 && (b & MOUSE_LEFT)) move_window(drag, mx - drag_dx, my - drag_dy);
     if (rs >= 0 && (b & MOUSE_LEFT)) resize_to(mx, my);
+    /* The mouse queue only holds presses and the wheel: a program drawing
+       with a held button hears about each new place from here. */
+    if (capture >= 0 && (b & MOUSE_LEFT) && (mx != cap_x || my != cap_y)) {
+        struct window *w = &wins[capture];
+        cap_x = mx; cap_y = my;
+        push_event(w, WM_EV_MOVE, mx - w->x - CV_SIDE, my - w->y - CV_TOP, b);
+    }
     if (sb_open && (mx != sb_last_mx || my != sb_last_my)) {   /* highlight the row under the pointer */
         sb_last_mx = mx; sb_last_my = my;
         int v = mx < SB_W ? sb_row_at(my) : -1;
@@ -1310,6 +1472,7 @@ void wm_run(void) {
         handle_mouse();
         if (sb_open) { char k; while (sb_open && (k = console_take_key(sb_keys))) sb_key(k); }
         answer_open_request();
+        answer_terminal_requests();
         check_closing();
         console_take_any_change();
         for (int k = 0; k < norder; k++) update_window(order[k]);

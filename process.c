@@ -18,7 +18,9 @@
    The shell that started it waits meanwhile; Ctrl+C or the window's close
    box stops the program. A program that opens a window of its own (Ed7
    V3, see wm.c) is let go: it carries on by itself, the window's close box
-   ends it, and the desktop gives its memory back. */
+   ends it, and the desktop gives its memory back. Since V4 a program's
+   window can be resizable, and a program can start another (Files opens
+   pictures in Paint, text in a terminal's editor). */
 
 #include <stdint.h>
 #include <stddef.h>
@@ -449,6 +451,7 @@ enum {
     SYS_FILE_READ, SYS_FILE_WRITE, SYS_FILE_INFO, SYS_FILE_DELETE,   /* V2: files */
     SYS_DIR_LIST, SYS_MKDIR, SYS_RENAME,
     SYS_WIN_OPEN, SYS_WIN_SHOW, SYS_EVENT, SYS_DATE_TIME, SYS_FONT,   /* V3: windows */
+    SYS_LAUNCH, SYS_WIN_TITLE,                       /* V4: start another program; window title */
 };
 
 #define HEAP_LIMIT (USER_TOP - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
@@ -489,7 +492,19 @@ static uint64_t sys_sbrk(struct process *p, int64_t change) {
 
 static uint64_t fs_status(enum fs_result r) { return r == FS_OK ? 0 : (uint64_t)-(int64_t)r; }
 
+static uint64_t sys_files_inner(struct process *p, struct registers *r);
+
+/* A terminal program's changes are saved to the disk when its command
+   ends; a program with a window has no command ending, so its are saved
+   straight away (Ed7 V4: a picture saved in Paint is safe at once). */
 static uint64_t sys_files(struct process *p, struct registers *r) {
+    uint64_t result = sys_files_inner(p, r);
+    bool changes = r->rax != SYS_FILE_READ && r->rax != SYS_FILE_INFO && r->rax != SYS_DIR_LIST;
+    if (changes && p->windowed && (int64_t)result >= 0 && fs_has_changes()) fs_sync();
+    return result;
+}
+
+static uint64_t sys_files_inner(struct process *p, struct registers *r) {
     char path[FS_PATH_MAX], path2[FS_PATH_MAX];
     if (!get_path(p, r->rdi, path)) return BAD;
     switch (r->rax) {
@@ -551,34 +566,45 @@ static uint64_t sys_files(struct process *p, struct registers *r) {
 struct user_event { int32_t type, x, y, key; };
 struct user_time  { int32_t year, month, day, hour, minute, second, weekday; };
 
+/* (width, height, title, flags): flags 1 = the user may resize it (Ed7
+   V4; it's also made to fit the screen). Returns width << 32 | height,
+   the size it really got. */
 static uint64_t sys_win_open(struct process *p, struct registers *r) {
     char title[FS_PATH_MAX];
     if (p->window >= 0 || !get_path(p, r->rdx, title)) return BAD;
-    int id = wm_open_window((int)r->rdi, (int)r->rsi, title);
+    int id = wm_open_window((int)r->rdi, (int)r->rsi, title, r->r10 & 1);
     if (id < 0) return BAD;
     p->window = id;
     p->windowed = true;
-    return 0;
+    int cw, ch;
+    wm_window_pixels(id, &cw, &ch);
+    return (uint64_t)cw << 32 | (uint32_t)ch;
 }
 
-/* (pixels, x, y, w << 32 | h): copies that part of the program's picture
-   (or all of it, if w and h are 0) into its window. */
+/* (pixels, x, y, w << 32 | h, picture width << 32 | height): copies that
+   part of the program's picture (or all of it, if w and h are 0) into its
+   window. 1 = the window has another size now (a resize event follows). */
 static uint64_t sys_win_show(struct process *p, struct registers *r) {
-    int cw, ch;
-    uint32_t *canvas = p->window >= 0 ? wm_window_pixels(p->window, &cw, &ch) : NULL;
-    if (!canvas || !user_range(p, r->rdi, (uint64_t)cw * ch * 4)) return BAD;
-    int x = (int)r->rsi, y = (int)r->rdx, w = (int)(r->r10 >> 32), h = (int)(r->r10 & 0xFFFFFFFF);
-    if (w == 0 && h == 0) { x = 0; y = 0; w = cw; h = ch; }
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > cw) w = cw - x;
-    if (y + h > ch) h = ch - y;
-    if (w <= 0 || h <= 0) return 0;
-    const uint32_t *src = (const uint32_t *)(uintptr_t)r->rdi;
-    for (int row = y; row < y + h; row++)
-        memcpy(canvas + (size_t)row * cw + x, src + (size_t)row * cw + x, (size_t)w * 4);
-    wm_window_changed(p->window, x, y, w, h);
-    return 0;
+    int pw = (int)(r->r8 >> 32), ph = (int)(r->r8 & 0xFFFFFFFF);
+    if (p->window < 0 || pw <= 0 || ph <= 0 || pw > 8192 || ph > 8192 ||
+        !user_range(p, r->rdi, (uint64_t)pw * ph * 4)) return BAD;
+    int put = wm_window_put(p->window, (const uint32_t *)(uintptr_t)r->rdi, pw, ph,
+                            (int)r->rsi, (int)r->rdx, (int)(r->r10 >> 32), (int)(r->r10 & 0xFFFFFFFF));
+    return put < 0 ? BAD : (uint64_t)put;
+}
+
+/* (name, arguments, how): starts another program (how = 0), or opens a
+   terminal and types `name` (a shell command) into it (how = 1). */
+static uint64_t sys_launch(struct process *p, struct registers *r) {
+    char name[FS_PATH_MAX], args[FS_PATH_MAX];
+    if (!get_path(p, r->rdi, name) || !get_path(p, r->rsi, args)) return BAD;
+    if (r->rdx == 1) {
+        size_t n = strlen(name);
+        if (n + 2 > sizeof name) return BAD;
+        name[n] = '\n'; name[n + 1] = '\0';
+        return wm_request_terminal(name) ? 0 : BAD;
+    }
+    return apps_spawn(name, args) ? 0 : BAD;
 }
 
 /* (struct user_event *, wait in ms): 1 = got one, 0 = none came in time. */
@@ -593,6 +619,7 @@ static uint64_t sys_event(struct process *p, struct registers *r) {
         char k = console_take_key(console_current());
         if (k) {
             e.type = k == KEY_CLOSE ? WM_EV_CLOSE : WM_EV_KEY;
+            if (k == KEY_CLOSE) wm_close_seen(p->window);
             e.x = e.y = 0;
             e.value = (uint8_t)k;
             break;
@@ -668,6 +695,13 @@ void syscall_handler(struct registers *r) {
         case SYS_WIN_SHOW:  r->rax = sys_win_show(p, r); return;
         case SYS_EVENT:     r->rax = sys_event(p, r); return;
         case SYS_DATE_TIME: r->rax = sys_date_time(p, r); return;
+        case SYS_LAUNCH:    r->rax = sys_launch(p, r); return;
+        case SYS_WIN_TITLE: {                          /* (title, taskbar name) */
+            char title[FS_PATH_MAX], task[FS_PATH_MAX];
+            if (p->window < 0 || !get_path(p, r->rdi, title) || !get_path(p, r->rsi, task)) { r->rax = BAD; return; }
+            wm_set_title(title, task);
+            r->rax = 0; return;
+        }
         case SYS_FONT:                                 /* (buffer of 4096 bytes): the 8x16 font */
             if (!user_range(p, r->rdi, sizeof font8x16)) { r->rax = BAD; return; }
             memcpy((void *)(uintptr_t)r->rdi, font8x16, sizeof font8x16);

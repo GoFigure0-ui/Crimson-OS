@@ -7,15 +7,18 @@ enum {
     SYS_EXIT, SYS_WRITE, SYS_GETKEY, SYS_KEY_WAITING, SYS_SLEEP, SYS_UPTIME, SYS_CLEAR, SYS_COLOR,
     SYS_SBRK, SYS_FILE_READ, SYS_FILE_WRITE, SYS_FILE_INFO, SYS_FILE_DELETE, SYS_DIR_LIST, SYS_MKDIR, SYS_RENAME,
     SYS_WIN_OPEN, SYS_WIN_SHOW, SYS_EVENT, SYS_DATE_TIME, SYS_FONT,
+    SYS_LAUNCH, SYS_WIN_TITLE,
 };
 
-static long syscall4(long n, long a, long b, long c, long d) {
+static long syscall5(long n, long a, long b, long c, long d, long e) {
     long r;
-    register long r10 __asm__("r10") = d;          /* the 4th argument goes in r10 */
-    __asm__ volatile ("int $0x80" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10) : "memory");
+    register long r10 __asm__("r10") = d;          /* the 4th argument goes in r10, the 5th in r8 */
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile ("int $0x80" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8) : "memory");
     return r;
 }
-static long syscall3(long n, long a, long b, long c) { return syscall4(n, a, b, c, 0); }
+static long syscall4(long n, long a, long b, long c, long d) { return syscall5(n, a, b, c, d, 0); }
+static long syscall3(long n, long a, long b, long c) { return syscall5(n, a, b, c, 0, 0); }
 
 /* ---------- Files ---------- */
 long file_read(const char *path, long offset, void *buf, long len) { return syscall4(SYS_FILE_READ, (long)path, (long)buf, len, offset); }
@@ -57,8 +60,19 @@ static struct block *blocks;
 void *malloc(long size) {
     if (size <= 0) return 0;
     size = (size + 15) & ~15L;
-    for (struct block *b = blocks; b; b = b->next)
-        if (b->free && b->size >= size) { b->free = 0; return b + 1; }
+    for (struct block *b = blocks; b; b = b->next) {
+        if (!b->free || b->size < size) continue;
+        if (b->size >= size + (long)sizeof(struct block) + 256) {   /* much bigger: split off the rest */
+            struct block *rest = (struct block *)((char *)(b + 1) + size);
+            rest->size = b->size - size - (long)sizeof(struct block);
+            rest->free = 1;
+            rest->next = b->next;
+            b->next = rest;
+            b->size = size;
+        }
+        b->free = 0;
+        return b + 1;
+    }
     long got = syscall3(SYS_SBRK, (long)sizeof(struct block) + size, 0, 0);
     if (got == -1) return 0;
     struct block *b = (struct block *)got;
@@ -126,19 +140,41 @@ void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; co
 /* ---------- Date, windows and events ---------- */
 int date_time(struct date_time *t) { return (int)syscall3(SYS_DATE_TIME, (long)t, 0, 0); }
 
+static int open_window(int width, int height, const char *title, struct picture *pic, int flags) {
+    long r = syscall4(SYS_WIN_OPEN, width, height, (long)title, flags);
+    if (r < 0) return -1;
+    pic->width = (int)(r >> 32);
+    pic->height = (int)(r & 0xFFFFFFFF);
+    pic->pixels = malloc((long)pic->width * pic->height * 4);
+    if (!pic->pixels) exit(1);               /* (the window closes with us) */
+    fill_rect(pic, 0, 0, pic->width, pic->height, 0x000000);
+    return 0;
+}
 int window_open(int width, int height, const char *title, struct picture *pic) {
+    return open_window(width, height, title, pic, 0);
+}
+int window_open_resizable(int width, int height, const char *title, struct picture *pic) {
+    return open_window(width, height, title, pic, 1);
+}
+int window_resize(struct picture *pic, int width, int height) {
+    unsigned *p = malloc((long)width * height * 4);
+    if (!p) return -1;
+    free(pic->pixels);
+    pic->pixels = p;
     pic->width = width;
     pic->height = height;
-    pic->pixels = malloc((long)width * height * 4);
-    if (!pic->pixels) return -1;
     fill_rect(pic, 0, 0, width, height, 0x000000);
-    return (int)syscall3(SYS_WIN_OPEN, width, height, (long)title);
+    return 0;
 }
-void window_show(struct picture *pic) { syscall4(SYS_WIN_SHOW, (long)pic->pixels, 0, 0, 0); }
+static long picture_size(struct picture *pic) { return ((long)pic->width << 32) | (unsigned)pic->height; }
+void window_show(struct picture *pic) { syscall5(SYS_WIN_SHOW, (long)pic->pixels, 0, 0, 0, picture_size(pic)); }
 void window_show_part(struct picture *pic, int x, int y, int w, int h) {
     if (w <= 0 || h <= 0) return;
-    syscall4(SYS_WIN_SHOW, (long)pic->pixels, x, y, ((long)w << 32) | (unsigned)h);
+    syscall5(SYS_WIN_SHOW, (long)pic->pixels, x, y, ((long)w << 32) | (unsigned)h, picture_size(pic));
 }
+void window_title(const char *title, const char *task) { syscall3(SYS_WIN_TITLE, (long)title, (long)(task ? task : title), 0); }
+int launch(const char *program, const char *args) { return (int)syscall3(SYS_LAUNCH, (long)program, (long)(args ? args : ""), 0); }
+int open_terminal(const char *command)            { return (int)syscall3(SYS_LAUNCH, (long)command, (long)"", 1); }
 int wait_event(struct event *e, long wait_ms) { return (int)syscall3(SYS_EVENT, (long)e, wait_ms, 0); }
 
 /* ---------- Drawing ---------- */

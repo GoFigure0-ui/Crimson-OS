@@ -53,3 +53,28 @@ Once a program has a window, the terminal that started it carries on
 without it. A program that opens a window belongs in `WINDOW_APPS` in the
 Makefile: the sidebar then lists it under Apps instead of Programs, and
 starts it without a terminal. `calendar.c` is a full example.
+
+## Resizable windows, pieces and other programs (Edition 7 V4)
+
+`window_open_resizable()` opens a window the user can resize and
+maximize. It's made to fit the screen, so read the size from
+`pic.width` and `pic.height`. After each resize you get `EVENT_RESIZE`
+with the new size in `e.x`, `e.y`: call `window_resize(&pic, e.x, e.y)`
+and draw everything again. The mouse wheel comes as `EVENT_WHEEL` (`e.key`
+says how far; positive = down), and drags as `EVENT_MOUSE_MOVE` while the
+button is held. `window_title()` changes the title.
+
+`libui.c` has pieces in the MyOS look: `ui_button()`, a one-line
+`struct text_box`, and dialogs that wait for an answer:
+`ask_choice("Paint", "Save the changes?", "Save|Don't save|Cancel")`,
+`ask_text()` and `tell()`. Set `ui_picture` to your picture and
+`ui_redraw` to the function that draws your whole window first.
+
+`launch("paint", "/pictures/cat.bmp")` starts another program, and
+`open_terminal("edit /notes")` opens a terminal and types a command into
+it. Files uses both. A program with a window has its file changes saved
+to the disk straight away.
+
+`bmp.h` reads and writes BMP pictures (`bmp_encode`, `bmp_decode`). It
+saves 256-colour pictures compressed (RLE), which is usually much smaller.
+`paint.c` and `files.c` are full examples.

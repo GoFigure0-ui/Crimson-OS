@@ -44,14 +44,14 @@ myos.bin: $(OBJS) linker.ld
 # -fpie: code that finds its data relative to itself (needed so far above
 # the first 2 GiB). Programs may use floating point (MyOS saves it).
 APP_CFLAGS  = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fpie -fno-stack-protector
-APP_SOURCES = $(filter-out apps/libmyos.c,$(wildcard apps/*.c))
+APP_SOURCES = $(filter-out apps/libmyos.c apps/libui.c,$(wildcard apps/*.c))
 APP_BINS    = $(APP_SOURCES:apps/%.c=apps/build/%)
-WINDOW_APPS = calendar                 # these open a window: "apps" in the sidebar (comma-separated)
+WINDOW_APPS = calendar,files,paint                 # these open a window: "apps" in the sidebar (comma-separated)
 
-apps/build/%: apps/%.c apps/libmyos.c apps/myos.h apps/crt0.s apps/app.ld
+apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
 	mkdir -p apps/build
 	$(CC) $(APP_CFLAGS) -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
-		-o $@ apps/crt0.s $< apps/libmyos.c -lgcc
+		-o $@ apps/crt0.s $< apps/libmyos.c apps/libui.c -lgcc
 
 apps.bin: $(APP_BINS) tools/mkapps.py
 	python3 -I tools/mkapps.py $@ --window "$(strip $(WINDOW_APPS))" $(APP_BINS)
