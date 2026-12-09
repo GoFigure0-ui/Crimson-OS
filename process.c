@@ -69,6 +69,11 @@ struct process {
     bool     sandboxed;              /* may only look: no changes, no starting things */
     uint32_t granted;                /* PERM_ bits allowed for this run */
     uint64_t written;                /* bytes it has written to the disk */
+    /* V8.1: a sandboxed program sees only its own folder, /sandbox/<name>,
+       plus files the user handed it with "Allow once" (for this run). */
+    char     handed[8][FS_PATH_MAX];
+    bool     handed_change[8];       /* false: only to read */
+    int      nhanded;
 };
 
 static struct process procs[MAX_PROCS];
@@ -338,6 +343,9 @@ static struct process *current_process(void) {
     return NULL;
 }
 
+static int sandbox_next = -1;     /* the thread whose next program starts sandboxed */
+static void make_sandbox_folder(const char *name);
+
 /* Loads program `name` and starts its thread. Returns it, or NULL after
    saying why not. */
 static struct process *start_program(const char *name, const char *args, const void *file, uint32_t size) {
@@ -356,6 +364,7 @@ static struct process *start_program(const char *name, const char *args, const v
     p->window = -1;
     struct process *by = current_process();
     p->parent = by ? by->thread : -1;
+    if (sandbox_next == thread_id()) { p->sandboxed = true; sandbox_next = -1; }   /* `sandbox run` */
     {
         char what[80] = "start";
         if (by) {                                  /* "start (by files)" */
@@ -385,6 +394,7 @@ static struct process *start_program(const char *name, const char *args, const v
         return NULL;
     }
     p->thread = tid;
+    if (p->sandboxed) make_sandbox_folder(p->name);
     return p;
 }
 
@@ -560,7 +570,6 @@ static bool may_change(struct process *p, const char *path) {
     for (const char *t = "change "; *t; t++) what[n++] = *t;
     for (const char *t = abs; *t && n < sizeof what - 1; t++) what[n++] = *t;
     what[n] = '\0';
-    if (p->sandboxed) { security_log(p->name, what, false); return false; }
     int prot = security_protection(abs);
     if (prot == 0) return true;
     if (prot == 2) { security_log(p->name, what, false); return false; }   /* the kernel's own */
@@ -568,9 +577,74 @@ static bool may_change(struct process *p, const char *path) {
                         "Scripts and presets run commands by themselves, so they're protected.");
 }
 
+/* ---------- The sandbox (V8.1) ----------
+   A sandboxed program's own folder is /sandbox/<its name>: there it may do
+   anything (as long as the place isn't protected). Outside it, it can't
+   list folders at all (even names can be private), and every file it
+   wants to read or change is asked about: "Allow once" hands it that
+   file for the rest of this run; there's no "Always". */
+static void sandbox_folder(const char *name, char *out) {
+    size_t n = 0;
+    for (const char *t = "/sandbox/"; *t; t++) out[n++] = *t;
+    for (const char *t = name; *t && n < FS_PATH_MAX - 1; t++) out[n++] = *t;
+    out[n] = '\0';
+}
+
+static void make_sandbox_folder(const char *name) {
+    char dir[FS_PATH_MAX];
+    struct fs_stat st;
+    if (fs_stat("/sandbox", &st) != FS_OK) fs_mkdir("/sandbox");
+    sandbox_folder(name, dir);
+    if (fs_stat(dir, &st) != FS_OK) fs_mkdir(dir);
+}
+
+static bool inside_folder(const char *abs, const char *dir) {
+    size_t n = strlen(dir);
+    return strncmp(abs, dir, n) == 0 && (abs[n] == '\0' || abs[n] == '/');
+}
+
+/* May sandboxed program p touch `path` this way (`verb`: "read", "change"...)? */
+static bool sandbox_allows(struct process *p, const char *path, const char *verb, bool listing) {
+    char abs[FS_PATH_MAX], dir[FS_PATH_MAX], what[FS_PATH_MAX + 24];
+    if (!security_absolute(path, abs, sizeof abs)) return false;
+    sandbox_folder(p->name, dir);
+    if (inside_folder(abs, dir)) return true;
+    size_t n = 0;
+    for (const char *t = verb; *t; t++) what[n++] = *t;
+    what[n++] = ' ';
+    for (const char *t = abs; *t && n < sizeof what - 1; t++) what[n++] = *t;
+    what[n] = '\0';
+    if (listing) { security_log(p->name, what, false); return false; }   /* (sandboxed) */
+    bool change = verb[0] == 'c';                   /* "change" (else "read") */
+    for (int i = 0; i < p->nhanded; i++)            /* handed over already: reading, or changing too? */
+        if (strcmp(p->handed[i], abs) == 0 && (p->handed_change[i] || !change)) return true;
+    if (!security_ask_once(p->name, what,
+                           "It's sandboxed: it only sees its own folder unless you hand it a file.")) return false;
+    int slot = -1;
+    for (int i = 0; i < p->nhanded; i++) if (strcmp(p->handed[i], abs) == 0) slot = i;
+    if (slot < 0 && p->nhanded < 8) slot = p->nhanded++;
+    if (slot < 0) {                                 /* full: forget the oldest */
+        for (int i = 1; i < 8; i++) { memcpy(p->handed[i - 1], p->handed[i], FS_PATH_MAX); p->handed_change[i - 1] = p->handed_change[i]; }
+        slot = 7;
+    }
+    memcpy(p->handed[slot], abs, strlen(abs) + 1);
+    p->handed_change[slot] = change;                /* (allowing a change also allows reading it) */
+    return true;
+}
+
 static uint64_t sys_files_inner(struct process *p, struct registers *r) {
     char path[FS_PATH_MAX], path2[FS_PATH_MAX];
     if (!get_path(p, r->rdi, path)) return BAD;
+    if (p->sandboxed) {
+        bool listing = r->rax == SYS_DIR_LIST;
+        const char *verb = r->rax == SYS_FILE_READ || r->rax == SYS_FILE_INFO ? "read" :
+                           listing ? "look in" : "change";
+        if (!sandbox_allows(p, path[0] ? path : ".", verb, listing)) return DENIED;
+        if (r->rax == SYS_RENAME) {
+            if (!get_path(p, r->rsi, path2)) return BAD;
+            if (!sandbox_allows(p, path2, "change", false)) return DENIED;
+        }
+    }
     bool change = r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_DELETE || r->rax == SYS_MKDIR || r->rax == SYS_RENAME;
     if (change && !may_change(p, path)) return DENIED;
     if (r->rax == SYS_RENAME) {                    /* both ends of a move */
@@ -768,6 +842,7 @@ static uint64_t sys_clip_set(struct process *p, struct registers *r) {   /* (tex
 }
 
 static uint64_t sys_clip_get(struct process *p, struct registers *r) {   /* (buffer, room) -> its whole length */
+    if (p->sandboxed) { if (r->rsi) security_log(p->name, "read the clipboard (sandboxed)", false); return 0; }   /* looks empty */
     if (r->rsi > CLIP_MAX || (r->rsi && !user_range(p, r->rdi, r->rsi))) return BAD;   /* (room 0: just the length) */
     mutex_lock(&clip_lock);
     size_t n = clip_len < r->rsi ? clip_len : r->rsi;
@@ -892,23 +967,42 @@ void cmd_programs(const char *args) {
     }
     mutex_unlock(&proc_lock);
     if (!shown) kprint("No programs are running.\n");
-    else kprint("'stop <id>' ends one; 'sandbox <id>' lets it only look (no changes, nothing started).\n");
+    else kprint("'stop <id>' ends one; 'sandbox <id>' shuts it in its own folder.\n");
 }
 
 void cmd_sandbox(const char *args) {
     while (*args == ' ') args++;
+    if (strncmp(args, "run ", 4) == 0) {           /* start one already in the sandbox */
+        args += 4;
+        while (*args == ' ') args++;
+        char name[NAME_MAX];
+        size_t n = 0;
+        while (args[n] && args[n] != ' ' && n < NAME_MAX - 1) { name[n] = args[n]; n++; }
+        name[n] = '\0';
+        const char *rest = args + n;
+        while (*rest == ' ') rest++;
+        sandbox_next = thread_id();
+        if (!apps_run(name, rest)) { kprint("There's no program called '"); kprint(name); kprint("' ('apps' lists them).\n"); }
+        sandbox_next = -1;
+        return;
+    }
     bool off = strncmp(args, "off ", 4) == 0;
     if (off) args += 4;
     mutex_lock(&proc_lock);
     struct process *q = find_program(args);
     if (!q) { mutex_unlock(&proc_lock); kprint("usage: sandbox <id or name>   or   sandbox off <id or name>   ('programs' lists them)\n"); return; }
     q->sandboxed = !off;
+    q->nhanded = 0;
     char name[NAME_MAX];
     memcpy(name, q->name, NAME_MAX);
     mutex_unlock(&proc_lock);
+    if (!off) make_sandbox_folder(name);
     security_log(name, off ? "let out of the sandbox (by you)" : "put in the sandbox (by you)", true);
     kprint(name);
-    kprint(off ? " is out of the sandbox.\n" : " is in the sandbox: it can look, but not change anything or start anything.\n");
+    if (off) { kprint(" is out of the sandbox.\n"); return; }
+    kprint(" is in the sandbox: it sees only /sandbox/"); kprint(name);
+    kprint(".\nAnything else it wants to read or change, Crimson OS asks you about first.\n"
+           "(What it read before being sandboxed, it may still remember: 'sandbox run' starts one sandboxed.)\n");
 }
 
 void cmd_stop(const char *args) {

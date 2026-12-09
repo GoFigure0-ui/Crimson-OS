@@ -401,7 +401,7 @@ static const struct command commands[] = {
     { "SECURITY COMMANDS", NULL, NULL},
     { "programs", "list the running programs: memory, who started them, sandboxed or not", cmd_programs },
     { "stop",    "stop <id|name>: end a program", cmd_stop },
-    { "sandbox", "sandbox [off] <id|name>: a sandboxed program can only look, not change or start things", cmd_sandbox },
+    { "sandbox", "sandbox [off] <id|name>: shut a program in its own folder; sandbox run <program>: start one that way", cmd_sandbox },
     { "permissions", "what programs may always do; permissions forget <name|all>", cmd_permissions },
     { "security", "what programs started, and what they were allowed or refused", cmd_security },
     { "HARDWARE COMMANDS", NULL, NULL},

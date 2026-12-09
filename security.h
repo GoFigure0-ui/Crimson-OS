@@ -39,6 +39,10 @@ int security_protection(const char *abs_path);
    picked "Always allow" before, it's allowed without asking. */
 bool security_ask(const char *name, uint32_t perm, const char *what, const char *why);
 
+/* The same, but only "Allow once" or "Deny", and nothing is remembered
+   (for sandboxed programs). */
+bool security_ask_once(const char *name, const char *what, const char *why);
+
 /* Remembers something for the log. */
 void security_log(const char *name, const char *what, bool allowed);
 

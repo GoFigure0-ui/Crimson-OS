@@ -102,8 +102,11 @@ Crimson OS checks what programs ask for. A file call can now fail with
   write 256 MB to the disk before Crimson OS asks, and the disk always
   keeps 4 MB spare. A program can have at most 8 programs it started
   running at once.
-- **Sandbox:** a sandboxed program (`sandbox <name>` in the shell) can only
-  look: it can't change files, start programs or open terminals.
+- **Sandbox:** a sandboxed program (`sandbox <name>`, or started with
+  `sandbox run <program>`) sees only its own folder, `/sandbox/<name>`.
+  It can't list other folders. For any other file it wants to read or
+  change, Crimson OS asks ("Allow once" hands it that file for this run).
+  It can't read the clipboard, start programs or open terminals.
 
 `programs`, `stop`, `sandbox`, `permissions` and `security` in the shell
 show and manage all of this.

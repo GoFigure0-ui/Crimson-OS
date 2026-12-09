@@ -197,6 +197,20 @@ bool security_ask(const char *name, uint32_t perm, const char *what, const char 
     return ok;
 }
 
+bool security_ask_once(const char *name, const char *what, const char *why) {
+    char text[400];
+    size_t n = 0;
+    const char *parts[] = { name, " wants to ", what, ".", why && *why ? "\n" : "", why ? why : "" };
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
+        for (const char *p = parts[i]; *p && n < sizeof text - 1; p++) text[n++] = *p;
+    text[n] = '\0';
+    static const char *const buttons[2] = { "Allow once", "Deny" };
+    int c = wm_ask("CRIMSON OS SECURITY", text, buttons, 2, 1);
+    if (c < 0) { kprint("[Crimson OS refused: "); kprint(name); kprint(" wanted to "); kprint(what); kprint("]\n"); }
+    security_log(name, what, c == 0);
+    return c == 0;
+}
+
 static const char *perm_name(uint32_t bit) {
     switch (bit) {
         case PERM_PROTECTED: return "change /scripts and /presets";

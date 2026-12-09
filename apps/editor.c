@@ -456,8 +456,8 @@ static void set_doc(const char *p) {
 static int load_file(const char *p) {
     char msg[320], *o;
     long size = file_size(p);
-    if (size < 0 || is_folder(p)) {
-        o = put(msg, "Can't open "); o = put(o, p); o = put(o, ":\n"); put(o, is_folder(p) ? "it's a folder" : error_text(size));
+    if (size < 0 || is_folder(p)) {                  /* (is_folder only asked when the size was found) */
+        o = put(msg, "Can't open "); o = put(o, p); o = put(o, ":\n"); put(o, size < 0 ? error_text(size) : "it's a folder");
         tell("Open", msg);
         return 0;
     }
