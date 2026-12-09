@@ -15,3 +15,8 @@ qemu.log
 # macOS folder settings
 .DS_Store
 model-src/
+
+# The bootloader's build output, and the GRUB CD's folder (make iso-grub)
+boot/*.o
+boot/loader.bin
+isodir-grub/

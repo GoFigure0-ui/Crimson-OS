@@ -1,5 +1,6 @@
 CC            = x86_64-elf-gcc
 AS            = x86_64-elf-as
+# Only for `make iso-grub` (the default CD uses boot/, MyOS's own loader).
 # The i686 GRUB is fine: it boots on any PC BIOS and can load a 64-bit kernel.
 GRUB_MKRESCUE = i686-elf-grub-mkrescue
 
@@ -62,24 +63,79 @@ apps.bin: $(APP_BINS) tools/mkapps.py
 AI_MODEL = model-src/smollm2-135m.myai
 AI_KV    = model-src/ai.kv
 
-myos.iso: myos.bin grub.cfg apps.bin $(wildcard $(AI_MODEL) $(AI_KV))
-	mkdir -p isodir/boot/grub
+# ---------- The bootloader (boot/, see boot/README.md) ----------
+# MyOS's own BIOS bootloader for CDs: stage 1 (the 2 KB the BIOS loads)
+# and stage 2 (stage2.s and loader.c), linked into one plain binary,
+# boot/loader.bin. It's 16- and 32-bit code, so it uses the i686 tools.
+# (Explicit and static pattern rules, so make 3.81 doesn't use the
+# kernel's %.o rules for these.)
+LOADER_AS     = i686-elf-as
+LOADER_CC     = i686-elf-gcc
+LOADER_LD     = i686-elf-ld
+# -Os: small (the loader must stay below 64 KB); no position-independent
+# code, stack protector or unwind tables: nothing here would provide them.
+LOADER_CFLAGS = -std=gnu99 -ffreestanding -Os -Wall -Wextra -fno-pic \
+                -fno-stack-protector -fno-asynchronous-unwind-tables
+LOADER_ASM    = boot/stage1.o boot/stage2.o
+LOADER_OBJS   = $(LOADER_ASM) boot/loader.o
+
+$(LOADER_ASM): boot/%.o: boot/%.s
+	$(LOADER_AS) $< -o $@
+
+boot/loader.o: boot/loader.c
+	$(LOADER_CC) $(LOADER_CFLAGS) -c $< -o $@
+
+boot/loader.bin: $(LOADER_OBJS) boot/loader.ld
+	$(LOADER_LD) -T boot/loader.ld -o $@ $(LOADER_OBJS)
+
+# ---------- The CD ----------
+# myos.iso boots with MyOS's own loader. It holds the kernel, the programs
+# and (if built) the AI's files, under the names the loader looks for.
+# -l: full file names (up to 31 characters) in the plain ISO 9660 names
+# the loader reads, so ai.myai isn't cut to AI.MYA;
+# -b: the boot file; -no-emul-boot: start it as a program, not a floppy
+# image; -boot-load-size 4: the BIOS loads 4 x 512 bytes (stage 1);
+# -boot-info-table: write where loader.bin is into its bytes 8-63.
+myos.iso: boot/loader.bin myos.bin apps.bin $(wildcard $(AI_MODEL) $(AI_KV))
+	rm -rf isodir
+	mkdir -p isodir/boot
+	cp boot/loader.bin isodir/boot/loader.bin
 	cp myos.bin isodir/boot/myos.bin
 	cp apps.bin isodir/boot/apps.bin
-	cp grub.cfg isodir/boot/grub/grub.cfg
-	if [ -f "$(AI_MODEL)" ]; then cp "$(AI_MODEL)" isodir/boot/ai.myai; else rm -f isodir/boot/ai.myai; fi
-	if [ -f "$(AI_KV)" ]; then cp "$(AI_KV)" isodir/boot/ai.kv; else rm -f isodir/boot/ai.kv; fi
-	$(GRUB_MKRESCUE) -o myos.iso isodir
+	if [ -f "$(AI_MODEL)" ]; then cp "$(AI_MODEL)" isodir/boot/ai.myai; fi
+	if [ -f "$(AI_KV)" ]; then cp "$(AI_KV)" isodir/boot/ai.kv; fi
+	xorriso -as mkisofs -quiet -l -R -J -o $@ \
+		-b boot/loader.bin -c boot/boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table \
+		isodir
+
+# The same CD booted by GRUB instead (as up to Edition 7): `make iso-grub`.
+# MyOS works with either; grub.cfg loads the same files by the same names.
+myos-grub.iso: myos.bin grub.cfg apps.bin $(wildcard $(AI_MODEL) $(AI_KV))
+	rm -rf isodir-grub
+	mkdir -p isodir-grub/boot/grub
+	cp myos.bin isodir-grub/boot/myos.bin
+	cp apps.bin isodir-grub/boot/apps.bin
+	cp grub.cfg isodir-grub/boot/grub/grub.cfg
+	if [ -f "$(AI_MODEL)" ]; then cp "$(AI_MODEL)" isodir-grub/boot/ai.myai; fi
+	if [ -f "$(AI_KV)" ]; then cp "$(AI_KV)" isodir-grub/boot/ai.kv; fi
+	$(GRUB_MKRESCUE) -o $@ isodir-grub
+
+iso-grub: myos-grub.iso
 
 # Optional: needs "brew install qemu". Serial output appears in Terminal.
+# 512 MB, so the AI's files (about 170 MB) fit; QEMU's default is 128 MB.
 run: myos.iso
-	qemu-system-x86_64 -cdrom myos.iso -serial stdio
+	qemu-system-x86_64 -m 512 -cdrom myos.iso -serial stdio
+
+run-grub: myos-grub.iso
+	qemu-system-x86_64 -m 512 -cdrom myos-grub.iso -serial stdio
 
 # Like run, but stops instead of rebooting on a crash and logs interrupts to qemu.log.
 debug: myos.iso
-	qemu-system-x86_64 -cdrom myos.iso -serial stdio -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
+	qemu-system-x86_64 -m 512 -cdrom myos.iso -serial stdio -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
 
 clean:
 	rm -rf *.o myos.bin myos.iso isodir qemu.log apps.bin apps/build
+	rm -rf boot/*.o boot/loader.bin myos-grub.iso isodir-grub
 
-.PHONY: all run debug clean
+.PHONY: all run run-grub debug clean iso-grub

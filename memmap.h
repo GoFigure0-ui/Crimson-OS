@@ -28,4 +28,8 @@ bool memmap_module(size_t i, uint32_t *start, uint32_t *end);
    "module" line, e.g. "apps" (GRUB doesn't pass on the file's own name). */
 bool memmap_module_find(const char *name, uint32_t *start, uint32_t *end);
 
+/* The bootloader's name, as it gave it (e.g. "MyOS loader" or "GRUB 2.12"),
+   or "an unknown bootloader" if it gave none. */
+const char *memmap_loader_name(void);
+
 #endif
