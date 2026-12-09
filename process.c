@@ -3,7 +3,7 @@
    A program is an ordinary ELF file (the standard format for executables,
    produced by the cross-compiler on the Mac; see apps/). This file:
 
-     1. finds it in the apps bundle GRUB loaded from the CD (/boot/apps.bin);
+     1. finds it in the apps bundle the bootloader loaded from the CD (/boot/apps.bin);
      2. gives it page tables of its own: the kernel's (which a program can't
         touch, since they lack the "user" bit) plus 1 GiB at USER_BASE that
         only this program sees, holding its code, data and stack;

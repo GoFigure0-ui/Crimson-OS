@@ -1,7 +1,7 @@
 /* aicmds.c — the built-in AI: a small language model (SmolLM2-135M, by
    Hugging Face) that runs entirely inside MyOS, on the CPU, with no
-   network. GRUB loads two files from the CD next to the kernel
-   (grub.cfg's "module" lines): the model, and ai.kv, its pre-read
+   network. The bootloader loads two files from the CD next to the kernel
+   (boot/loader.c's list, or grub.cfg's "module" lines): the model, and ai.kv, its pre-read
    instructions (aiprompt.h). llm.c does the maths.
 
      ai <question>   ask it something; the answer appears word by word
@@ -65,12 +65,13 @@ static bool load(void) {
     if (loaded) return true;
     uint32_t start, end;
     if (!memmap_module_find("ai-model", &start, &end)) {
-        kprint("There's no AI model on this CD (MyOS was built without one).\n");
+        kprint("There's no AI model loaded: either this CD was built without one, or\n"
+               "the computer has too little memory for it (it needs about 512 MB).\n");
         return false;
     }
     const void *file = (const void *)(uintptr_t)start;
     size_t need = llm_mem_needed(file, end - start, SEQ);
-    if (!need) { kprint("The file GRUB loaded isn't a MyOS AI model.\n"); return false; }
+    if (!need) { kprint("The file the bootloader loaded isn't a MyOS AI model.\n"); return false; }
     uint32_t pages = (uint32_t)((need + PAGE_SIZE - 1) / PAGE_SIZE);
     uint32_t mem = pmm_alloc_pages(pages);
     if (!mem) {

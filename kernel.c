@@ -21,9 +21,9 @@
 #include "thread.h"
 #include "wm.h"
 
-/* magic and info_addr come from GRUB, via boot.s. */
+/* magic and info_addr come from the bootloader (MyOS's own or GRUB), via boot.s. */
 void kernel_main(uint32_t magic, uint32_t info_addr) {
-    gfx_init(magic, info_addr);  /* the graphics screen GRUB set up, if any */
+    gfx_init(magic, info_addr);  /* the graphics screen the bootloader set up, if any */
     ui_init();        /* where everything goes on it */
     console_init();
 

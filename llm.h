@@ -3,8 +3,8 @@
 
    This file and llm.c use nothing from the kernel: the same code is built
    into MyOS and, for testing, into a program on the Mac (tools/llmtest.c).
-   The caller loads the model file into memory (in MyOS, GRUB does that as
-   a boot module), hands over a block of zeroed working memory, and then
+   The caller loads the model file into memory (in MyOS, the bootloader does
+   that, as a boot module), hands over a block of zeroed working memory, and then
    feeds in tokens one by one, getting back the model's guess for the next.
 
    The model file ("MYAI" format) is made by tools/mkmodel.c. Its weights

@@ -1,7 +1,7 @@
 # How MyOS boots
 
-MyOS's CD (`myos.iso`, built by `make`) starts with MyOS's own
-bootloader, in this folder. Up to Edition 7 it started with GRUB. GRUB still works:
+Since Edition 7 V5, MyOS's CD (`myos.iso`, built by `make`) starts with
+MyOS's own bootloader, in this folder. Up to Ed7 V4.1 it started with GRUB. GRUB still works:
 `make iso-grub` builds `myos-grub.iso`, and `make run-grub` starts it. The
 kernel can't tell the difference, except in `about`, which names the loader.
 

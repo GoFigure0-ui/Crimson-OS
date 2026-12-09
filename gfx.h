@@ -1,9 +1,10 @@
-/* gfx.h — drawing on the graphics screen (the "framebuffer") GRUB sets up.
+/* gfx.h — drawing on the graphics screen (the "framebuffer") the bootloader
+   sets up.
 
    The framebuffer is a block of memory where each pixel of the screen is a
-   few bytes; writing there changes the picture. GRUB picks the screen mode
-   before MyOS starts (see the Multiboot header in boot.s and grub.cfg).
-   If GRUB left the screen in text mode instead, gfx_init() says so and
+   few bytes; writing there changes the picture. The bootloader picks the
+   screen mode before MyOS starts (see the Multiboot header in boot.s, and
+   boot/loader.c or grub.cfg). If it left the screen in text mode instead, gfx_init() says so and
    MyOS carries on in text mode, as before.
 
    Colours are given as 0xRRGGBB, like on the web. */
@@ -13,7 +14,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Reads the screen details from GRUB's Multiboot information. True if
+/* Reads the screen details from the bootloader's Multiboot information. True if
    there's a graphics screen MyOS can draw on (it's then cleared to black). */
 bool gfx_init(uint32_t magic, uint32_t info_addr);
 bool gfx_active(void);

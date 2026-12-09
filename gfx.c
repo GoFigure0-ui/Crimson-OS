@@ -1,6 +1,6 @@
 /* gfx.c — the graphics screen: finding it, and drawing rectangles and text.
 
-   GRUB tells us where the framebuffer is, how big the screen is, how many
+   The bootloader tells us where the framebuffer is, how big the screen is, how many
    bytes each row takes (the "pitch", which can be more than width x bytes
    per pixel) and how a colour is packed into a pixel. Most screens use 32
    bits per pixel (blue, green, red, unused); 24 and 16 bits work too. */
@@ -22,7 +22,8 @@ struct mb_fb_info {
     uint8_t  bpp;           /* 108 */
     uint8_t  type;          /* 109: 0 palette, 1 RGB, 2 text */
     /* The spec puts the colour layout at 110, but GRUB's own structure
-       aligns it to 112 (checked: GRUB 2 fills in 112-117). */
+       aligns it to 112 (checked: GRUB 2 fills in 112-117). MyOS's own
+       loader (boot/loader.c) puts it at 112 too. */
     uint8_t  pad[2];
     uint8_t  red_pos, red_size, green_pos, green_size, blue_pos, blue_size;
 } __attribute__((packed));

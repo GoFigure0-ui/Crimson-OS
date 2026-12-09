@@ -1,4 +1,5 @@
-/* memmap.c — reads the Multiboot information structure GRUB leaves in memory.
+/* memmap.c — reads the Multiboot information structure the bootloader
+   (MyOS's own, in boot/, or GRUB) leaves in memory.
    The part we care about is the memory map: a list of regions, each with a
    start address, a length, and a type (usable RAM, reserved by hardware, ...).
    Addresses and lengths are 64-bit, because the format supports machines
@@ -31,7 +32,7 @@ struct multiboot_mmap_entry {
 #define MB_FLAG_MEM  (1 << 0)
 #define MB_FLAG_MODS (1 << 3)
 
-/* A file GRUB loaded for us ("module" line in grub.cfg). */
+/* A file the bootloader loaded for us (a "module"). */
 struct multiboot_module {
     uint32_t start, end;     /* where it is in memory: [start, end) */
     uint32_t name;           /* address of its command line, e.g. "/boot/ai.myai" */

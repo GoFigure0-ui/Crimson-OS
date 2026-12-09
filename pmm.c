@@ -5,9 +5,9 @@
      1. Find the highest usable address, to know how many pages to track.
      2. Pick a spot for the bitmap itself in free RAM.
      3. Start with every page marked used, then mark the "Available" regions
-        from GRUB's memory map free.
+        from the bootloader's memory map free.
      4. Mark used again anything that must never be handed out: the first
-        MiB (BIOS data, VGA memory), the kernel, GRUB's boot data, and the
+        MiB (BIOS data, VGA memory), the kernel, the bootloader's boot data, and the
         bitmap itself.
 
    Only memory below 4 GiB is used: that is all boot.s maps, and physical
