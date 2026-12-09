@@ -23,6 +23,11 @@ bool apps_spawn(const char *name, const char *args);
    window of its own (an "app") or works in a terminal. */
 int  apps_count(void);
 bool apps_info(int i, char *name, bool *windowed);
+/* Ed7 V8: the shell's `programs`, `sandbox` and `stop`. */
+void cmd_programs(const char *args);
+void cmd_sandbox(const char *args);
+void cmd_stop(const char *args);
+
 /* Gives back the memory of programs that have ended. */
 void process_reap(void);
 

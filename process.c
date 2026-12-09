@@ -37,6 +37,7 @@
 #include "rtc.h"
 #include "gfx.h"
 #include "heap.h"
+#include "security.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
 
@@ -63,6 +64,11 @@ struct process {
     uint8_t  colour;                 /* the text colour when it started */
     int      window;                 /* its window on the desktop (Ed7 V3), or -1 */
     bool     windowed;               /* it opened one: the terminal stops waiting */
+    /* Ed7 V8: security */
+    int      parent;                 /* the thread of the program that started it, or -1 */
+    bool     sandboxed;              /* may only look: no changes, no starting things */
+    uint32_t granted;                /* PERM_ bits allowed for this run */
+    uint64_t written;                /* bytes it has written to the disk */
 };
 
 static struct process procs[MAX_PROCS];
@@ -348,6 +354,19 @@ static struct process *start_program(const char *name, const char *args, const v
     memcpy(p->name, name, strlen(name) + 1);
     p->colour = console_get_color();
     p->window = -1;
+    struct process *by = current_process();
+    p->parent = by ? by->thread : -1;
+    {
+        char what[80] = "start";
+        if (by) {                                  /* "start (by files)" */
+            size_t n = 5;
+            const char *t = " (started by ";
+            for (; *t; t++) what[n++] = *t;
+            for (const char *q = by->name; *q && n < sizeof what - 2; q++) what[n++] = *q;
+            what[n++] = ')'; what[n] = '\0';
+        }
+        security_log(name, what, true);
+    }
 
     const char *err = NULL;
     p->cr3 = new_address_space();
@@ -483,9 +502,35 @@ static bool get_path(const struct process *p, uint64_t va, char *out) {
 struct user_entry { char name[64]; int64_t size; int32_t is_dir; int32_t reserved; };
 struct user_info  { int64_t size; int32_t is_dir; int32_t reserved; };
 
+/* Ed7 V8 limits. A program may use MEM_LIMIT of memory before Crimson OS
+   asks the user; and it never gets the last RESERVE pages, which the
+   kernel keeps for itself (so a greedy program can't starve Crimson OS). */
+#define MEM_LIMIT   (512ull << 20)
+#define DISK_LIMIT  (256ull << 20)        /* written in one run, before asking */
+#define DISK_SPARE  (4ull << 20)          /* never fill the disk past this */
+#define MAX_CHILDREN 8
+#define DENIED ((uint64_t)-20)            /* "not allowed" (apps/libmyos.c knows it) */
+
+static uint32_t reserve_pages(void) {
+    uint32_t r = pmm_usable_pages() / 8;
+    return r > 8192 ? 8192 : r;           /* 32 MB, or an eighth of a small machine */
+}
+
 static uint64_t sys_sbrk(struct process *p, int64_t change) {
     uint64_t old = p->brk, new = old + (uint64_t)change;
     if (new < p->heap_lo || new > HEAP_LIMIT) return BAD;
+    if (new > old) {
+        uint64_t pages = (new - old + PAGE_SIZE - 1) / PAGE_SIZE;
+        if (pmm_free_page_count() < pages + reserve_pages()) {
+            security_log(p->name, "use more memory (Crimson OS keeps the last of it)", false);
+            return BAD;
+        }
+        if (new - p->heap_lo > MEM_LIMIT && !(p->granted & PERM_MEMORY)) {
+            if (!security_ask(p->name, PERM_MEMORY, "use more than 512 MB of memory",
+                              "A program using this much can slow everything down.")) return BAD;
+            p->granted |= PERM_MEMORY;
+        }
+    }
     for (uint64_t va = (old + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1); va < new; va += PAGE_SIZE)
         if (!map_page(p->cr3, va)) return BAD;     /* (pages already given stay; it's all freed at the end) */
     p->brk = new;
@@ -506,9 +551,46 @@ static uint64_t sys_files(struct process *p, struct registers *r) {
     return result;
 }
 
+/* May program p change `path` (write, delete, make, rename)? Asks the
+   user for protected places. */
+static bool may_change(struct process *p, const char *path) {
+    char abs[FS_PATH_MAX], what[FS_PATH_MAX + 16];
+    if (!security_absolute(path, abs, sizeof abs)) return false;
+    size_t n = 0;
+    for (const char *t = "change "; *t; t++) what[n++] = *t;
+    for (const char *t = abs; *t && n < sizeof what - 1; t++) what[n++] = *t;
+    what[n] = '\0';
+    if (p->sandboxed) { security_log(p->name, what, false); return false; }
+    int prot = security_protection(abs);
+    if (prot == 0) return true;
+    if (prot == 2) { security_log(p->name, what, false); return false; }   /* the kernel's own */
+    return security_ask(p->name, PERM_PROTECTED, what,
+                        "Scripts and presets run commands by themselves, so they're protected.");
+}
+
 static uint64_t sys_files_inner(struct process *p, struct registers *r) {
     char path[FS_PATH_MAX], path2[FS_PATH_MAX];
     if (!get_path(p, r->rdi, path)) return BAD;
+    bool change = r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_DELETE || r->rax == SYS_MKDIR || r->rax == SYS_RENAME;
+    if (change && !may_change(p, path)) return DENIED;
+    if (r->rax == SYS_RENAME) {                    /* both ends of a move */
+        if (!get_path(p, r->rsi, path2)) return BAD;
+        if (!may_change(p, path2)) return DENIED;
+    }
+    if (r->rax == SYS_FILE_WRITE) {                /* how much it writes */
+        struct fs_info info;
+        fs_get_info(&info);
+        if (info.persistent && info.free_bytes < r->rdx + DISK_SPARE) {
+            security_log(p->name, "fill the disk (Crimson OS keeps some room)", false);
+            return fs_status(FS_ERR_NO_SPACE);
+        }
+        if (p->written + r->rdx > DISK_LIMIT && !(p->granted & PERM_DISK)) {
+            if (!security_ask(p->name, PERM_DISK, "write more than 256 MB to the disk",
+                              "That's a lot for one program: it could be filling the disk.")) return DENIED;
+            p->granted |= PERM_DISK;
+        }
+        p->written += r->rdx;
+    }
     switch (r->rax) {
         case SYS_FILE_READ: {                      /* (path, buf, len, offset) -> bytes read */
             if (r->rdx > (16u << 20) || !user_range(p, r->rsi, r->rdx)) return BAD;
@@ -600,6 +682,21 @@ static uint64_t sys_win_show(struct process *p, struct registers *r) {
 static uint64_t sys_launch(struct process *p, struct registers *r) {
     char name[FS_PATH_MAX], args[FS_PATH_MAX];
     if (!get_path(p, r->rdi, name) || !get_path(p, r->rsi, args)) return BAD;
+    char what[FS_PATH_MAX + 48];
+    size_t n = 0;
+    const char *head = r->rdx == 1 ? "type this into a new terminal: " : "start ";
+    for (const char *t = head; *t; t++) what[n++] = *t;
+    for (const char *t = name; *t && n < sizeof what - 1; t++) what[n++] = *t;
+    what[n] = '\0';
+    if (p->sandboxed) { security_log(p->name, what, false); return DENIED; }
+    if (r->rdx == 1 && !security_ask(p->name, PERM_TERMINAL, what,
+                                     "A terminal can run any command, even ones that erase files.")) return DENIED;
+    if (r->rdx != 1) {                             /* not too many at once */
+        int children = 0;
+        for (int i = 0; i < MAX_PROCS; i++)
+            if (procs[i].used && procs[i].parent == p->thread && thread_alive(procs[i].thread)) children++;
+        if (children >= MAX_CHILDREN) { security_log(p->name, "start more than 8 programs at once", false); return DENIED; }
+    }
     if (r->rdx == 1) {
         size_t n = strlen(name);
         if (n + 2 > sizeof name) return BAD;
@@ -743,4 +840,86 @@ void syscall_handler(struct registers *r) {
             r->rax = 0; return;
         default:         r->rax = BAD; return;
     }
+}
+
+/* ---------- Seeing and managing programs (Ed7 V8) ---------- */
+static struct process *find_program(const char *arg) {
+    while (*arg == ' ') arg++;
+    if (!*arg) return NULL;
+    bool number = true;
+    uint32_t id = 0;
+    for (const char *q = arg; *q && *q != ' '; q++) { if (*q < '0' || *q > '9') number = false; else id = id * 10 + (uint32_t)(*q - '0'); }
+    for (int i = 0; i < MAX_PROCS; i++) {
+        struct process *q = &procs[i];
+        if (!q->used || q->thread < 0 || !thread_alive(q->thread)) continue;
+        if (number ? (uint32_t)q->thread == id : strcmp(q->name, arg) == 0) return q;
+    }
+    return NULL;
+}
+
+static const char *name_of_thread(int tid) {
+    for (int i = 0; i < MAX_PROCS; i++) if (procs[i].used && procs[i].thread == tid) return procs[i].name;
+    return NULL;
+}
+
+void cmd_programs(const char *args) {
+    (void)args;
+    mutex_lock(&proc_lock);
+    int shown = 0;
+    for (int i = 0; i < MAX_PROCS; i++) {
+        struct process *q = &procs[i];
+        if (!q->used || q->thread < 0 || !thread_alive(q->thread)) continue;
+        if (!shown) kprint("  ID  PROGRAM      MEMORY     STARTED BY   NOTES\n");
+        shown++;
+        char line[96];
+        size_t n = 0;
+        uint64_t kb = (q->image_hi - q->image_lo + (q->brk - q->heap_lo) + USER_STACK_SIZE) / 1024;
+        char num[24]; int k;
+        #define PAD(to) do { while (n < (to)) line[n++] = ' '; } while (0)
+        #define NUM(v) do { uint64_t _v = (v); k = 0; do { num[k++] = (char)('0' + _v % 10); _v /= 10; } while (_v); while (k) line[n++] = num[--k]; } while (0)
+        #define STR(str) do { for (const char *_s = (str); *_s && n < sizeof line - 2; _s++) line[n++] = *_s; } while (0)
+        PAD(2); NUM((uint64_t)q->thread); PAD(6); STR(q->name); PAD(19);
+        NUM(kb); STR(" KB"); PAD(30);
+        const char *by = q->parent >= 0 ? name_of_thread(q->parent) : NULL;
+        STR(by ? by : "you"); PAD(43);
+        if (q->windowed) STR("window ");
+        if (q->sandboxed) STR("SANDBOXED");
+        line[n++] = '\n'; line[n] = '\0';
+        kprint(line);
+        #undef PAD
+        #undef NUM
+        #undef STR
+    }
+    mutex_unlock(&proc_lock);
+    if (!shown) kprint("No programs are running.\n");
+    else kprint("'stop <id>' ends one; 'sandbox <id>' lets it only look (no changes, nothing started).\n");
+}
+
+void cmd_sandbox(const char *args) {
+    while (*args == ' ') args++;
+    bool off = strncmp(args, "off ", 4) == 0;
+    if (off) args += 4;
+    mutex_lock(&proc_lock);
+    struct process *q = find_program(args);
+    if (!q) { mutex_unlock(&proc_lock); kprint("usage: sandbox <id or name>   or   sandbox off <id or name>   ('programs' lists them)\n"); return; }
+    q->sandboxed = !off;
+    char name[NAME_MAX];
+    memcpy(name, q->name, NAME_MAX);
+    mutex_unlock(&proc_lock);
+    security_log(name, off ? "let out of the sandbox (by you)" : "put in the sandbox (by you)", true);
+    kprint(name);
+    kprint(off ? " is out of the sandbox.\n" : " is in the sandbox: it can look, but not change anything or start anything.\n");
+}
+
+void cmd_stop(const char *args) {
+    mutex_lock(&proc_lock);
+    struct process *q = find_program(args);
+    int tid = q ? q->thread : -1;
+    char name[NAME_MAX] = "";
+    if (q) memcpy(name, q->name, NAME_MAX);
+    mutex_unlock(&proc_lock);
+    if (tid < 0) { kprint("usage: stop <id or name>   ('programs' lists them)\n"); return; }
+    if (!thread_kill(tid)) { kprint("It couldn't be stopped.\n"); return; }
+    security_log(name, "stopped (by you)", true);
+    kprint(name); kprint(" stopped.\n");
 }

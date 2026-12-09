@@ -1,0 +1,49 @@
+/* security.h — what programs may do (Edition 7 V8).
+
+   Programs run in user mode and can only ask the kernel for things
+   (process.c). This decides which of those requests need the user's OK:
+     - changing protected places: /scripts and /presets hold commands that
+       run by themselves, so a program changing them could make Crimson OS
+       run anything later. /system is the kernel's own (it keeps the
+       permissions there) and programs can never change it;
+     - typing a command into a new terminal (any command at all);
+     - more memory than the usual limit, or writing a lot to the disk.
+   The question is asked by the kernel itself (wm_ask(), drawn by the
+   window manager on top of everything), never by a program. "Always
+   allow" is remembered per program in /system/permissions.
+
+   Everything decided, and every program started, goes into a small log
+   (`security` in the shell; the Monitor will show it). */
+#ifndef SECURITY_H
+#define SECURITY_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Things a program has to be allowed (bits). */
+#define PERM_PROTECTED 0x1      /* change /scripts or /presets */
+#define PERM_TERMINAL  0x2      /* type a command into a new terminal */
+#define PERM_MEMORY    0x4      /* more than the usual memory limit */
+#define PERM_DISK      0x8      /* write more than the usual amount */
+
+/* The place `path` means (relative to the running thread's folder), as a
+   tidy absolute path: "/a/b". False if it's too long. */
+bool security_absolute(const char *path, char *out, size_t max);
+
+/* 0 = anyone may change it, 1 = protected (ask), 2 = the kernel's alone. */
+int security_protection(const char *abs_path);
+
+/* Asks the user whether program `name` may do `what` (one line, shown in
+   the question). True = allowed. `perm` is the PERM_ bit; if the user
+   picked "Always allow" before, it's allowed without asking. */
+bool security_ask(const char *name, uint32_t perm, const char *what, const char *why);
+
+/* Remembers something for the log. */
+void security_log(const char *name, const char *what, bool allowed);
+
+/* Shell commands */
+void cmd_security(const char *args);      /* the log */
+void cmd_permissions(const char *args);   /* "always allow" decisions; forget <name|all> */
+
+#endif

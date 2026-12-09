@@ -1,0 +1,238 @@
+/* security.c — what programs may do (Edition 7 V8); see security.h. */
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "security.h"
+#include "console.h"
+#include "string.h"
+#include "fs.h"
+#include "thread.h"
+#include "timer.h"
+#include "wm.h"
+
+#define NAME_LEN 32
+
+/* ---------- Paths ---------- */
+bool security_absolute(const char *path, char *out, size_t max) {
+    char whole[FS_PATH_MAX * 2];
+    size_t n = 0;
+    if (path[0] != '/') {                          /* relative: start from the thread's folder */
+        fs_cwd(whole, FS_PATH_MAX);
+        n = strlen(whole);
+        whole[n++] = '/';
+    }
+    size_t pl = strlen(path);
+    if (n + pl + 1 > sizeof whole) return false;
+    memcpy(whole + n, path, pl + 1);
+
+    /* Tidy it: no empty parts, no ".", and ".." takes away the part before. */
+    size_t o = 0;
+    out[o++] = '/';
+    const char *p = whole;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - s);
+        if (len == 1 && s[0] == '.') continue;
+        if (len == 2 && s[0] == '.' && s[1] == '.') {
+            if (o > 1) { o--; while (o > 1 && out[o - 1] != '/') o--; }
+            continue;
+        }
+        if (o > 1) { if (o + 1 >= max) return false; out[o++] = '/'; }
+        if (o + len >= max) return false;
+        memcpy(out + o, s, len);
+        o += len;
+    }
+    if (o > 1 && out[o - 1] == '/') o--;
+    out[o] = '\0';
+    return true;
+}
+
+static char low(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+
+/* Is abs_path `top` itself, or inside it? (Capitals ignored, to be safe.) */
+static bool within(const char *abs_path, const char *top) {
+    size_t i = 0;
+    for (; top[i]; i++) if (low(abs_path[i]) != low(top[i])) return false;
+    return abs_path[i] == '\0' || abs_path[i] == '/';
+}
+
+int security_protection(const char *abs_path) {
+    if (within(abs_path, "/system")) return 2;
+    if (within(abs_path, "/scripts") || within(abs_path, "/presets")) return 1;
+    return 0;
+}
+
+/* ---------- The log ---------- */
+#define LOG_MAX 64
+static struct { uint32_t tick; char name[NAME_LEN]; char what[88]; bool allowed; } log_[LOG_MAX];
+static int log_next, log_count;
+static struct mutex log_lock = MUTEX_INIT;
+
+static void copy_cut(char *dst, size_t max, const char *src) {
+    size_t n = strlen(src);
+    if (n > max - 1) n = max - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void security_log(const char *name, const char *what, bool allowed) {
+    mutex_lock(&log_lock);
+    log_[log_next].tick = timer_ticks();
+    copy_cut(log_[log_next].name, NAME_LEN, name);
+    copy_cut(log_[log_next].what, sizeof log_[0].what, what);
+    log_[log_next].allowed = allowed;
+    log_next = (log_next + 1) % LOG_MAX;
+    if (log_count < LOG_MAX) log_count++;
+    mutex_unlock(&log_lock);
+}
+
+void cmd_security(const char *args) {
+    (void)args;
+    mutex_lock(&log_lock);
+    if (!log_count) kprint("Nothing yet: programs starting, and what they were allowed or refused, show here.\n");
+    for (int k = 0; k < log_count; k++) {
+        int i = (log_next - log_count + k + LOG_MAX) % LOG_MAX;
+        uint32_t s = log_[i].tick / TIMER_HZ;
+        kprint_dec(s / 60); kputc(':');
+        if (s % 60 < 10) kputc('0');
+        kprint_dec(s % 60);
+        kprint(log_[i].allowed ? "  ok      " : "  REFUSED ");
+        kprint(log_[i].name); kprint(": "); kprint(log_[i].what); kputc('\n');
+    }
+    mutex_unlock(&log_lock);
+    if (log_count) kprint("(times are minutes:seconds since Crimson OS started)\n");
+}
+
+/* ---------- Remembered decisions: /system/permissions ----------
+   One line per program: its name and the PERM_ bits it may always use. */
+#define PERM_FILE "/system/permissions"
+#define MAX_REMEMBERED 32
+static struct { char name[NAME_LEN]; uint32_t perms; } remembered[MAX_REMEMBERED];
+static int nremembered;
+static bool loaded;
+static struct mutex perm_lock = MUTEX_INIT;
+
+static void load_remembered(void) {
+    if (loaded) return;
+    loaded = true;
+    char text[MAX_REMEMBERED * (NAME_LEN + 8)];
+    size_t got = 0;
+    if (fs_read(PERM_FILE, 0, text, sizeof text - 1, &got) != FS_OK) return;
+    text[got] = '\0';
+    for (char *p = text; *p && nremembered < MAX_REMEMBERED; ) {
+        char *s = p;
+        while (*p && *p != ' ' && *p != '\n') p++;
+        size_t nl = (size_t)(p - s);
+        uint32_t bits = 0;
+        if (*p == ' ') { p++; while (*p >= '0' && *p <= '9') bits = bits * 10 + (uint32_t)(*p++ - '0'); }
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+        if (!nl || nl >= NAME_LEN || !bits) continue;
+        memcpy(remembered[nremembered].name, s, nl);
+        remembered[nremembered].name[nl] = '\0';
+        remembered[nremembered++].perms = bits;
+    }
+}
+
+static void save_remembered(void) {
+    char text[MAX_REMEMBERED * (NAME_LEN + 8)];
+    size_t n = 0;
+    for (int i = 0; i < nremembered; i++) {
+        if (!remembered[i].perms) continue;
+        size_t nl = strlen(remembered[i].name);
+        memcpy(text + n, remembered[i].name, nl); n += nl;
+        text[n++] = ' ';
+        char d[12]; int k = 0;
+        uint32_t v = remembered[i].perms;
+        do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+        while (k) text[n++] = d[--k];
+        text[n++] = '\n';
+    }
+    struct fs_stat st;
+    if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
+    fs_write(PERM_FILE, text, n);
+    if (fs_has_changes()) fs_sync();
+}
+
+static uint32_t *remembered_for(const char *name, bool make) {
+    for (int i = 0; i < nremembered; i++) if (strcmp(remembered[i].name, name) == 0) return &remembered[i].perms;
+    if (!make || nremembered == MAX_REMEMBERED) return NULL;
+    copy_cut(remembered[nremembered].name, NAME_LEN, name);
+    remembered[nremembered].perms = 0;
+    return &remembered[nremembered++].perms;
+}
+
+bool security_ask(const char *name, uint32_t perm, const char *what, const char *why) {
+    mutex_lock(&perm_lock);
+    load_remembered();
+    uint32_t *r = remembered_for(name, false);
+    bool always = r && (*r & perm);
+    mutex_unlock(&perm_lock);
+    if (always) { security_log(name, what, true); return true; }
+
+    /* "Paint wants to change /scripts/hi." + why */
+    char text[400];
+    size_t n = 0;
+    const char *parts[] = { name, " wants to ", what, ".", why && *why ? "\n" : "", why ? why : "" };
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
+        for (const char *p = parts[i]; *p && n < sizeof text - 1; p++) text[n++] = *p;
+    text[n] = '\0';
+    static const char *const buttons[3] = { "Allow once", "Always allow", "Deny" };
+    int c = wm_ask("CRIMSON OS SECURITY", text, buttons, 3, 2);
+    if (c < 0) {                                   /* no desktop to ask on */
+        kprint("[Crimson OS refused: "); kprint(name); kprint(" wanted to "); kprint(what); kprint("]\n");
+    }
+    bool ok = c == 0 || c == 1;
+    if (c == 1) {
+        mutex_lock(&perm_lock);
+        uint32_t *m = remembered_for(name, true);
+        if (m) { *m |= perm; save_remembered(); }
+        mutex_unlock(&perm_lock);
+    }
+    security_log(name, what, ok);
+    return ok;
+}
+
+static const char *perm_name(uint32_t bit) {
+    switch (bit) {
+        case PERM_PROTECTED: return "change /scripts and /presets";
+        case PERM_TERMINAL:  return "run commands in a terminal";
+        case PERM_MEMORY:    return "use more memory than usual";
+        case PERM_DISK:      return "write a lot to the disk";
+    }
+    return "?";
+}
+
+void cmd_permissions(const char *args) {
+    while (*args == ' ') args++;
+    mutex_lock(&perm_lock);
+    load_remembered();
+    if (strncmp(args, "forget", 6) == 0) {
+        const char *who = args + 6;
+        while (*who == ' ') who++;
+        if (!*who) { mutex_unlock(&perm_lock); kprint("usage: permissions forget <program>   or   permissions forget all\n"); return; }
+        int gone = 0;
+        for (int i = 0; i < nremembered; i++)
+            if (strcmp(who, "all") == 0 || strcmp(remembered[i].name, who) == 0) { if (remembered[i].perms) gone++; remembered[i].perms = 0; }
+        save_remembered();
+        mutex_unlock(&perm_lock);
+        kprint(gone ? "Forgotten: it will be asked again.\n" : "Nothing remembered for that.\n");
+        return;
+    }
+    int shown = 0;
+    for (int i = 0; i < nremembered; i++) {
+        if (!remembered[i].perms) continue;
+        for (uint32_t bit = 1; bit <= PERM_DISK; bit <<= 1) {
+            if (!(remembered[i].perms & bit)) continue;
+            kprint("  "); kprint(remembered[i].name); kprint(" may always "); kprint(perm_name(bit)); kputc('\n');
+            shown++;
+        }
+    }
+    mutex_unlock(&perm_lock);
+    if (!shown) kprint("No program has \"Always allow\" for anything. (Crimson OS asks first.)\n");
+    else kprint("'permissions forget <program>' (or 'all') takes that back.\n");
+}

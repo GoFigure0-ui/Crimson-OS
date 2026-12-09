@@ -86,3 +86,24 @@ saves 256-colour pictures compressed (RLE), which is usually much smaller.
 long it is). `font_8x16()` gives the 8x16 font itself, for programs that
 draw a lot of text quickly. `editor.c` uses all three: a text editor with
 mouse selection, undo, find and replace.
+
+## What programs may do (Edition 7 V8)
+
+Crimson OS checks what programs ask for. A file call can now fail with
+`-20` ("not allowed"):
+- **Protected places:** `/scripts` and `/presets` hold commands that run
+  by themselves, so changing them needs the user's OK. Crimson OS asks
+  with its own prompt, which programs can't draw or answer. `/system`
+  belongs to the kernel, and programs can never change it.
+- **Terminal:** `open_terminal()` always asks first, because a terminal can
+  run any command.
+- **Limits:** a program can use 512 MB of memory before Crimson OS asks,
+  and never gets the last 32 MB, which the kernel keeps for itself. It can
+  write 256 MB to the disk before Crimson OS asks, and the disk always
+  keeps 4 MB spare. A program can have at most 8 programs it started
+  running at once.
+- **Sandbox:** a sandboxed program (`sandbox <name>` in the shell) can only
+  look: it can't change files, start programs or open terminals.
+
+`programs`, `stop`, `sandbox`, `permissions` and `security` in the shell
+show and manage all of this.

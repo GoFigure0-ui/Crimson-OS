@@ -44,6 +44,13 @@ enum { WM_EV_NONE, WM_EV_KEY, WM_EV_DOWN, WM_EV_UP, WM_EV_MOVE, WM_EV_CLOSE, WM_
 struct wm_event { int type, x, y, value; };   /* value: the key, the mouse buttons, or the wheel */
 bool      wm_take_event(int id, struct wm_event *e);   /* a mouse event, if any */
 
+/* (Ed7 V8) The kernel's own question, drawn on top of everything: only
+   the kernel can open it, and programs can't draw over it or answer it.
+   Waits for the user and returns the button's number (0 = first), or -1
+   if there's no desktop. `def` is the button Enter picks (Esc picks the
+   last). Questions from several threads wait their turn. */
+int  wm_ask(const char *title, const char *text, const char *const *buttons, int nbuttons, int def);
+
 /* Size of the first terminal window, for the main console at boot. */
 void wm_first_window_size(size_t *cols, size_t *rows);
 

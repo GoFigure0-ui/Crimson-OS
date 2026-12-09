@@ -47,6 +47,7 @@ const char *error_text(long e) {
         "the folder isn't empty", "in use", "can't move a folder into itself",
     };
     if (e == -1) return "Crimson OS refused (a bad pointer or size)";
+    if (e == -20) return "not allowed (Crimson OS protects that, or you said no)";
     if (e < 0 && -e < (long)(sizeof text / sizeof text[0])) return text[-e];
     return "unknown error";
 }

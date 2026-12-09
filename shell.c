@@ -20,6 +20,7 @@
 #include "fs.h"
 #include "acpi.h"
 #include "editor.h"
+#include "security.h"
 #include "gfx.h"
 #include "mouse.h"
 #include "thread.h"
@@ -327,7 +328,9 @@ static void cmd_about(const char *args) {
     kprint("          crash, a full-screen text editor, a desktop with windows and a\n");
     kprint("          sidebar, programs with windows of their own (Editor, Paint,\n");
     kprint("          Files, Calendar), BMP pictures any computer can open, and a bootloader\n");
-    kprint("          of its own (GRUB works too).\n");
+    kprint("          of its own (GRUB works too). Programs are watched: protected\n");
+    kprint("          places, terminals and big appetites need your OK, and any\n");
+    kprint("          program can be sandboxed ('programs', 'security').\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
@@ -395,6 +398,12 @@ static const struct command commands[] = {
     { "AI COMMANDS", NULL, NULL},
     { "ai",      "ai <question>: ask the built-in AI (a small model; Ctrl+C stops it)", cmd_ai },
     { "do",      "do <request>: the AI picks a command, and asks before changing files or switching off", cmd_do },
+    { "SECURITY COMMANDS", NULL, NULL},
+    { "programs", "list the running programs: memory, who started them, sandboxed or not", cmd_programs },
+    { "stop",    "stop <id|name>: end a program", cmd_stop },
+    { "sandbox", "sandbox [off] <id|name>: a sandboxed program can only look, not change or start things", cmd_sandbox },
+    { "permissions", "what programs may always do; permissions forget <name|all>", cmd_permissions },
+    { "security", "what programs started, and what they were allowed or refused", cmd_security },
     { "HARDWARE COMMANDS", NULL, NULL},
     { "pci",    "list the devices on the PCI bus",   cmd_pci_list },
     { "usb",    "list USB controllers and devices",  cmd_usb_list },

@@ -129,6 +129,11 @@ static bool sb_open = false;
 #define SB_W 240
 static void draw_sidebar(void);
 
+/* The kernel's question (wm_ask), when one is showing. */
+static bool ask_open = false;
+static int  ask_x, ask_y, ask_w, ask_h;
+static void draw_ask(void);
+
 /* After the sidebar starts something, the second click of a double-click
    is ignored: it would land on the window behind and bury the new one. */
 static uint32_t swallow_until;
@@ -347,6 +352,7 @@ static void compose(int x, int y, int w, int h) {
     if (outline && overlap(x, y, w, h, ol_x, ol_y, ol_w, ol_h)) draw_outline();
     if (overlap(x, y, w, h, 0, tb_y, sw, TB_H)) draw_taskbar();
     if (sb_open && overlap(x, y, w, h, 0, 0, SB_W, tb_y)) draw_sidebar();
+    if (ask_open && overlap(x, y, w, h, ask_x, ask_y, ask_w, ask_h)) draw_ask();
     gfx_clip_off();
     mark(x, y, w, h);
 }
@@ -370,6 +376,7 @@ static bool covered(int i, int x, int y, int w, int h) {
         if (overlap(x, y, w, h, fx, fy, fw, fh)) return true;
     }
     if (sb_open && overlap(x, y, w, h, 0, 0, SB_W, tb_y)) return true;
+    if (ask_open && overlap(x, y, w, h, ask_x, ask_y, ask_w, ask_h)) return true;
     if (outline && overlap(x, y, w, h, ol_x, ol_y, ol_w, ol_h)) return true;
     return y + h > tb_y;                                   /* behind the taskbar */
 }
@@ -1154,6 +1161,140 @@ static void sb_scroll_by(int rows) {
     compose_sidebar();
 }
 
+/* ---------- The kernel's question (Ed7 V8) ----------
+   A program's thread asks (through security.c) and waits; the desktop
+   thread shows the question and gives the answer back. */
+#define ASK_TEXT 400
+static struct {
+    volatile int state;              /* 0 idle, 1 asked, 2 answered */
+    char title[40], text[ASK_TEXT];
+    char buttons[3][16];
+    int  n, def, chosen, answer;
+} ask;
+static struct mutex ask_lock = MUTEX_INIT;
+static struct console *ask_keys;
+static int desktop_tid = -1;
+
+static int ask_lines(int *widest) {
+    int lines = 1, cur = 0;
+    *widest = 0;
+    for (const char *p = ask.text; *p; p++) {
+        if (*p == '\n') { lines++; cur = 0; continue; }
+        if (++cur > *widest) *widest = cur;
+    }
+    return lines;
+}
+
+static void ask_button_box(int k, int *bx, int *by, int *bw) {
+    *bw = 0;
+    int total = 0;
+    for (int i = 0; i < ask.n; i++) total += (int)strlen(ask.buttons[i]) * FONT_W + 24 + 8;
+    int x = ask_x + ask_w - 16 - total + 8;
+    for (int i = 0; i < k; i++) x += (int)strlen(ask.buttons[i]) * FONT_W + 24 + 8;
+    *bx = x; *by = ask_y + ask_h - 16 - 24; *bw = (int)strlen(ask.buttons[k]) * FONT_W + 24;
+}
+
+static void draw_ask(void) {
+    gfx_fill(ask_x, ask_y, ask_w, ask_h, C_BG);
+    gfx_frame(ask_x, ask_y, ask_w, ask_h, 3, C_RED);           /* red, thicker than any window's */
+    int tw = (int)strlen(ask.title) * FONT_W + 16;
+    gfx_fill(ask_x + 12, ask_y - 8, tw, 16, C_RED);
+    gfx_text(ask_x + 20, ask_y - 8, ask.title, C_BG, C_RED, 0);
+    char line[96];
+    int y = ask_y + 18, n = 0;
+    for (const char *p = ask.text; ; p++) {
+        if (*p == '\n' || !*p || n == (int)sizeof line - 1) {
+            line[n] = '\0';
+            gfx_text(ask_x + 18, y, line, y == ask_y + 18 ? C_WHITE : C_FG, C_BG, 0);
+            y += FONT_H + 2; n = 0;
+            if (!*p) break;
+            if (*p != '\n') line[n++] = *p;
+        } else line[n++] = *p;
+    }
+    for (int k = 0; k < ask.n; k++) {
+        int bx, by, bw;
+        ask_button_box(k, &bx, &by, &bw);
+        bool on = k == ask.chosen;
+        gfx_fill(bx, by, bw, 24, on ? C_RED : C_BG);
+        if (!on) gfx_frame(bx, by, bw, 24, 1, C_FG);
+        gfx_text(bx + 12, by + 4, ask.buttons[k], on ? C_BG : C_FG, on ? C_RED : C_BG, 0);
+    }
+}
+
+static void show_ask(void) {
+    int widest, lines = ask_lines(&widest);
+    int bw = 0;
+    for (int i = 0; i < ask.n; i++) bw += (int)strlen(ask.buttons[i]) * FONT_W + 32;
+    ask_w = widest * FONT_W + 36;
+    if (ask_w < bw + 32) ask_w = bw + 32;
+    if (ask_w < 420) ask_w = 420;
+    if (ask_w > sw - 40) ask_w = sw - 40;
+    ask_h = 18 + lines * (FONT_H + 2) + 18 + 24 + 16;
+    ask_x = (sw - ask_w) / 2;
+    ask_y = (tb_y - ask_h) / 2;
+    if (sb_open) show_sidebar(false);
+    ask_open = true;
+    console_set_focus(ask_keys);
+    while (console_take_key(ask_keys)) { }
+    compose(ask_x, ask_y - 8, ask_w, ask_h + 8);
+}
+
+static void answer_ask(int k) {
+    ask_open = false;
+    compose(ask_x, ask_y - 8, ask_w, ask_h + 8);
+    console_set_focus(focused >= 0 ? wins[focused].con : NULL);
+    ask.answer = k;
+    ask.state = 2;
+    thread_wake(&ask);
+}
+
+static bool ask_press(int x, int y) {
+    for (int k = 0; k < ask.n; k++) {
+        int bx, by, bw;
+        ask_button_box(k, &bx, &by, &bw);
+        if (inside(x, y, bx, by, bw, 24)) { answer_ask(k); return true; }
+    }
+    return false;
+}
+
+static void ask_key(char k) {
+    if (k == KEY_ESC) { answer_ask(ask.n - 1); return; }
+    if (k == '\n' || k == '\r') { answer_ask(ask.chosen); return; }
+    if (k == KEY_LEFT) ask.chosen = (ask.chosen + ask.n - 1) % ask.n;
+    else if (k == KEY_RIGHT || k == '\t') ask.chosen = (ask.chosen + 1) % ask.n;
+    else return;
+    compose(ask_x, ask_y, ask_w, ask_h);
+}
+
+int wm_ask(const char *title, const char *text, const char *const *buttons, int nbuttons, int def) {
+    if (!running || nbuttons < 1 || nbuttons > 3 || thread_id() == desktop_tid) return -1;   /* (the desktop can't wait for itself) */
+    mutex_lock(&ask_lock);
+    size_t k;
+    for (k = 0; title[k] && k < sizeof ask.title - 1; k++) ask.title[k] = title[k];
+    ask.title[k] = '\0';
+    for (k = 0; text[k] && k < sizeof ask.text - 1; k++) ask.text[k] = text[k];
+    ask.text[k] = '\0';
+    for (int i = 0; i < nbuttons; i++) {
+        for (k = 0; buttons[i][k] && k < sizeof ask.buttons[0] - 1; k++) ask.buttons[i][k] = buttons[i][k];
+        ask.buttons[i][k] = '\0';
+    }
+    ask.n = nbuttons;
+    ask.def = ask.chosen = def;
+    ask.state = 1;
+    pending = true;
+    thread_wake(&wake_obj);
+    for (;;) {
+        uint64_t f = irq_save();
+        if (ask.state == 2) { irq_restore(f); break; }
+        thread_wait(&ask, TIMER_HZ);
+        irq_restore(f);
+    }
+    int answer = ask.answer;
+    ask.state = 0;
+    mutex_unlock(&ask_lock);
+    return answer;
+}
+
 /* ---------- Resizing ---------- */
 /* Redraws the strips where the outline is (with it, or without it once
    `outline` is false). */
@@ -1232,7 +1373,9 @@ static int edges_at(const struct window *w, int px, int py) {
     return e;
 }
 
+static bool ask_press(int x, int y);
 static void press(int x, int y) {
+    if (ask_open) { ask_press(x, y); return; }        /* nothing else until it's answered */
     if ((int32_t)(timer_ticks() - swallow_until) < 0 &&
         x > swallow_x - 10 && x < swallow_x + 10 && y > swallow_y - 10 && y < swallow_y + 10) return;
     if (sb_open) {
@@ -1241,7 +1384,7 @@ static void press(int x, int y) {
         if (inside(x, y, 12, tb_y, MENU_W, TB_H)) return;   /* the button closes it */
     }
     if (y >= tb_y) {                                         /* the taskbar */
-        if (inside(x, y, 12, tb_y, MENU_W, TB_H)) { show_sidebar(true); return; }
+        if (inside(x, y, 12, tb_y, MENU_W, TB_H)) { show_sidebar(true); return; }   /* (not while asking: see press()) */
         for (int i = 0; i < MAX_WINDOWS; i++) {
             int bx, bw;
             if (!wins[i].used || !task_button(i, &bx, &bw) || x < bx || x >= bx + bw) continue;
@@ -1442,7 +1585,8 @@ bool wm_start(void) {
     sh = (int)gfx_height();
     tb_y = sh - TB_H;
     sb_keys = console_create(MIN_COLS, MIN_ROWS);
-    if (!sb_keys) return false;
+    ask_keys = console_create(MIN_COLS, MIN_ROWS);
+    if (!sb_keys || !ask_keys) return false;
 
     /* The first terminal shows the main console (with the boot messages)
        and gets its own shell thread, like every other terminal. */
@@ -1463,6 +1607,7 @@ bool wm_start(void) {
 void wm_run(void) {
     thread_set_console(NULL);
     thread_set_name("desktop");
+    desktop_tid = thread_id();
     uint32_t last_clock = timer_ticks();
     for (;;) {
         uint64_t f = irq_save();
@@ -1471,6 +1616,8 @@ void wm_run(void) {
         irq_restore(f);
 
         handle_mouse();
+        if (ask.state == 1 && !ask_open) show_ask();
+        if (ask_open) { char k; while (ask_open && (k = console_take_key(ask_keys))) ask_key(k); }
         if (sb_open) { char k; while (sb_open && (k = console_take_key(sb_keys))) sb_key(k); }
         answer_open_request();
         answer_terminal_requests();
