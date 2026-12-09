@@ -316,7 +316,10 @@ void shell_power_off(void) { cmd_shutdown("now"); }
 
 static void cmd_about(const char *args) {
     (void)args;
-    kprint("MyOS Edition 7: a hobby kernel. 64-bit x86 (x86-64), booted by GRUB, runs programs in user mode.\n");
+    kprint("MyOS Edition 7: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
+    kprint("Booted by ");
+    kprint(memmap_loader_name());
+    kprint(".\n");
     kprint("Features: long mode + paging, GDT, IDT, PIC, timer, PS/2 and USB keyboards,\n");
     kprint("          graphics (or VGA text) + serial console, PS/2 and USB mice,\n");
     kprint("          threads (multitasking), heap, PCI, and MyFS 2: files and folders on\n");
@@ -359,7 +362,7 @@ static const struct command commands[] = {
     { "shutdown", "shutdown now: save files and switch off", cmd_shutdown },
     { "Tuff?", "states whether the OS is tuff", cmd_teller},
     { "DATA COMMANDS", NULL, NULL,},
-    { "mem",    "show the memory map from GRUB",     cmd_mem    },
+    { "mem",    "show the memory map from the bootloader", cmd_mem },
     { "list",   "list [folder]: show the files and folders here", cmd_fs_list},
     { "read",   "read <file>: print a file out", cmd_fs_show},
     { "edit",   "edit <file>: open the text editor (Ctrl+S save, Ctrl+Q quit)", cmd_edit},

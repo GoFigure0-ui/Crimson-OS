@@ -26,8 +26,8 @@ _start:
 
 /* The boot information table (filled in by xorriso, see above). */
     .org 8
-bi_pvd_lba:     .long 0          /* where the CD's volume descriptor is (unused) */
-.global bi_file_lba, bi_file_len
+.global bi_pvd_lba, bi_file_lba, bi_file_len
+bi_pvd_lba:     .long 0          /* the CD's primary volume descriptor (stage 2 reads it) */
 bi_file_lba:    .long 0          /* first CD sector (2 KB each) of loader.bin */
 bi_file_len:    .long 0          /* its length in bytes */
 bi_checksum:    .long 0          /* (unused) */

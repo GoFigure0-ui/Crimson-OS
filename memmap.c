@@ -44,9 +44,28 @@ extern char kernel_start[], kernel_end[];
 
 static const struct multiboot_info *info = 0;
 
+/* Multiboot flag bit 9: boot_loader_name, at offset 64 (past the fields
+   declared in struct multiboot_info above). The string may be in memory
+   the page allocator later hands out (GRUB doesn't say where it puts it),
+   so we keep a copy. */
+#define MB_FLAG_LOADER_NAME (1 << 9)
+static char loader_name[40] = "an unknown bootloader";
+
+static void save_loader_name(void) {
+    if (!(info->flags & MB_FLAG_LOADER_NAME)) return;
+    const char *s = (const char *)(uintptr_t)*(const uint32_t *)((const uint8_t *)info + 64);
+    if (!s || !*s) return;
+    size_t i = 0;
+    for (; s[i] && i < sizeof loader_name - 1; i++) loader_name[i] = s[i];
+    loader_name[i] = '\0';
+}
+
+const char *memmap_loader_name(void) { return loader_name; }
+
 bool memmap_init(uint32_t magic, uint32_t info_addr) {
     if (magic != MULTIBOOT_BOOTLOADER_MAGIC) return false;
     info = (const struct multiboot_info *)(uintptr_t)info_addr;
+    save_loader_name();
     return (info->flags & MB_FLAG_MMAP) != 0;
 }
 

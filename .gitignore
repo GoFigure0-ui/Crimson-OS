@@ -16,7 +16,7 @@ qemu.log
 .DS_Store
 model-src/
 
-# MyOS's own bootloader (make loader-iso)
+# The bootloader's build output, and the GRUB CD's folder (make iso-grub)
 boot/*.o
 boot/loader.bin
-loaderdir/
+isodir-grub/
