@@ -79,7 +79,40 @@ run: myos.iso
 debug: myos.iso
 	qemu-system-x86_64 -cdrom myos.iso -serial stdio -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
 
+# ---------- MyOS's own bootloader (in progress; GRUB still builds myos.iso) ----------
+# boot/ holds a BIOS bootloader for CDs: stage 1 (the 2 KB the BIOS loads)
+# and stage 2, linked into one plain binary, boot/loader.bin. It's 16- and
+# 32-bit code, so it uses the i686 tools. `make loader-iso` builds a CD that
+# boots it; `make run-loader` starts that CD in QEMU.
+# (A static pattern rule, so make 3.81 doesn't use the kernel's %.o: %.s.)
+LOADER_AS   = i686-elf-as
+LOADER_LD   = i686-elf-ld
+LOADER_OBJS = boot/stage1.o boot/stage2.o
+
+$(LOADER_OBJS): boot/%.o: boot/%.s
+	$(LOADER_AS) $< -o $@
+
+boot/loader.bin: $(LOADER_OBJS) boot/loader.ld
+	$(LOADER_LD) -T boot/loader.ld -o $@ $(LOADER_OBJS)
+
+# -b: the boot file; -no-emul-boot: start it as a program, not a floppy
+# image; -boot-load-size 4: the BIOS loads 4 x 512 bytes (stage 1);
+# -boot-info-table: write where loader.bin is into its bytes 8-63.
+myos-loader.iso: boot/loader.bin
+	rm -rf loaderdir
+	mkdir -p loaderdir/boot
+	cp boot/loader.bin loaderdir/boot/loader.bin
+	xorriso -as mkisofs -quiet -R -J -o $@ \
+		-b boot/loader.bin -c boot/boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table \
+		loaderdir
+
+loader-iso: myos-loader.iso
+
+run-loader: myos-loader.iso
+	qemu-system-x86_64 -cdrom myos-loader.iso -serial stdio
+
 clean:
 	rm -rf *.o myos.bin myos.iso isodir qemu.log apps.bin apps/build
+	rm -rf boot/*.o boot/loader.bin loaderdir myos-loader.iso
 
-.PHONY: all run debug clean
+.PHONY: all run debug clean loader-iso run-loader
