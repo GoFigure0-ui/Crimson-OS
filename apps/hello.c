@@ -4,7 +4,7 @@
 int main(int argc, char **argv) {
     set_color(10);
     print("Hello from a program!\n");
-    set_color(7);
+    set_color(0);
     print("I'm running in user mode, in memory of my own.\n");
     if (argc > 1) {
         print("You gave me ");

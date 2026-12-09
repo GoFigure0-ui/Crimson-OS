@@ -11,7 +11,7 @@ static void walk(const char *path, int depth) {
         for (int i = 0; i < depth; i++) print("|   ");
         print("|-- ");
         if (e.is_dir) {
-            set_color(11); print(e.name); print("/"); set_color(7); print("\n");
+            set_color(11); print(e.name); print("/"); set_color(0); print("\n");
             folders++;
             /* The path of the folder inside: path + "/" + name. */
             int pl = str_len(path), nl = str_len(e.name);

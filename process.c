@@ -52,6 +52,7 @@ struct process {
     uint64_t heap_lo, brk;           /* its heap: [heap_lo, brk), grown with SYS_SBRK */
     int      exit_code;
     bool     crashed;
+    uint8_t  colour;                 /* the text colour when it started */
 };
 
 static struct process procs[MAX_PROCS];
@@ -318,6 +319,7 @@ bool apps_run(const char *name, const char *args) {
     p->thread = -1;
     mutex_unlock(&proc_lock);
     memcpy(p->name, name, strlen(name) + 1);
+    p->colour = console_get_color();
 
     const char *err = NULL;
     p->cr3 = new_address_space();
@@ -353,6 +355,7 @@ bool apps_run(const char *name, const char *args) {
     else if (!p->crashed && p->exit_code != 0) {
         kprint("["); kprint(name); kprint(" ended with code "); kprint_dec((uint32_t)p->exit_code); kprint("]\n");
     }
+    console_set_color(p->colour);    /* whatever it changed, put it back */
     reap();
     if (closing) console_push_key(console_current(), KEY_CLOSE);
     return true;
@@ -529,7 +532,9 @@ void syscall_handler(struct registers *r) {
         }
         case SYS_UPTIME: r->rax = (uint64_t)timer_ticks() * (1000 / TIMER_HZ); return;
         case SYS_CLEAR:  console_clear(); r->rax = 0; return;
-        case SYS_COLOR:  console_set_color((uint8_t)(r->rdi & 0xFF)); r->rax = 0; return;
+        case SYS_COLOR:  /* 0 = back to the colour it started with */
+            console_set_color(r->rdi == 0 ? p->colour : (uint8_t)(r->rdi & 0xFF));
+            r->rax = 0; return;
         case SYS_SBRK:   r->rax = sys_sbrk(p, (int64_t)r->rdi); return;
         case SYS_FILE_READ: case SYS_FILE_WRITE: case SYS_FILE_INFO: case SYS_FILE_DELETE:
         case SYS_DIR_LIST: case SYS_MKDIR: case SYS_RENAME:

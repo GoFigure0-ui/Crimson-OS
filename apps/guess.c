@@ -40,7 +40,7 @@ int main(void) {
             print(". You got it in ");
             print_num(tries);
             print(tries == 1 ? " try.\n" : " tries.\n");
-            set_color(7);
+            set_color(0);
             if (!best || tries < best) {
                 long e = save_best(tries);
                 if (e < 0) { print("(Couldn't save the score: "); print(error_text(e)); print(".)\n"); }

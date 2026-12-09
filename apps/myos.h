@@ -8,7 +8,7 @@ void print(const char *s);
 void print_char(char c);
 void print_num(long n);
 void clear_screen(void);
-void set_color(int colour);          /* 1-15, like the 'color' command */
+void set_color(int colour);          /* 1-15, like the 'color' command; 0 = back to normal */
 
 /* Keys */
 int  getkey(void);                   /* waits for a key */
