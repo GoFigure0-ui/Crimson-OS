@@ -1,11 +1,11 @@
-/* boot/loader.c — stage 2 of MyOS's bootloader, the part written in C.
+/* boot/loader.c — stage 2 of Crimson OS's bootloader, the part written in C.
 
    stage2.s switches to 32-bit protected mode and calls loader_main(). From
-   here we do what GRUB used to do for MyOS:
+   here we do what GRUB used to do for Crimson OS:
      1. switch on the A20 line, so memory above 1 MiB really is memory,
      2. ask the BIOS for the memory map,
      3. find /boot/myos.bin on the CD and copy the kernel to 1 MiB,
-     4. load the files MyOS looks up by name ("modules"): the programs,
+     4. load the files Crimson OS looks up by name ("modules"): the programs,
         and the AI's model and instructions if the CD has them,
      5. fill in a Multiboot information structure and jump to the kernel.
    (The graphics screen comes in milestone 4.)
@@ -34,8 +34,8 @@ extern uint8_t  boot_drive;      /* the CD drive's BIOS number */
 extern uint32_t bi_pvd_lba;      /* where the CD's volume descriptor is */
 
 /* ---------- Memory the loader uses ----------
-   All below 1 MiB, which MyOS keeps to itself (pmm.c), so anything left
-   here, like the Multiboot information, is safe once MyOS is running.
+   All below 1 MiB, which Crimson OS keeps to itself (pmm.c), so anything left
+   here, like the Multiboot information, is safe once Crimson OS is running.
    The BIOS can only reach these with a real-mode segment:offset address. */
 #define MB_INFO_ADDR   0x10000   /* the Multiboot information (116 bytes) */
 #define MB_MMAP_ADDR   0x10100   /* its memory map */
@@ -82,7 +82,7 @@ static inline uint8_t inb(uint16_t port) {
 /* ---------- Text output ---------- */
 
 /* False once the screen is in graphics mode: from then on, text only goes
-   to the serial port (the BIOS's text would scribble on MyOS's screen). */
+   to the serial port (the BIOS's text would scribble on Crimson OS's screen). */
 static bool screen_is_text = true;
 
 static void putc(char c) {
@@ -115,7 +115,7 @@ static void print_hex(uint32_t n) {
 }
 
 static void __attribute__((noreturn)) fail(const char *why) {
-    print("\nCan't start MyOS: ");
+    print("\nCan't start Crimson OS: ");
     print(why);
     print("\n");
     for (;;) __asm__ volatile ("cli; hlt");
@@ -383,7 +383,7 @@ static bool iso_find(const char *path, struct iso_file *out) {
 /* ---------- 4. The kernel ----------
    myos.bin is a 64-bit ELF file. Its "program headers" say which parts of
    the file go where in memory; anything past a part's file size (.bss) is
-   zeroed. MyOS also has a Multiboot header near the start, which is how we
+   zeroed. Crimson OS also has a Multiboot header near the start, which is how we
    check that this really is a kernel we can start. */
 
 struct elf64_header {
@@ -478,15 +478,15 @@ static uint32_t load_kernel(const struct iso_file *f, const struct mb_mmap_entry
 }
 
 /* ---------- 5. Modules ----------
-   The files MyOS finds by name (memmap_module_find): the same three that
+   The files Crimson OS finds by name (memmap_module_find): the same three that
    grub.cfg loads. Each goes on the next 4 KB boundary after the kernel (or
    the module before), in usable RAM below 4 GiB. Where a file doesn't fit,
    a required one stops the boot; an optional one is left out with a note,
-   and MyOS says the feature is missing (GRUB stopped with "out of memory"). */
+   and Crimson OS says the feature is missing (GRUB stopped with "out of memory"). */
 
 struct module_file {
     const char *path;            /* on the CD */
-    const char *name;            /* what MyOS looks it up by */
+    const char *name;            /* what Crimson OS looks it up by */
     bool required;
     const char *needs;           /* only loaded if this one was (or NULL) */
 };
@@ -606,7 +606,7 @@ static uint32_t load_modules(const struct mb_mmap_entry *map, uint32_t map_n, ui
    and switches to one. We want a "linear framebuffer" mode: the whole
    screen as one block of memory, which is what gfx.c draws into. We try
    the kernel's request (boot.s: 1280 x 720 x 32) first, then the same list
-   grub.cfg tries, then the best mode on offer. With none, MyOS stays in
+   grub.cfg tries, then the best mode on offer. With none, Crimson OS stays in
    text mode. This happens last, so the loader's messages stay readable. */
 
 struct vbe_info {                /* VBE function 00h */
@@ -667,7 +667,7 @@ static bool vbe_mode_details(uint16_t mode, struct vbe_mode_info *out) {
     return true;
 }
 
-/* A mode MyOS can use: supported, graphics, with a linear framebuffer, in
+/* A mode Crimson OS can use: supported, graphics, with a linear framebuffer, in
    RGB with 15, 16, 24 or 32 bits per pixel (what gfx.c handles). */
 static bool vbe_mode_usable(const struct vbe_mode_info *m) {
     if ((m->attributes & 0x91) != 0x91) return false;
@@ -727,7 +727,7 @@ static bool vbe_try(uint32_t width, uint32_t height, uint32_t bpp, struct screen
 }
 
 /* "auto": the deepest colour, then the most pixels, up to 1920 x 1200
-   (bigger screens make MyOS's drawing slow under emulation). */
+   (bigger screens make Crimson OS's drawing slow under emulation). */
 static bool vbe_try_best(struct screen *s) {
     struct vbe_mode_info m;
     uint32_t best_w = 0, best_h = 0, best_bpp = 0;
@@ -887,9 +887,9 @@ void loader_main(void) {
     uint32_t kernel_end;
     uint32_t entry = load_kernel(&kernel, map, map_n, &kernel_end);
 
-    /* The names live below 1 MiB (MB_NAME_ADDR), which MyOS never hands
+    /* The names live below 1 MiB (MB_NAME_ADDR), which Crimson OS never hands
        out: it compares the module names each time a program starts. */
-    static const char name[] = "MyOS loader";
+    static const char name[] = "Crimson OS loader";
     char *strings = (char *)MB_NAME_ADDR;
     memcpy(strings, name, sizeof name);
     print("Files:\n");
@@ -926,7 +926,7 @@ void loader_main(void) {
         mbi->flags |= MB_FLAG_VBE | MB_FLAG_FB;
     }
 
-    print("Starting MyOS at ");
+    print("Starting Crimson OS at ");
     print_hex(entry);
     print(".\n\n");
     start_kernel(entry, MB_INFO_ADDR);

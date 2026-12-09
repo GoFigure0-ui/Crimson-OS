@@ -1,7 +1,7 @@
-# How MyOS boots
+# How Crimson OS boots
 
-Since Edition 7 V5, MyOS's CD (`myos.iso`, built by `make`) starts with
-MyOS's own bootloader, in this folder. Up to Ed7 V4.1 it started with GRUB. GRUB still works:
+Since Edition 7 V5, Crimson OS's CD (`myos.iso`, built by `make`) starts with
+Crimson OS's own bootloader, in this folder. Up to Ed7 V4.1 it started with GRUB. GRUB still works:
 `make iso-grub` builds `myos-grub.iso`, and `make run-grub` starts it. The
 kernel can't tell the difference, except in `about`, which names the loader.
 
@@ -30,16 +30,16 @@ doesn't do UEFI-only machines, or USB sticks.
    - asks the BIOS for the **memory map** (E820);
    - finds `/boot/myos.bin` by reading the CD's folders (ISO 9660) and
      copies the kernel's parts to where its ELF headers say (1 MiB);
-   - loads the **files MyOS looks up by name**, each on a 4 KB boundary
+   - loads the **files Crimson OS looks up by name**, each on a 4 KB boundary
      after the kernel, with a percentage while it goes:
 
-     | File on the CD   | Name MyOS knows it by | Needed?                    |
+     | File on the CD   | Name Crimson OS knows it by | Needed?                    |
      |------------------|-----------------------|----------------------------|
      | `/boot/apps.bin` | `apps`                | yes                        |
      | `/boot/ai.myai`  | `ai-model`            | no                         |
      | `/boot/ai.kv`    | `ai-kv`               | no, and only with the model |
 
-     If an optional file doesn't fit in memory, it's left out and MyOS
+     If an optional file doesn't fit in memory, it's left out and Crimson OS
      runs without the AI. (GRUB stopped with "out of memory" instead.)
    - picks a **graphics screen** through the graphics card's BIOS (VBE):
      the size the kernel asks for in its Multiboot header (1280 x 720,
@@ -51,7 +51,7 @@ doesn't do UEFI-only machines, or USB sticks.
 
 Messages go to the screen and to the serial port (COM1). Once the screen is
 in graphics mode, only the serial port shows them. If something goes
-wrong, the loader says what and stops, e.g. `Can't start MyOS: /boot/myos.bin
+wrong, the loader says what and stops, e.g. `Can't start Crimson OS: /boot/myos.bin
 isn't on the CD`.
 
 ## Where things are in memory
@@ -70,8 +70,8 @@ isn't on the CD`.
 | `0x100000` (1 MiB)  | the kernel, then the files                           |
 
 Everything the kernel is handed (apart from the files themselves) is below
-1 MiB, which MyOS never gives out (`pmm.c`), so it can't be overwritten
-later. That matters for the files' names: MyOS compares them every time a
+1 MiB, which Crimson OS never gives out (`pmm.c`), so it can't be overwritten
+later. That matters for the files' names: Crimson OS compares them every time a
 program starts.
 
 ## Two things that differ from the Multiboot specification
@@ -87,7 +87,7 @@ program starts.
 ## Building and trying it
 
 ```
-make            # myos.iso, booted by MyOS's loader
+make            # myos.iso, booted by Crimson OS's loader
 make run        # start it in QEMU (512 MB, so the AI fits)
 make iso-grub   # myos-grub.iso, booted by GRUB
 make run-grub

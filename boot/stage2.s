@@ -1,4 +1,4 @@
-/* boot/stage2.s — the assembly half of stage 2 of MyOS's bootloader.
+/* boot/stage2.s — the assembly half of stage 2 of Crimson OS's bootloader.
 
    Stage 1 loads stage 2 to 0x8400 and jumps to stage2_start in 16-bit real
    mode. From here the loader works in 32-bit protected mode, written in C
@@ -8,7 +8,7 @@
      1. stage2_start: switch to protected mode and call loader_main().
      2. bios_int(): from C, drop back to real mode, call a BIOS function
         with the given registers, and come back with its results.
-     3. start_kernel(): jump into MyOS the way a Multiboot loader does.
+     3. start_kernel(): jump into Crimson OS the way a Multiboot loader does.
 
    All of the loader (and its stack, just below 0x7C00) stays below 64 KB:
    real-mode code here uses segment 0, which reaches only that far.
@@ -45,7 +45,7 @@ pm_entry:
     xor %eax, %eax
     rep stosb
 
-    call loader_main             /* doesn't return: starts MyOS or stops */
+    call loader_main             /* doesn't return: starts Crimson OS or stops */
 1:  cli
     hlt
     jmp 1b
@@ -154,7 +154,7 @@ pm_back:
     popal
     ret
 
-/* ---------- 3. Starting MyOS ----------
+/* ---------- 3. Starting Crimson OS ----------
    void start_kernel(uint32_t entry, uint32_t info);
    The Multiboot handover: 32-bit protected mode, flat segments, interrupts
    off, EAX = 0x2BADB002, EBX = the address of the Multiboot information. */
