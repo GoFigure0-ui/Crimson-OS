@@ -7,7 +7,7 @@ enum {
     SYS_EXIT, SYS_WRITE, SYS_GETKEY, SYS_KEY_WAITING, SYS_SLEEP, SYS_UPTIME, SYS_CLEAR, SYS_COLOR,
     SYS_SBRK, SYS_FILE_READ, SYS_FILE_WRITE, SYS_FILE_INFO, SYS_FILE_DELETE, SYS_DIR_LIST, SYS_MKDIR, SYS_RENAME,
     SYS_WIN_OPEN, SYS_WIN_SHOW, SYS_EVENT, SYS_DATE_TIME, SYS_FONT,
-    SYS_LAUNCH, SYS_WIN_TITLE,
+    SYS_LAUNCH, SYS_WIN_TITLE, SYS_CLIP_SET, SYS_CLIP_GET,
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -231,6 +231,12 @@ void fill_circle(struct picture *p, int cx, int cy, int r, unsigned c) {
 
 static unsigned char font[4096];
 static int font_loaded;
+const unsigned char *font_8x16(void) {
+    if (!font_loaded) { syscall3(SYS_FONT, (long)font, 0, 0); font_loaded = 1; }
+    return font;
+}
+int  clipboard_set(const char *text, long len) { return (int)syscall3(SYS_CLIP_SET, (long)text, len, 0); }
+long clipboard_get(char *buf, long room)       { return syscall3(SYS_CLIP_GET, (long)buf, room, 0); }
 int text_width(const char *s, int scale) { return str_len(s) * 8 * (scale < 1 ? 1 : scale); }
 int draw_text(struct picture *p, int x, int y, const char *s, unsigned c, int scale) {
     if (!font_loaded) { syscall3(SYS_FONT, (long)font, 0, 0); font_loaded = 1; }

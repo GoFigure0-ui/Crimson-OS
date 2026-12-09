@@ -36,6 +36,7 @@
 #include "wm.h"
 #include "rtc.h"
 #include "gfx.h"
+#include "heap.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
 
@@ -452,6 +453,7 @@ enum {
     SYS_DIR_LIST, SYS_MKDIR, SYS_RENAME,
     SYS_WIN_OPEN, SYS_WIN_SHOW, SYS_EVENT, SYS_DATE_TIME, SYS_FONT,   /* V3: windows */
     SYS_LAUNCH, SYS_WIN_TITLE,                       /* V4: start another program; window title */
+    SYS_CLIP_SET, SYS_CLIP_GET,                      /* V6: the clipboard */
 };
 
 #define HEAP_LIMIT (USER_TOP - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
@@ -647,6 +649,37 @@ static uint64_t sys_date_time(struct process *p, struct registers *r) {
     return 0;
 }
 
+/* ---------- The clipboard (Ed7 V6) ----------
+   One piece of text shared by all programs, so what's copied in one
+   window can be pasted in another. Kept in the kernel's heap. */
+#define CLIP_MAX (256 * 1024)
+static char  *clip;
+static size_t clip_len;
+static struct mutex clip_lock = MUTEX_INIT;
+
+static uint64_t sys_clip_set(struct process *p, struct registers *r) {   /* (text, length) */
+    if (r->rsi > CLIP_MAX || (r->rsi && !user_range(p, r->rdi, r->rsi))) return BAD;
+    char *copy = r->rsi ? kmalloc(r->rsi) : NULL;
+    if (r->rsi && !copy) return BAD;
+    if (copy) memcpy(copy, (const void *)(uintptr_t)r->rdi, r->rsi);
+    mutex_lock(&clip_lock);
+    kfree(clip);
+    clip = copy;
+    clip_len = r->rsi;
+    mutex_unlock(&clip_lock);
+    return 0;
+}
+
+static uint64_t sys_clip_get(struct process *p, struct registers *r) {   /* (buffer, room) -> its whole length */
+    if (r->rsi > CLIP_MAX || (r->rsi && !user_range(p, r->rdi, r->rsi))) return BAD;   /* (room 0: just the length) */
+    mutex_lock(&clip_lock);
+    size_t n = clip_len < r->rsi ? clip_len : r->rsi;
+    if (n) memcpy((void *)(uintptr_t)r->rdi, clip, n);
+    uint64_t whole = clip_len;
+    mutex_unlock(&clip_lock);
+    return whole;
+}
+
 void syscall_handler(struct registers *r) {
     struct process *p = current_process();
     if (!p) { r->rax = BAD; return; }
@@ -696,6 +729,8 @@ void syscall_handler(struct registers *r) {
         case SYS_EVENT:     r->rax = sys_event(p, r); return;
         case SYS_DATE_TIME: r->rax = sys_date_time(p, r); return;
         case SYS_LAUNCH:    r->rax = sys_launch(p, r); return;
+        case SYS_CLIP_SET:  r->rax = sys_clip_set(p, r); return;
+        case SYS_CLIP_GET:  r->rax = sys_clip_get(p, r); return;
         case SYS_WIN_TITLE: {                          /* (title, taskbar name) */
             char title[FS_PATH_MAX], task[FS_PATH_MAX];
             if (p->window < 0 || !get_path(p, r->rdi, title) || !get_path(p, r->rsi, task)) { r->rax = BAD; return; }

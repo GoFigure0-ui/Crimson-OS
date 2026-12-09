@@ -325,8 +325,8 @@ static void cmd_about(const char *args) {
     kprint("          threads (multitasking), heap, PCI, and MyFS 2: files and folders on\n");
     kprint("          an IDE or SATA disk, saved after every command, checked after a\n");
     kprint("          crash, a full-screen text editor, a desktop with windows and a\n");
-    kprint("          sidebar, programs with windows of their own (Paint, Files,\n");
-    kprint("          Calendar), BMP pictures any computer can open, and a bootloader\n");
+    kprint("          sidebar, programs with windows of their own (Editor, Paint,\n");
+    kprint("          Files, Calendar), BMP pictures any computer can open, and a bootloader\n");
     kprint("          of its own (GRUB works too).\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());

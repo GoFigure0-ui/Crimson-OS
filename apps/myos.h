@@ -95,6 +95,15 @@ void fill_circle(struct picture *p, int cx, int cy, int r, unsigned colour);
 /* Text in MyOS's 8x16 font, `scale` times bigger (1 = normal); returns its width. */
 int  draw_text(struct picture *p, int x, int y, const char *s, unsigned colour, int scale);
 int  text_width(const char *s, int scale);
+/* (Edition 7 V6) The font itself: 256 characters x 16 rows, one byte per
+   row, the top bit leftmost. For programs that draw a lot of text fast. */
+const unsigned char *font_8x16(void);
+
+/* The clipboard (Edition 7 V6), shared by all programs: up to 256 KB of
+   text. clipboard_get() fills buf with up to `room` bytes and returns
+   the clipboard's whole length (0 = empty). */
+int  clipboard_set(const char *text, long len);
+long clipboard_get(char *buf, long room);
 
 /* ---------- Window pieces (Edition 7 V4, libui.c) ----------
    Buttons, a text box and dialogs in the MyOS look, for programs with

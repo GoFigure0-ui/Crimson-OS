@@ -975,7 +975,6 @@ static void sb_build(void) {
     int count = apps_count();
     sb_add(R_HEAD, 0, A_NONE, "", 0, "", "");
     sb_add(R_ITEM, 0, A_TERMINAL, "Terminal", 8, "", "");
-    sb_add(R_ITEM, 0, A_TERMINAL, "Editor", 6, "", "edit ");     /* you type the file's name */
     for (int i = 0; i < count; i++) {
         if (!apps_info(i, name, &windowed) || !windowed) continue;
         char label[32];

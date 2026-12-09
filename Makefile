@@ -47,7 +47,7 @@ myos.bin: $(OBJS) linker.ld
 APP_CFLAGS  = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fpie -fno-stack-protector
 APP_SOURCES = $(filter-out apps/libmyos.c apps/libui.c,$(wildcard apps/*.c))
 APP_BINS    = $(APP_SOURCES:apps/%.c=apps/build/%)
-WINDOW_APPS = calendar,files,paint                 # these open a window: "apps" in the sidebar (comma-separated)
+WINDOW_APPS = calendar,editor,files,paint                 # these open a window: "apps" in the sidebar (comma-separated)
 
 apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
 	mkdir -p apps/build

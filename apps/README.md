@@ -78,3 +78,11 @@ to the disk straight away.
 `bmp.h` reads and writes BMP pictures (`bmp_encode`, `bmp_decode`). It
 saves 256-colour pictures compressed (RLE), which is usually much smaller.
 `paint.c` and `files.c` are full examples.
+
+## Text, the clipboard and the font (Edition 7 V6)
+
+`clipboard_set(text, len)` and `clipboard_get(buf, room)` share up to
+256 KB of text between all programs (`clipboard_get(0, 0)` just says how
+long it is). `font_8x16()` gives the 8x16 font itself, for programs that
+draw a lot of text quickly. `editor.c` uses all three: a text editor with
+mouse selection, undo, find and replace.

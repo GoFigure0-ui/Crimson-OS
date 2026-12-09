@@ -8,7 +8,7 @@
 
    Double-click (or Enter) opens: a folder goes in; a picture (.bmp)
    opens in Paint; a script (in /scripts) runs in a new terminal;
-   anything else opens in the text editor. Drag something onto a folder
+   anything else opens in Editor (Ed7 V6). Drag something onto a folder
    (or a place) to move it there.
 
    Search (Ed7 V4.1): type in the box at the top right (or press Ctrl+F)
@@ -607,7 +607,7 @@ static void open_item(int i) {
     char *o;
     if (k == K_PICTURE) { r = launch("paint", p); o = put(msg, "Opening "); }
     else if (k == K_SCRIPT) { o = put(cmd, "run "); put(o, p); r = open_terminal(cmd); o = put(msg, "Running "); }
-    else { o = put(cmd, "edit "); put(o, p); r = open_terminal(cmd); o = put(msg, "Opening "); }
+    else { r = launch("editor", p); o = put(msg, "Opening "); }
     put(o, items[i].name);
     if (r < 0) put(msg, "MyOS couldn't open it (too many windows?)");
     say(msg);
@@ -615,11 +615,10 @@ static void open_item(int i) {
 
 static void edit_item(int i) {
     if (i < 0 || items[i].is_dir) return;
-    char p[PATH_MAX], cmd[PATH_MAX + 8];
+    char p[PATH_MAX];
     item_path(i, p);
-    put(put(cmd, "edit "), p);
-    open_terminal(cmd);
-    say("Opening it in the editor");
+    launch("editor", p);
+    say("Opening it in Editor");
 }
 
 static int good_name(const char *n) {
