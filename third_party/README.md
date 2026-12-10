@@ -4,7 +4,7 @@ Everything else in Crimson OS was written for it. These pieces weren't.
 Mbed TLS and the certificates were added in Edition 8 V4 for HTTPS,
 because good encryption needs years of outside review that home-made code
 can't have. stb_image was added in Edition 8 V8 for JPEG pictures (PNG
-and GIF are decoded by Crimson OS's own code).
+and GIF are decoded by Crimson OS's own code), and QuickJS for JavaScript.
 
 ## mbedtls/ — Mbed TLS 3.6.8 (LTS)
 
@@ -41,6 +41,20 @@ and GIF are decoded by Crimson OS's own code).
   files. Crimson OS limits the size of pictures it will decode, and keeps
   JPEG behind one function so it can later be swapped for a hardened
   decoder (the author suggests Google's Wuffs).
+
+## quickjs/ — QuickJS 2026-06-04
+
+- From: https://bellard.org/quickjs/ (`quickjs-2026-06-04.tar.xz`,
+  downloaded 9 December 2026; the site publishes no checksums).
+- SHA-256 of that archive: `b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a`
+- Licence: MIT (see `quickjs/LICENSE`), by Fabrice Bellard and Charlie Gordon.
+- Only the engine was copied: `quickjs.c`, `libregexp.c`, `libunicode.c`,
+  `cutils.c`, `dtoa.c` and their headers (not the command-line tools or
+  `quickjs-libc`, its own operating-system layer).
+- One change: in `quickjs.c`, `CONFIG_ATOMICS` is left off when building
+  for Crimson OS (`__CRIMSON__`), since its programs have no threads.
+- Used by the Browser for pages' JavaScript (`apps/web/js.c`). The maths
+  it needs is Crimson OS's own (`apps/libc/libm.c`).
 
 To update any of them: download the new version, check its published
 checksum, replace the files here, and update this page.

@@ -56,6 +56,12 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int viewport_w, int 
 void css_free(struct css_sheet *s);
 int  css_rule_count(const struct css_sheet *s);
 
+/* (Ed8 V8, for JavaScript) Does element n match the selector list (e.g.
+   "div.card > a, #top")? 1 yes, 0 no, -1 a selector we can't read. And the
+   elements under root that match, in page order (how many; -1 as before). */
+int css_matches(struct dom_node *n, const char *sel);
+int css_query(struct dom_node *root, const char *sel, struct dom_node **out, int max);
+
 /* (for the layout) Parses "12px", "50%"... */
 int css_parse_color(const char *v, unsigned *out);
 

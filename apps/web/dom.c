@@ -422,11 +422,46 @@ struct dom_node *dom_parse(const char *html, long len) {
     return doc;
 }
 
-void dom_set_inner_html(struct dom_node *parent, const char *html, long len) {
+void dom_set_inner_html(struct dom_node *parent, const char *html, long len, struct dom_node *graveyard) {
     while (parent->first) {
         struct dom_node *c = parent->first;
         dom_remove(c);
-        dom_free(c);
+        if (graveyard) dom_append(graveyard, c); else dom_free(c);   /* (JavaScript may still hold it) */
     }
     parse_into(parent, html, len);
+}
+
+/* ---------- Back to HTML (innerHTML, outerHTML) ---------- */
+static void out_str(struct buf *b, const char *s) { while (*s) add_byte(b, *s++); }
+static void out_escaped(struct buf *b, const char *s, int attr) {
+    for (; *s; s++) {
+        if (*s == '&') out_str(b, "&amp;");
+        else if (*s == '<' && !attr) out_str(b, "&lt;");
+        else if (*s == '>' && !attr) out_str(b, "&gt;");
+        else if (*s == '"' && attr) out_str(b, "&quot;");
+        else add_byte(b, *s);
+    }
+}
+static void serialize(struct buf *b, const struct dom_node *n, int depth) {
+    if (depth > 400) return;
+    if (n->type == DOM_TEXT) {
+        const char *pt = n->parent ? n->parent->tag : "";
+        if (!strcmp(pt, "script") || !strcmp(pt, "style")) out_str(b, n->text ? n->text : "");
+        else out_escaped(b, n->text ? n->text : "", 0);
+        return;
+    }
+    if (n->type != DOM_ELEMENT) { for (const struct dom_node *c = n->first; c; c = c->next) serialize(b, c, depth + 1); return; }
+    add_byte(b, '<'); out_str(b, n->tag);
+    for (int i = 0; i < n->nattrs; i++) { add_byte(b, ' '); out_str(b, n->attrs[i].name); out_str(b, "=\""); out_escaped(b, n->attrs[i].value, 1); add_byte(b, '"'); }
+    add_byte(b, '>');
+    if (in(n->tag, void_tags)) return;
+    for (const struct dom_node *c = n->first; c; c = c->next) serialize(b, c, depth + 1);
+    out_str(b, "</"); out_str(b, n->tag); add_byte(b, '>');
+}
+char *dom_html(const struct dom_node *n, int outer) {
+    struct buf b = { 0, 0, 0 };
+    add_byte(&b, 0); b.n = 0;
+    if (outer) serialize(&b, n, 0);
+    else for (const struct dom_node *c = n->first; c; c = c->next) serialize(&b, c, 0);
+    return b.b;
 }

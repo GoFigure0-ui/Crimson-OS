@@ -336,3 +336,46 @@ A program that isn't on the CD comes as a `.crimson` file (`package.h`): a small
 There are two examples:
 - **stopwatch**, signed;
 - **peek**, unsigned. It tries to look at your files, the clipboard, the internet and other programs, and says what it was allowed. It's useful for seeing the four trust levels side by side.
+
+## The Browser shows pages as they're meant to look (Edition 8 V8)
+
+The Browser now has a real page engine in `apps/web`. `fetch` keeps the simple text reader in `html.c`.
+
+**The engine's parts**
+- `dom.c`: the page as a tree of elements and text, read from HTML as browsers do, untidy pages included.
+- `css.c`:
+  - the page's own stylesheets, fetched with it, plus `<style>` and `style=""`;
+  - selectors (tag, class, id, attributes, descendant, child, siblings, `:first-child` and others);
+  - colours, sizes, margins, padding, borders, backgrounds and alignment;
+  - custom properties with `var()`, and `@media` by width.
+- `layout.c`:
+  - blocks and lines of text;
+  - floats (text wraps around them) and simple CSS grid;
+  - tables, flex rows, lists, and inline pictures and form controls.
+- `paint.c`: draws the result. Text uses Crimson's font at 1, 2 or 3 times size, in bold, italic, underlined or struck through. Pictures are scaled smoothly.
+- `image.c`: PNG (with Crimson's own decompressor) and GIF are decoded by Crimson's own code, JPEG by stb_image (`third_party/stb`). Pictures load as they scroll into view, over connections that stay open between them.
+- `cookies.c`: cookies, so sites can keep you signed in.
+  - **Same site only:** only a page's own site gets them; adverts and trackers from other sites on the page never keep any.
+  - **Private storage:** they're kept in `/private/browser`. The kernel lets only the Browser open that folder: `/private/<name>` belongs to the program called `<name>` alone.
+  - **Controls:** the Cookies page in the menu lets you forget or block any site.
+- `js.c` and `prelude.js`: JavaScript, with QuickJS (`third_party/quickjs`).
+  - **Each page gets its own JavaScript world**, with `document` and the usual web API: events, timers, `classList`, `localStorage`, `fetch` and `XMLHttpRequest`.
+  - **Network rules:** requests follow the Browser's rules. No `about:` or `file:` pages; cookies only to the page's own site; POST only to the page's own site.
+  - **Limits:** a script running more than 4 seconds is stopped, and each page's world has a memory limit.
+  - **Script messages:** they're on the console page (Settings, then "What scripts said").
+
+**Settings:** colours (each site's own, or Crimson's dark ones for every site), pictures on or off, JavaScript on or off, cookies on or off.
+
+**C library additions** (`apps/libc`), for QuickJS:
+- `math.h` (`libm.c`), using the x87 maths unit, tested against the Mac's maths library;
+- `ctype.h`, `fenv.h`, `setjmp.h` and `sys/time.h`.
+
+**Faster for every program:** `malloc` now keeps blocks in size classes. The first allocator searched every block, which made big pages take half a minute to read.
+
+**Not yet:**
+- WebP and SVG pictures;
+- fonts other than Crimson's own;
+- absolute positioning and animations;
+- module scripts;
+- video;
+- `localStorage` that lasts between visits.

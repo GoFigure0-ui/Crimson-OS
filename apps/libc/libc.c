@@ -224,7 +224,7 @@ void crimson_assert_failed(const char *what, const char *file, int line) {
 }
 
 /* ---------- The clock ---------- */
-struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
+struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; long tm_gmtoff; const char *tm_zone; };   /* (as time.h) */
 
 static long long days_from_civil(long long y, int m, int d) {   /* days since 1 Jan 1970 */
     y -= m <= 2;
@@ -256,5 +256,34 @@ struct tm *gmtime_r(const long long *tp, struct tm *out) {
     out->tm_mday = d; out->tm_mon = m - 1; out->tm_year = (int)(y - 1900);
     out->tm_yday = (int)(days - days_from_civil(y, 1, 1));
     out->tm_isdst = 0;
+    out->tm_gmtoff = 0;
+    out->tm_zone = "UTC";
     return out;
 }
+
+/* ---------- (Ed8 V8) for JavaScript (QuickJS) ---------- */
+struct tm *localtime_r(const long long *tp, struct tm *out) { return gmtime_r(tp, out); }   /* Crimson OS keeps UTC */
+
+struct timeval { long tv_sec, tv_usec; };
+int gettimeofday(struct timeval *tv, void *tz) {
+    (void)tz;
+    static long long base_s = -1;
+    static long base_ms;
+    if (base_s < 0) { base_s = time(0); base_ms = uptime_ms(); }   /* the clock's seconds, plus milliseconds since */
+    long ms = uptime_ms() - base_ms;
+    tv->tv_sec = (long)(base_s + ms / 1000);
+    tv->tv_usec = (ms % 1000) * 1000;
+    return 0;
+}
+
+int fputc(int c, FILE *f) { (void)f; print_char((char)c); return c; }
+int fputs(const char *s, FILE *f) { (void)f; print(s); return 0; }
+size_t fwrite(const void *p, size_t size, size_t n, FILE *f) {
+    (void)f;
+    const char *c = p;
+    for (size_t i = 0; i < size * n; i++) print_char(c[i]);
+    return n;
+}
+
+long long strtoll(const char *s, char **end, int base) { return strtol(s, end, base); }
+unsigned long long strtoull(const char *s, char **end, int base) { return strtoul(s, end, base); }

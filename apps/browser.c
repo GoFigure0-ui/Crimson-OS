@@ -38,6 +38,7 @@
 #include "paint.h"
 #include "image.h"
 #include "cookies.h"
+#include "js.h"
 
 #define BAR_H     34
 #define TABS_Y    36
@@ -67,6 +68,7 @@ struct tab {
     long scroll, keep;                     /* keep: where it was scrolled to, while asleep */
     long script_bytes;
     int ads, pics_ok, pics_bad;
+    struct js_page *js;                    /* its scripts' world (0 = none) */
     long pic_ms, pic_kb;
     char **hist; int hist_n, hist_at, hist_room;
     long seen;
@@ -82,8 +84,8 @@ static const struct { const char *name, *url; } engines[] = {
     { "Wikipedia",  "https://en.wikipedia.org/w/index.php?search=" },
     { "Mojeek",     "https://www.mojeek.com/search?q=" } };
 #define ENGINES 3
-static struct { char home[1100]; int engine, ads, big, sleep_min, history, dark, pictures, cookies; } set =
-    { "about:start", 0, 1, 0, 20, 1, 0, 1, 1 };
+static struct { char home[1100]; int engine, ads, big, sleep_min, history, dark, pictures, cookies, scripts; } set =
+    { "about:start", 0, 1, 0, 20, 1, 0, 1, 1, 1 };
 
 /* ---------- What has the keys, and what's going on ---------- */
 enum { F_PAGE, F_ADDRESS, F_FIELD, F_FIND };
@@ -204,7 +206,7 @@ static void draw_status(void) {
     if (hover && strcmp(hover->tag, "a")) {
         const char *ty = dom_attr(hover, "type");
         int button = !strcmp(hover->tag, "button") || (ty && (!strcmp(ty, "submit") || !strcmp(ty, "image")));
-        snprintf(msg, sizeof msg, "%s", button ? "A button: click it to send the form." :
+        snprintf(msg, sizeof msg, "%s", button ? (dom_ancestor(hover, "form") ? "A button: click it to send the form." : "A button.") :
                  !strcmp(hover->tag, "select") ? "A list: click it to pick the next choice." :
                  ty && (!strcmp(ty, "checkbox") || !strcmp(ty, "radio")) ? "Click to tick or untick it." :
                  "A box to type in: click it, type, and Enter sends the form.");
@@ -298,6 +300,8 @@ static void set_title(void) { char t[200]; snprintf(t, sizeof t, "%s", T->title[
 /* ---------- A page: tree, styles, layout ---------- */
 static void free_page(struct tab *t) {
     layout_free(&t->lay);
+    js_page_free(t->js);
+    t->js = 0;
     css_free(t->css);
     dom_free(t->dom);
     t->css = 0; t->dom = 0;
@@ -312,6 +316,7 @@ static void relayout(struct tab *t) {
 }
 
 static long t_parse, t_style, t_layout;     /* (timings, for the bottom line while testing) */
+static long t_scripts;
 static void restyle(struct tab *t) {
     if (!t->dom) return;
     long a = uptime_ms();
@@ -370,6 +375,8 @@ static void stylesheets(struct tab *t, int fetch) {
     (void)got;
 }
 
+static void page_title(void);
+
 /* The page's tree from HTML, styled and laid out. */
 static void build_page(const char *html, long len, int internal) {
     free_page(T);
@@ -379,6 +386,37 @@ static void build_page(const char *html, long len, int internal) {
     t_parse = uptime_ms() - t0;
     if (!T->dom) T->dom = dom_parse("<p>Not enough memory for this page.", 33);
     T->ads = set.ads && !internal ? remove_ads(T->dom) : 0;
+    /* Scripts first (they may change the page): web pages only, if allowed. */
+    if (!internal && set.scripts && is_web(T->url)) {
+        say("Running the page's scripts...  (Esc stops)", 0);
+        long t0 = uptime_ms();
+        T->js = js_page_new(T->dom, T->url);
+        if (T->js) js_run_scripts(T->js);
+        t_scripts = uptime_ms() - t0;
+    } else t_scripts = 0;
+    page_title();
+    struct dom_node *base = dom_find(T->dom, "base");
+    if (base && dom_attr(base, "href")) web_resolve(T->url, dom_attr(base, "href"), T->base, sizeof T->base);
+    else T->base[0] = 0;
+    T->script_bytes = 0;
+    for (struct dom_node *n = T->dom; n; n = dom_next(n, T->dom))
+        if (n->type == DOM_ELEMENT && !strcmp(n->tag, "script") && n->first && n->first->text) T->script_bytes += (long)strlen(n->first->text);
+    stylesheets(T, !internal && is_web(T->url));
+    T->awake = 1;
+    T->edited = 0;
+    T->scroll = 0;
+    T->keep = 0;
+    T->images = set.pictures;
+    T->pics_ok = T->pics_bad = 0;
+    hover = chosen = field = 0;
+    find_at = -1; nfinds = 0;
+    if (focus == F_FIELD || focus == F_FIND) focus = F_PAGE;
+    restyle(T);
+    set_title();
+}
+
+/* The page's <title>, in the screen's characters. */
+static void page_title(void) {
     T->title[0] = 0;
     struct dom_node *title = dom_find(T->dom, "title");
     if (title) {
@@ -398,24 +436,6 @@ static void build_page(const char *html, long len, int internal) {
             free(t);
         }
     }
-    T->base[0] = 0;
-    struct dom_node *base = dom_find(T->dom, "base");
-    if (base && dom_attr(base, "href")) web_resolve(T->url, dom_attr(base, "href"), T->base, sizeof T->base);
-    T->script_bytes = 0;
-    for (struct dom_node *n = T->dom; n; n = dom_next(n, T->dom))
-        if (n->type == DOM_ELEMENT && !strcmp(n->tag, "script") && n->first && n->first->text) T->script_bytes += (long)strlen(n->first->text);
-    stylesheets(T, !internal && is_web(T->url));
-    T->awake = 1;
-    T->edited = 0;
-    T->scroll = 0;
-    T->keep = 0;
-    T->images = set.pictures;
-    T->pics_ok = T->pics_bad = 0;
-    hover = chosen = field = 0;
-    find_at = -1; nfinds = 0;
-    if (focus == F_FIELD || focus == F_FIND) focus = F_PAGE;
-    restyle(T);
-    set_title();
 }
 
 /* ---------- Pages the Browser writes itself ---------- */
@@ -489,8 +509,8 @@ static char *read_all(const char *path, long *len) {
 
 static void save_settings(void) {
     char b[1400];
-    int n = snprintf(b, sizeof b, "engine=%d\nads=%d\nbig=%d\nsleep=%d\nhistory=%d\ndark=%d\npictures=%d\ncookies=%d\nhome=%s\n",
-                     set.engine, set.ads, set.big, set.sleep_min, set.history, set.dark, set.pictures, set.cookies, set.home);
+    int n = snprintf(b, sizeof b, "engine=%d\nads=%d\nbig=%d\nsleep=%d\nhistory=%d\ndark=%d\npictures=%d\ncookies=%d\nscripts=%d\nhome=%s\n",
+                     set.engine, set.ads, set.big, set.sleep_min, set.history, set.dark, set.pictures, set.cookies, set.scripts, set.home);
     make_folder(DIR);
     long r = file_write(DIR "/settings", b, n);
     if (r < 0) { char m[200]; snprintf(m, sizeof m, "Couldn't keep the settings: %s", error_text(r)); say(m, 1); }
@@ -515,6 +535,7 @@ static void load_settings(void) {
             else if (!strcmp(l, "dark")) set.dark = atoi(v) != 0;
             else if (!strcmp(l, "pictures")) set.pictures = atoi(v) != 0;
             else if (!strcmp(l, "cookies")) set.cookies = atoi(v) != 0;
+            else if (!strcmp(l, "scripts")) set.scripts = atoi(v) != 0;
             else if (!strcmp(l, "home") && *v) snprintf(set.home, sizeof set.home, "%s", v);
         }
         if (!e) break;
@@ -736,7 +757,11 @@ static void page_settings(void) {
     ab_add("</ul><h2>Searching</h2><p>What you type in the address bar that isn't an address is looked up with:</p><ul>");
     char h[60];
     for (int i = 0; i < ENGINES; i++) { snprintf(h, sizeof h, "about:set?engine=%d", i); choice(h, engines[i].name, set.engine == i); }
-    ab_add("</ul><h2>Adverts</h2><ul>");
+    ab_add("</ul><h2>JavaScript</h2><p>Pages' own programs: menus, buttons, search-as-you-type... They run in the "
+           "Browser's sandbox, can't reach the Browser's own pages or your files, and are stopped if they run too long.</p><ul>");
+    choice("about:set?scripts=1", "Run pages' scripts", set.scripts);
+    choice("about:set?scripts=0", "Don't (faster, and some sites still work)", !set.scripts);
+    ab_add("</ul><p><a href=\"about:console\">What scripts said</a> (their messages and errors)</p><h2>Adverts</h2><ul>");
     choice("about:set?ads=1", "Leave out what's plainly an advert", set.ads);
     choice("about:set?ads=0", "Show everything", !set.ads);
     ab_add("</ul><h2>Cookies</h2><p>Cookies are how sites keep you signed in. Only a page's own site can keep them "
@@ -790,6 +815,20 @@ static void page_cookies(void) {
     ab_show();
 }
 
+/* What scripts said (console.log, errors): the last 60 things. */
+static char console_lines[60][240];
+static int console_n, console_at;
+static void page_console(void) {
+    ab_start();
+    ab_add("<title>Console</title><h1>What scripts said</h1><p class=dim>Newest last. Errors are a page's own problems, or "
+           "something the Browser doesn't do yet.</p><pre style=\"white-space:pre-wrap\">");
+    for (int i = 0; i < console_n; i++) { ab_esc(console_lines[(console_at + 60 - console_n + i) % 60]); ab_add("\n"); }
+    if (!console_n) ab_add("Nothing yet.");
+    ab_add("</pre>");
+    ab_show();
+}
+
+static void js_console(int level, const char *m);
 static const char *const trust_text[] = { "signed by Crimson OS", "NOT signed: trusted fully", "NOT signed: mild sandbox",
                                           "NOT signed: internet only", "NOT signed: strict sandbox" };
 static void page_programs(void) {
@@ -1106,7 +1145,7 @@ static void open_page(const char *where, const char *post, int remember) {
             loading = 0;
             cookies_save();
             /* Built by JavaScript, with nothing to read: say so. */
-            if (html && T->script_bytes > 30000 && visible_chars() < 200) {
+            if (html && T->script_bytes > 30000 && visible_chars() < 200 && !set.scripts) {
                 char title[160], host[300], kb[200];
                 snprintf(title, sizeof title, "%s", T->title[0] ? T->title : "This site");
                 struct web_url u;
@@ -1116,7 +1155,7 @@ static void open_page(const char *where, const char *post, int remember) {
                 ab_start();
                 ab_add("<title>"); ab_esc(title); ab_add("</title><h1>This site needs JavaScript</h1><p>");
                 ab_esc(host); ab_add(" builds its pages with JavaScript programs"); ab_add(kb);
-                ab_add(", which the Browser doesn't run yet, so there's almost nothing here it can show.</p>"
+                ab_add(", and JavaScript is off in Settings, so there's almost nothing here to show.</p>"
                        "<p>Many sites have a plain version that works well. For news, try "
                        "<a href=\"https://lite.cnn.com/\">lite.cnn.com</a> or <a href=\"https://text.npr.org/\">text.npr.org</a>.</p>");
                 ab_show();
@@ -1137,9 +1176,10 @@ static void open_page(const char *where, const char *post, int remember) {
             } else
                 snprintf(T->status, sizeof T->status, "Not encrypted (http): others on the network could read or change it. %ld KB in %ld ms%s", kb, pg.ms, head);
             remember_visit();
-            size_t l = strlen(T->status);
-            snprintf(T->status + l, sizeof T->status - l, " [parse %ld, styles %ld (%d rules), layout %ld ms; %d items]",
-                     t_parse, t_style, css_rule_count(T->css), t_layout, T->lay.n);
+            char tm[200];                                      /* (how long each part took: on the console page) */
+            snprintf(tm, sizeof tm, "%s: reading %ld ms, scripts %ld ms (%d errors), styles %ld ms (%d rules), layout %ld ms",
+                     T->url, t_parse, t_scripts, js_errors(T->js), t_style, css_rule_count(T->css), t_layout);
+            js_console(0, tm);
         }
         if (remember) hist_push(T, T->url, remember == 2);
         /* <meta http-equiv="refresh">: go on to where it says (a few times at most). */
@@ -1337,6 +1377,7 @@ static void about(const char *want) {
             else if (starts_ci(q, "dark=")) { set.dark = atoi(v) != 0; restyle_all = 1; }
             else if (starts_ci(q, "pictures=")) set.pictures = atoi(v) != 0;
             else if (starts_ci(q, "cookies=")) { set.cookies = atoi(v) != 0; cookies_enabled = set.cookies; }
+            else if (starts_ci(q, "scripts=")) set.scripts = atoi(v) != 0;
             else if (starts_ci(q, "sleep=")) { set.sleep_min = atoi(v); if (set.sleep_min < 0) set.sleep_min = 0; }
             else if (starts_ci(q, "history=")) set.history = atoi(v) != 0;
             else if (starts_ci(q, "home=start")) snprintf(set.home, sizeof set.home, "about:start");
@@ -1402,6 +1443,7 @@ static void about(const char *want) {
     else if (!strcmp(page, "settings")) page_settings();
     else if (!strcmp(page, "programs")) page_programs();
     else if (!strcmp(page, "cookies")) page_cookies();
+    else if (!strcmp(page, "console")) page_console();
     else show_problem("No such page", "The Browser has no page by that name.");
     snprintf(T->status, sizeof T->status, "The Browser's own page.");
 }
@@ -1487,6 +1529,17 @@ static void sleep_check(void) {
     if (changed) { draw_tabs(); window_show_part(&pic, 0, TABS_Y, pic.width, TABS_H + 2); }
 }
 
+/* ---------- After scripts ran ---------- */
+/* A script sent the page elsewhere, or changed it: act on that. 1 = it went elsewhere. */
+static int after_scripts(void) {
+    if (!T->js) return 0;
+    int replace = 0;
+    const char *to = js_navigation(T->js, &replace);
+    if (to) { char u[1100]; snprintf(u, sizeof u, "%s", to); open_page(u, 0, replace ? 2 : 1); return 1; }
+    if (js_changed(T->js)) { restyle(T); page_title(); set_title(); T->images = set.pictures; }
+    return 0;
+}
+
 /* ---------- Links and forms ---------- */
 static const char *page_base(void) { return T->base[0] ? T->base : T->url; }
 
@@ -1550,7 +1603,8 @@ static struct dom_node *chosen_option(struct dom_node *sel) {
 
 static void submit(struct dom_node *by) {
     struct dom_node *form = dom_ancestor(by, "form");
-    if (!form) { say("That box isn't part of a form, and needs JavaScript to do anything.", 1); return; }
+    if (!form) { if (!T->js) say("That box isn't part of a form, and needs JavaScript to do anything.", 1); return; }
+    if (T->js && js_dispatch(T->js, form, "submit")) { after_scripts(); return; }   /* the page's script sends it its own way */
     static char q[16384];
     int n = 0;
     q[0] = 0;
@@ -1634,7 +1688,18 @@ static void use_control(struct dom_node *n) {
         return;
     }
     if (is_button(n)) { submit(n); return; }
-    say("That button needs JavaScript, which the Browser doesn't run yet.", 1);
+    if (!T->js) say("That button needs JavaScript, which is off in Settings.", 1);
+}
+
+/* The element at a point on screen (the deepest), for scripts' events. */
+static struct dom_node *node_at(int x, int y) {
+    if (y < TOP_Y || y >= pic.height - STATUS_H || x >= view_w()) return 0;
+    long py = y - TOP_Y + T->scroll;
+    for (int i = T->lay.n - 1; i >= 0; i--) {
+        struct layout_item *it = &T->lay.items[i];
+        if (x >= it->x && x < it->x + it->w && py >= it->y && py < it->y + it->h) return it->node;
+    }
+    return T->dom ? dom_find(T->dom, "body") : 0;
 }
 
 /* What's at a point on screen: the link or control (0 = nothing to use). */
@@ -1841,6 +1906,11 @@ static void press(int x, int y, int ctrl) {
     }
     struct dom_node *t = thing_at(x, y);
     if (focus == F_FIELD && t != field) focus = F_PAGE;
+    if (T->js) {
+        struct dom_node *target = node_at(x, y);
+        if (target && js_dispatch(T->js, target, "click")) { after_scripts(); return; }   /* a script handled it */
+        if (after_scripts()) return;
+    }
     if (!t) return;
     if (is_control(t)) { chosen = 0; use_control(t); return; }
     follow_href(dom_attr(t, "href"), ctrl);
@@ -1879,6 +1949,7 @@ static void type_in_field(int k) {
         f->value = m;
         m[n] = (char)k; m[n + 1] = 0;
         T->edited = 1;
+        if (T->js) { js_dispatch(T->js, f, "input"); after_scripts(); }
     }
 }
 
@@ -1930,6 +2001,66 @@ static void key(int k) {
     keep_in_range();
 }
 
+/* ---------- What scripts can ask of the Browser ---------- */
+static int js_fetch(const char *url, const char *method, const char *body, char **text, long *len, int *status, char *type, int typemax) {
+    struct web_url u, page;
+    if (!web_parse_url(url, &u) || !web_parse_url(T->url, &page)) return -1;
+    int post = method && !strcmp(method, "POST");
+    if (post) {                                               /* (only to the page's own site: no forged forms elsewhere) */
+        size_t a = strlen(u.host), b = strlen(page.host);
+        if (strcmp(u.host, page.host) && !(a > b && u.host[a - b - 1] == '.' && !strcmp(u.host + a - b, page.host))) return -1;
+    }
+    static struct web_page xp;
+    web_poll = poll_events;
+    int r = post ? web_send(url, body ? body : "", &xp, 0) : web_resource(url, T->url, &xp, "*/*", 4L << 20);
+    web_poll = 0;
+    if (r && !xp.status) return -1;
+    *status = xp.status;
+    snprintf(type, (size_t)typemax, "%s", xp.type);
+    *len = xp.body ? xp.body_len : 0;
+    *text = malloc(*len + 1);
+    if (!*text) return -1;
+    if (*len) memcpy(*text, xp.body, (size_t)*len);
+    (*text)[*len] = 0;
+    return 0;
+}
+static void js_alert(const char *m) { tell("This page says", m); draw_all(); }
+static int js_confirm(const char *m) { int r = ask_choice("This page asks", m, "OK|Cancel") == 0; draw_all(); return r; }
+static int js_prompt(const char *m, char *a, int max) { int r = ask_text("This page asks", m, a, max); draw_all(); return r; }
+static void js_console(int level, const char *m) {
+    snprintf(console_lines[console_at], sizeof console_lines[0], "%s%.220s", level == 2 ? "ERROR: " : level == 1 ? "warning: " : "", m);
+    console_at = (console_at + 1) % 60;
+    if (console_n < 60) console_n++;
+}
+static int js_rect(struct dom_node *n, int r[4]) {
+    int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
+    for (int i = 0; i < T->lay.n; i++) {
+        struct layout_item *it = &T->lay.items[i];
+        struct dom_node *k = it->node;
+        while (k && k != n) k = k->parent;
+        if (!k) continue;
+        if (it->x < x0) x0 = it->x;
+        if (it->y < y0) y0 = it->y;
+        if (it->x + it->w > x1) x1 = it->x + it->w;
+        if (it->y + it->h > y1) y1 = it->y + it->h;
+    }
+    if (x1 < 0) { r[0] = r[1] = r[2] = r[3] = 0; return 0; }
+    r[0] = x0; r[1] = y0; r[2] = x1 - x0; r[3] = y1 - y0;
+    return 1;
+}
+static void js_scroll(int y) { T->scroll = y; keep_in_range(); }
+static int js_scroll_y(void) { return (int)T->scroll; }
+static void js_viewport(int *w, int *h) { *w = view_w() / zoom(); *h = view_h() / zoom(); }
+static void js_cookie_get(char *out, int max) {
+    struct web_url u;
+    char h[4096];
+    out[0] = 0;
+    if (!web_parse_url(T->url, &u)) return;
+    cookies_out(&u, 1, h, sizeof h);
+    if (!strncmp(h, "Cookie: ", 8)) { snprintf(out, (size_t)max, "%s", h + 8); char *e = strstr(out, "\r\n"); if (e) *e = 0; }
+}
+static void js_cookie_set(const char *v) { struct web_url u; if (web_parse_url(T->url, &u)) cookies_in(&u, v); }
+
 int main(int argc, char **argv) {
     if (window_open_resizable(980, 680, "Browser", &pic) != 0) {
         print("The Browser needs the desktop. (In a terminal, `fetch <address>` shows pages as text.)\n");
@@ -1944,6 +2075,9 @@ int main(int argc, char **argv) {
     web_cookie_out = cookies_out;
     web_cookie_in = cookies_in;
     web_hide_ads = set.ads;
+    js_hooks.fetch = js_fetch; js_hooks.alert = js_alert; js_hooks.confirm = js_confirm; js_hooks.prompt = js_prompt;
+    js_hooks.console = js_console; js_hooks.rect = js_rect; js_hooks.scroll = js_scroll; js_hooks.scroll_y = js_scroll_y;
+    js_hooks.viewport = js_viewport; js_hooks.cookie_get = js_cookie_get; js_hooks.cookie_set = js_cookie_set;
     struct tab *first = make_tab("about:start");
     if (!first || add_tab(first, 0) < 0) return 1;
     cur = 0;
@@ -1953,8 +2087,14 @@ int main(int argc, char **argv) {
     for (;;) {
         struct event e;
         int got;
+        long wait = T->images && set.pictures ? 0 : 1000, due = T->awake ? js_next_timer(T->js) : -1;
+        if (due >= 0 && due < wait) wait = due;
         if (stashed) { e = stash; stashed = 0; got = 1; }
-        else got = wait_event(&e, T->images && set.pictures ? 0 : 1000);
+        else got = wait_event(&e, wait);
+        if (T->awake && T->js && js_next_timer(T->js) == 0) {     /* the page's timers */
+            js_run_timers(T->js);
+            if (after_scripts() || 1) { if (!got) { draw_all(); continue; } }
+        }
         if (!got) {
             if (T->images && set.pictures) { if (load_one_picture()) { draw_page(); window_show_part(&pic, 0, TOP_Y, pic.width, view_h()); } }
             else sleep_check();

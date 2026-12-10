@@ -16,4 +16,9 @@ int printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int fprintf(FILE *f, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 int puts(const char *s);
 int putchar(int c);
+/* (Ed8 V8) to the terminal, for stdout and stderr */
+int fputc(int c, FILE *f);
+int fputs(const char *s, FILE *f);
+size_t fwrite(const void *p, size_t size, size_t n, FILE *f);
+#define putc fputc
 #endif

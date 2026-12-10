@@ -342,8 +342,8 @@ static void cmd_about(const char *args) {
     kprint("          is hardened (no-execute data, read-only code, SMEP/SMAP,\n");
     kprint("          stack canaries, random placement), and there's a safe mode.\n");
     kprint("          Networking (Edition 8): an Intel e1000 card, DHCP, DNS, ping,\n");
-    kprint("          TCP, and web pages (the Browser, with tabs, search and forms,\n");
-    kprint("          and 'fetch', with https); a\n");
+    kprint("          TCP, and web pages (the Browser: styles, pictures, cookies and\n");
+    kprint("          JavaScript, with tabs and search; and 'fetch'; https); a\n");
     kprint("          firewall that lets in only answers to what Crimson OS asked,\n");
     kprint("          and internet permission for programs. Downloaded programs are\n");
     kprint("          checked for the Crimson OS signature, and you choose how far to\n");

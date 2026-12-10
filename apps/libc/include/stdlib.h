@@ -13,4 +13,11 @@ long  strtol(const char *s, char **end, int base);
 unsigned long strtoul(const char *s, char **end, int base);
 int   atoi(const char *s);
 void  qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));
+/* (Ed8 V8) */
+long  malloc_size(void *p);
+static inline size_t malloc_usable_size(void *p) { return (size_t)malloc_size(p); }
+#define alloca(n) __builtin_alloca(n)
+double strtod(const char *s, char **end);
+long long strtoll(const char *s, char **end, int base);
+unsigned long long strtoull(const char *s, char **end, int base);
 #endif

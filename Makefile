@@ -71,7 +71,7 @@ WEB_SRC     = apps/web/web.c apps/web/html.c apps/web/dom.c apps/web/css.c apps/
               apps/web/image.c apps/web/cookies.c
 TLS_INC     = -Iapps/libc/include -Iapps/tls -Ithird_party/mbedtls/include -Iapps/build \
               '-DMBEDTLS_USER_CONFIG_FILE="crimson_tls_config.h"'
-TLS_SRC     = $(wildcard third_party/mbedtls/library/*.c) apps/tls/tls_platform.c apps/libc/libc.c
+TLS_SRC     = $(wildcard third_party/mbedtls/library/*.c) apps/tls/tls_platform.c apps/libc/libc.c apps/libc/libm.c
 TLS_OBJ     = $(TLS_SRC:%.c=apps/build/tls/%.o)
 apps/build/tls/%.o: %.c apps/tls/crimson_tls_config.h $(wildcard apps/libc/include/*.h)
 	mkdir -p $(dir $@)
@@ -86,6 +86,28 @@ apps/build/cacerts.h: third_party/certs/cacert.pem tools/mkcerts.py
 $(TLS_APPS:%=apps/build/%): apps/build/libtls.a apps/build/cacerts.h $(WEB_SRC) $(wildcard apps/web/*.h)
 $(TLS_APPS:%=apps/build/%): APP_EXTRA = $(TLS_INC) -Iapps -Iapps/web -Ithird_party/stb -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--no-relax
 $(TLS_APPS:%=apps/build/%): APP_LIBS = $(WEB_SRC) apps/build/libtls.a
+
+# ---------- JavaScript for the Browser (Edition 8 V8) ----------
+# QuickJS (third_party/quickjs, MIT) as apps/build/libjs.a; only the
+# programs in JS_APPS link it.
+JS_APPS  = browser
+JS_SRC   = $(addprefix third_party/quickjs/,quickjs.c libregexp.c libunicode.c cutils.c dtoa.c)
+JS_OBJ   = $(JS_SRC:%.c=apps/build/js/%.o)
+JS_FLAGS = -std=gnu11 -ffreestanding -O2 -fpie -fstack-protector-strong -ffunction-sections -fdata-sections \
+           -D__CRIMSON__ -DCONFIG_VERSION='"2026-06-04"' -Iapps/libc/include -Ithird_party/quickjs
+apps/build/js/%.o: %.c $(wildcard third_party/quickjs/*.h) $(wildcard apps/libc/include/*.h)
+	mkdir -p $(dir $@)
+	$(CC) $(JS_FLAGS) -w -c $< -o $@
+apps/build/libjs.a: $(JS_OBJ)
+	rm -f $@
+	$(AR) rcs $@ $^
+apps/build/js_prelude.h: apps/web/prelude.js tools/mkprelude.py
+	mkdir -p apps/build
+	python3 -I tools/mkprelude.py $< $@
+$(JS_APPS:%=apps/build/%): apps/build/libjs.a apps/web/js.c apps/build/js_prelude.h
+$(JS_APPS:%=apps/build/%): APP_EXTRA = $(TLS_INC) -Iapps -Iapps/web -Ithird_party/stb -isystem third_party/quickjs -D__CRIMSON__ \
+	-ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--no-relax
+$(JS_APPS:%=apps/build/%): APP_LIBS = $(WEB_SRC) apps/web/js.c apps/build/libjs.a apps/build/libtls.a
 
 apps.bin: $(APP_BINS) tools/mkapps.py
 	python3 -I tools/mkapps.py $@ --window "$(strip $(WINDOW_APPS))" $(APP_BINS)

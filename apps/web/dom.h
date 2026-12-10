@@ -54,7 +54,10 @@ struct dom_node *dom_ancestor(struct dom_node *n, const char *tag);  /* n or its
 
 /* All the text inside, joined (malloc'd; free it). */
 char *dom_text_content(const struct dom_node *n);
-/* Parses html as the contents of `parent` (innerHTML). */
-void dom_set_inner_html(struct dom_node *parent, const char *html, long len);
+/* Parses html as the contents of `parent` (innerHTML). What was there goes
+   into graveyard (if given: JavaScript may still hold it), else is freed. */
+void dom_set_inner_html(struct dom_node *parent, const char *html, long len, struct dom_node *graveyard);
+/* The HTML for n's contents (outer = n too). malloc'd. */
+char *dom_html(const struct dom_node *n, int outer);
 
 #endif

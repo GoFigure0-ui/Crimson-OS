@@ -1055,3 +1055,51 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
         (void)px_of;
     }
 }
+
+/* ---------- (Ed8 V8) Selectors for JavaScript: matches(), querySelector() ---------- */
+static struct css_sheet *qsheet;
+
+/* Parses a selector list into qsheet's rules (0 if any part can't be). */
+static int query_parse(const char *sel) {
+    if (!qsheet && !(qsheet = css_new())) return 0;
+    for (struct block *b = qsheet->mem, *n; b; b = n) { n = b->next; free(b); }
+    qsheet->mem = 0;
+    qsheet->nrules = 0;
+    const char *end = sel + strlen(sel);
+    for (const char *p = sel; p < end; ) {
+        const char *q = p;
+        int depth = 0;
+        while (q < end && (depth || *q != ',')) { if (*q == '(' || *q == '[') depth++; else if ((*q == ')' || *q == ']') && depth) depth--; q++; }
+        struct rule r;
+        memset(&r, 0, sizeof r);
+        if (!parse_selector(qsheet, p, q, &r)) return 0;
+        if (qsheet->nrules == qsheet->rules_room) {
+            int room = qsheet->rules_room ? qsheet->rules_room * 2 : 16;
+            struct rule *m = realloc(qsheet->rules, (size_t)room * sizeof *m);
+            if (!m) return 0;
+            qsheet->rules = m; qsheet->rules_room = room;
+        }
+        qsheet->rules[qsheet->nrules++] = r;
+        p = q < end ? q + 1 : q;
+    }
+    return qsheet->nrules > 0;
+}
+
+static int query_one(struct dom_node *n) {
+    if (n->type != DOM_ELEMENT) return 0;
+    for (int i = 0; i < qsheet->nrules; i++) {
+        match_budget = 200000;
+        if (match_from(n, &qsheet->rules[i], qsheet->rules[i].nparts - 1)) return 1;
+    }
+    return 0;
+}
+
+int css_matches(struct dom_node *n, const char *sel) { return query_parse(sel) ? query_one(n) : -1; }
+
+int css_query(struct dom_node *root, const char *sel, struct dom_node **out, int max) {
+    if (!query_parse(sel)) return -1;
+    int n = 0;
+    for (struct dom_node *k = dom_next(root, root); k && n < max; k = dom_next(k, root))
+        if (query_one(k)) out[n++] = k;
+    return n;
+}
