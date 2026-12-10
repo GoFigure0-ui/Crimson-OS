@@ -110,3 +110,25 @@ Crimson OS checks what programs ask for. A file call can now fail with
 
 `programs`, `stop`, `sandbox`, `permissions` and `security` in the shell
 show and manage all of this.
+
+## The Monitor and the watchdog (Edition 7 V9)
+
+The **Monitor** (sidebar, or `monitor` in the shell) is part of Crimson
+OS, not a program, and nothing can stop it. It shows every running program
+as a tree of who started whom, with its memory, CPU, and files opened and
+written. Select one to Quit it, Sandbox it or Trust it. The Activity tab
+shows the security log.
+
+The **watchdog** pauses a program and asks you what to do (Quit it,
+Sandbox it, or Let it continue) when the program:
+- opens 300 files, or looks through 200 folders, within 10 seconds;
+- is refused 5 times within 10 seconds;
+- reaches for `/system`. Programs can't read or change `/system`, and
+  don't even see it in folder listings.
+
+Refusals, alerts and your decisions are saved in `/system/security.log`.
+
+Two harmless test programs let you try all of this yourself:
+- `hog memory`, `hog disk` and `hog programs` test the limits.
+- `snoop files`, `snoop folders`, `snoop secrets` and `snoop pushy` play a
+  spy for the watchdog.

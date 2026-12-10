@@ -74,6 +74,12 @@ struct process {
     char     handed[8][FS_PATH_MAX];
     bool     handed_change[8];       /* false: only to read */
     int      nhanded;
+    /* Ed7 V9: what it has done (the Monitor shows it; the watchdog watches it) */
+    uint32_t opened, wrote, listed, started, refused;
+    uint32_t w_start;                /* the watchdog's 10-second window */
+    uint32_t w_opened, w_listed, w_refused;
+    bool     trusted;                /* "Let it continue": the watchdog leaves it alone */
+    char     last[72];               /* the last thing it did */
 };
 
 static struct process procs[MAX_PROCS];
@@ -632,24 +638,118 @@ static bool sandbox_allows(struct process *p, const char *path, const char *verb
     return true;
 }
 
+/* ---------- The watchdog (Ed7 V9) ----------
+   Watches what each program does, ten seconds at a time. A program that
+   opens or looks through a great many files, keeps trying forbidden
+   things, or reaches for Crimson OS's own security files is stopped where
+   it is (in the middle of its request) while the user decides. */
+#define W_SECONDS  10
+#define W_OPENED   300                    /* files opened in 10 s */
+#define W_LISTED   200                    /* folders looked through in 10 s */
+#define W_REFUSED  5                      /* refusals in 10 s */
+
+static void note(struct process *p, const char *what) {
+    size_t n = strlen(what);
+    if (n > sizeof p->last - 1) n = sizeof p->last - 1;
+    memcpy(p->last, what, n);
+    p->last[n] = '\0';
+}
+
+static void window_roll(struct process *p) {
+    if (timer_ticks() - p->w_start >= W_SECONDS * TIMER_HZ) {
+        p->w_start = timer_ticks();
+        p->w_opened = p->w_listed = p->w_refused = 0;
+    }
+}
+
+/* Asks the user about p, which is doing `why`. Returns false if this
+   request must be refused (sandboxed now); doesn't return if quit. */
+static bool watchdog(struct process *p, const char *why) {
+    if (p->trusted) return true;
+    char text[200], line[120];
+    size_t n = 0;
+    for (const char *t = p->name; *t; t++) text[n++] = *t;
+    for (const char *t = " "; *t; t++) text[n++] = *t;
+    for (const char *t = why; *t && n < sizeof text - 80; t++) text[n++] = *t;
+    for (const char *t = ".\nIt's paused. Programs that do this may be spying or causing damage."; *t && n < sizeof text - 1; t++) text[n++] = *t;
+    text[n] = '\0';
+    n = 0;
+    for (const char *t = "WATCHDOG: "; *t; t++) line[n++] = *t;
+    for (const char *t = why; *t && n < sizeof line - 1; t++) line[n++] = *t;
+    line[n] = '\0';
+    security_alert(p->name, line);
+    static const char *const buttons[3] = { "Quit it", "Sandbox it", "Let it continue" };
+    int c = wm_ask("CRIMSON OS WATCHDOG", text, buttons, 3, 1);
+    if (c == 2) { p->trusted = true; security_log(p->name, "the watchdog was told to let it continue (by you)", true); return true; }
+    if (c == 0) {
+        security_log(p->name, "quit by the watchdog (your choice)", true);
+        p->exit_code = 137;
+        thread_exit();
+    }
+    p->sandboxed = true;                          /* the default, and with no desktop */
+    p->nhanded = 0;
+    make_sandbox_folder(p->name);
+    security_log(p->name, "sandboxed by the watchdog", true);
+    return false;
+}
+
+static uint64_t refuse(struct process *p) {      /* counts it, and the watchdog looks */
+    p->refused++;
+    window_roll(p);
+    if (!p->sandboxed && ++p->w_refused == W_REFUSED)   /* (a sandboxed one is expected to be refused) */
+        watchdog(p, "keeps trying things it isn't allowed to");
+    return DENIED;
+}
+
 static uint64_t sys_files_inner(struct process *p, struct registers *r) {
     char path[FS_PATH_MAX], path2[FS_PATH_MAX];
     if (!get_path(p, r->rdi, path)) return BAD;
+    {
+        char abs[FS_PATH_MAX];
+        if (security_absolute(path[0] ? path : ".", abs, sizeof abs) && security_protection(abs) == 2) {
+            security_log(p->name, "look at Crimson OS's own security files", false);
+            p->refused++;
+            watchdog(p, "reached for Crimson OS's own security files");
+            return DENIED;                            /* never, whatever was chosen */
+        }
+        window_roll(p);
+        if (r->rax == SYS_FILE_READ && r->r10 == 0) {     /* a file opened (read from its start) */
+            p->opened++;
+            char what[FS_PATH_MAX + 8] = "open ";
+            size_t k = 5;
+            for (const char *t = abs; *t && k < sizeof what - 1; t++) what[k++] = *t;
+            what[k] = '\0';
+            note(p, what);
+            if (++p->w_opened == W_OPENED && !watchdog(p, "is opening a great many files quickly")) return DENIED;
+        }
+        if (r->rax == SYS_DIR_LIST && user_range(p, r->rsi, 8) && *(uint64_t *)(uintptr_t)r->rsi == 0) {
+            p->listed++;
+            if (++p->w_listed == W_LISTED && !watchdog(p, "is looking through a great many folders quickly")) return DENIED;
+        }
+        if (r->rax == SYS_FILE_WRITE) {
+            p->wrote++;
+            char what[FS_PATH_MAX + 8] = "write ";
+            size_t k = 6;
+            for (const char *t = abs; *t && k < sizeof what - 1; t++) what[k++] = *t;
+            what[k] = '\0';
+            note(p, what);
+        }
+    }
     if (p->sandboxed) {
         bool listing = r->rax == SYS_DIR_LIST;
         const char *verb = r->rax == SYS_FILE_READ || r->rax == SYS_FILE_INFO ? "read" :
                            listing ? "look in" : "change";
-        if (!sandbox_allows(p, path[0] ? path : ".", verb, listing)) return DENIED;
+        if (!sandbox_allows(p, path[0] ? path : ".", verb, listing)) return refuse(p);
         if (r->rax == SYS_RENAME) {
             if (!get_path(p, r->rsi, path2)) return BAD;
-            if (!sandbox_allows(p, path2, "change", false)) return DENIED;
+            if (!sandbox_allows(p, path2, "change", false)) return refuse(p);
         }
     }
     bool change = r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_DELETE || r->rax == SYS_MKDIR || r->rax == SYS_RENAME;
-    if (change && !may_change(p, path)) return DENIED;
+    if (change && !may_change(p, path)) return refuse(p);
     if (r->rax == SYS_RENAME) {                    /* both ends of a move */
         if (!get_path(p, r->rsi, path2)) return BAD;
-        if (!may_change(p, path2)) return DENIED;
+        if (!may_change(p, path2)) return refuse(p);
     }
     if (r->rax == SYS_FILE_WRITE) {                /* how much it writes */
         struct fs_info info;
@@ -660,7 +760,7 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
         }
         if (p->written + r->rdx > DISK_LIMIT && !(p->granted & PERM_DISK)) {
             if (!security_ask(p->name, PERM_DISK, "write more than 256 MB to the disk",
-                              "That's a lot for one program: it could be filling the disk.")) return DENIED;
+                              "That's a lot for one program: it could be filling the disk.")) return refuse(p);
             p->granted |= PERM_DISK;
         }
         p->written += r->rdx;
@@ -700,7 +800,11 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
             if (path[0] && !st.is_dir) return fs_status(FS_ERR_NOT_DIR);
             size_t cursor = (size_t)*(uint64_t *)(uintptr_t)r->rsi;
             struct fs_entry fe;
-            if (!fs_list(path, &cursor, &fe)) return 0;
+            char where[FS_PATH_MAX];
+            bool top = security_absolute(path[0] ? path : ".", where, sizeof where) && where[1] == '\0';
+            do {                                   /* (programs don't see /system at all) */
+                if (!fs_list(path, &cursor, &fe)) return 0;
+            } while (top && strcmp(fe.name, "system") == 0);
             *(uint64_t *)(uintptr_t)r->rsi = cursor;
             struct user_entry *ue = (struct user_entry *)(uintptr_t)r->rdx;
             memset(ue, 0, sizeof *ue);
@@ -762,14 +866,16 @@ static uint64_t sys_launch(struct process *p, struct registers *r) {
     for (const char *t = head; *t; t++) what[n++] = *t;
     for (const char *t = name; *t && n < sizeof what - 1; t++) what[n++] = *t;
     what[n] = '\0';
-    if (p->sandboxed) { security_log(p->name, what, false); return DENIED; }
+    if (p->sandboxed) { security_log(p->name, what, false); return refuse(p); }
     if (r->rdx == 1 && !security_ask(p->name, PERM_TERMINAL, what,
-                                     "A terminal can run any command, even ones that erase files.")) return DENIED;
+                                     "A terminal can run any command, even ones that erase files.")) return refuse(p);
+    p->started++;
+    note(p, what);
     if (r->rdx != 1) {                             /* not too many at once */
         int children = 0;
         for (int i = 0; i < MAX_PROCS; i++)
             if (procs[i].used && procs[i].parent == p->thread && thread_alive(procs[i].thread)) children++;
-        if (children >= MAX_CHILDREN) { security_log(p->name, "start more than 8 programs at once", false); return DENIED; }
+        if (children >= MAX_CHILDREN) { security_log(p->name, "start more than 8 programs at once", false); return refuse(p); }
     }
     if (r->rdx == 1) {
         size_t n = strlen(name);
@@ -1016,4 +1122,50 @@ void cmd_stop(const char *args) {
     if (!thread_kill(tid)) { kprint("It couldn't be stopped.\n"); return; }
     security_log(name, "stopped (by you)", true);
     kprint(name); kprint(" stopped.\n");
+}
+
+/* ---------- For the Monitor (Ed7 V9) ---------- */
+size_t process_snapshot(struct process_info *out, size_t max) {
+    struct thread_info th[THREAD_MAX];
+    size_t nth = thread_list(th, THREAD_MAX);
+    size_t n = 0;
+    mutex_lock(&proc_lock);
+    for (int i = 0; i < MAX_PROCS && n < max; i++) {
+        struct process *q = &procs[i];
+        if (!q->used || q->thread < 0 || !thread_alive(q->thread)) continue;
+        struct process_info *o = &out[n++];
+        memset(o, 0, sizeof *o);
+        o->id = q->thread;
+        o->parent = q->parent;
+        memcpy(o->name, q->name, NAME_MAX);
+        o->memory_kb = (q->image_hi - q->image_lo + (q->brk - q->heap_lo) + USER_STACK_SIZE) / 1024;
+        for (size_t k = 0; k < nth; k++) if (th[k].id == q->thread) { o->cpu_ticks = th[k].cpu_ticks; o->started_tick = th[k].started; }
+        o->opened = q->opened; o->wrote = q->wrote; o->listed = q->listed;
+        o->launched = q->started; o->refused = q->refused;
+        o->sandboxed = q->sandboxed; o->windowed = q->windowed; o->trusted = q->trusted;
+        memcpy(o->last, q->last, sizeof o->last);
+    }
+    mutex_unlock(&proc_lock);
+    return n;
+}
+
+bool process_action(int id, int action) {
+    mutex_lock(&proc_lock);
+    struct process *q = NULL;
+    for (int i = 0; i < MAX_PROCS; i++)
+        if (procs[i].used && procs[i].thread == id && thread_alive(id)) q = &procs[i];
+    if (!q) { mutex_unlock(&proc_lock); return false; }
+    char name[NAME_MAX];
+    memcpy(name, q->name, NAME_MAX);
+    bool ok = true;
+    if (action == PA_SANDBOX) { q->sandboxed = true; q->nhanded = 0; }
+    else if (action == PA_UNSANDBOX) q->sandboxed = false;
+    else if (action == PA_TRUST) q->trusted = true;
+    mutex_unlock(&proc_lock);
+    if (action == PA_QUIT) ok = thread_kill(id);
+    if (action == PA_SANDBOX) make_sandbox_folder(name);
+    static const char *const said[] = { "quit (from the Monitor)", "sandboxed (from the Monitor)",
+                                        "let out of the sandbox (from the Monitor)", "trusted: the watchdog leaves it alone (from the Monitor)" };
+    if (ok) security_log(name, said[action], true);
+    return ok;
 }

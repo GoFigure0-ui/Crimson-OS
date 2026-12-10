@@ -10,6 +10,7 @@
 #include "thread.h"
 #include "timer.h"
 #include "wm.h"
+#include "rtc.h"
 
 #define NAME_LEN 32
 
@@ -67,10 +68,80 @@ int security_protection(const char *abs_path) {
 }
 
 /* ---------- The log ---------- */
-#define LOG_MAX 64
-static struct { uint32_t tick; char name[NAME_LEN]; char what[88]; bool allowed; } log_[LOG_MAX];
+#define LOG_MAX 200
+static struct security_entry log_[LOG_MAX];
 static int log_next, log_count;
+static uint32_t log_total;
 static struct mutex log_lock = MUTEX_INIT;
+
+/* Kept on the disk too (not plain starts): when, what, who. */
+#define LOG_FILE "/system/security.log"
+#define LOG_FILE_MAX (64 * 1024)
+static void two(char *o, int v) { o[0] = (char)('0' + v / 10 % 10); o[1] = (char)('0' + v % 10); }
+static void save_entry(const struct security_entry *e) {
+    struct fs_stat st;
+    if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
+    uint64_t size;
+    if (fs_size(LOG_FILE, &size) == FS_OK && size > LOG_FILE_MAX)        /* full: start again */
+        fs_write(LOG_FILE, "(older entries were removed)\n", 29);
+    char line[200];
+    size_t n = 0;
+    struct rtc_date d; struct rtc_time t;
+    if (rtc_read_date(&d) && rtc_read(&t)) {
+        two(line, d.year / 100); two(line + 2, d.year % 100); line[4] = '-'; two(line + 5, d.month); line[7] = '-';
+        two(line + 8, d.day); line[10] = ' '; two(line + 11, t.hour); line[13] = ':'; two(line + 14, t.minute);
+        n = 16;
+    }
+    const char *kind = e->kind == LOG_ALERT ? "  ALERT    " : e->kind == LOG_REFUSED ? "  REFUSED  " : "  ok       ";
+    for (const char *p = kind; *p; p++) line[n++] = *p;
+    for (const char *p = e->name; *p && n < 60; p++) line[n++] = *p;
+    line[n++] = ':'; line[n++] = ' ';
+    for (const char *p = e->what; *p && n < sizeof line - 2; p++) line[n++] = *p;
+    line[n++] = '\n';
+    fs_append(LOG_FILE, line, n);
+    if (fs_has_changes()) fs_sync();
+}
+
+static void add_entry(const char *name, const char *what, int kind) {
+    struct security_entry e;
+    e.tick = timer_ticks();
+    e.kind = kind;
+    size_t n = strlen(name); if (n > sizeof e.name - 1) n = sizeof e.name - 1;
+    memcpy(e.name, name, n); e.name[n] = '\0';
+    n = strlen(what); if (n > sizeof e.what - 1) n = sizeof e.what - 1;
+    memcpy(e.what, what, n); e.what[n] = '\0';
+    mutex_lock(&log_lock);
+    log_[log_next] = e;
+    log_next = (log_next + 1) % LOG_MAX;
+    if (log_count < LOG_MAX) log_count++;
+    log_total++;
+    mutex_unlock(&log_lock);
+    bool routine = kind == LOG_OK && strncmp(what, "start", 5) == 0;
+    /* At most 20 saved in 10 seconds, so a program can't wear the disk out
+       by being refused over and over (alerts are always saved). */
+    static uint32_t window_at, saved;
+    static bool said_more;
+    if (timer_ticks() - window_at >= 10 * TIMER_HZ) { window_at = timer_ticks(); saved = 0; said_more = false; }
+    if (!routine && (kind == LOG_ALERT || saved < 20)) { saved++; save_entry(&e); }
+    else if (!routine && !said_more) {
+        said_more = true;
+        struct security_entry more = e;
+        memcpy(more.what, "(more like this; not all saved)", 32);
+        save_entry(&more);
+    }
+}
+
+void security_alert(const char *name, const char *what) { add_entry(name, what, LOG_ALERT); }
+
+bool security_entry(int k, struct security_entry *out) {
+    mutex_lock(&log_lock);
+    bool ok = k >= 0 && k < log_count;
+    if (ok) *out = log_[(log_next - 1 - k + LOG_MAX) % LOG_MAX];
+    mutex_unlock(&log_lock);
+    return ok;
+}
+
+uint32_t security_log_count(void) { return log_total; }
 
 static void copy_cut(char *dst, size_t max, const char *src) {
     size_t n = strlen(src);
@@ -80,14 +151,7 @@ static void copy_cut(char *dst, size_t max, const char *src) {
 }
 
 void security_log(const char *name, const char *what, bool allowed) {
-    mutex_lock(&log_lock);
-    log_[log_next].tick = timer_ticks();
-    copy_cut(log_[log_next].name, NAME_LEN, name);
-    copy_cut(log_[log_next].what, sizeof log_[0].what, what);
-    log_[log_next].allowed = allowed;
-    log_next = (log_next + 1) % LOG_MAX;
-    if (log_count < LOG_MAX) log_count++;
-    mutex_unlock(&log_lock);
+    add_entry(name, what, allowed ? LOG_OK : LOG_REFUSED);
 }
 
 void cmd_security(const char *args) {
@@ -100,11 +164,12 @@ void cmd_security(const char *args) {
         kprint_dec(s / 60); kputc(':');
         if (s % 60 < 10) kputc('0');
         kprint_dec(s % 60);
-        kprint(log_[i].allowed ? "  ok      " : "  REFUSED ");
+        kprint(log_[i].kind == LOG_ALERT ? "  ALERT   " : log_[i].kind == LOG_REFUSED ? "  REFUSED " : "  ok      ");
         kprint(log_[i].name); kprint(": "); kprint(log_[i].what); kputc('\n');
     }
     mutex_unlock(&log_lock);
-    if (log_count) kprint("(times are minutes:seconds since Crimson OS started)\n");
+    if (log_count) kprint("(times are minutes:seconds since Crimson OS started; refusals, alerts and your\n"
+                          " decisions are also kept in /system/security.log)\n");
 }
 
 /* ---------- Remembered decisions: /system/permissions ----------

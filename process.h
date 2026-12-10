@@ -5,6 +5,8 @@
 
 #include <stdbool.h>
 #include "isr.h"
+#include <stddef.h>
+#include <stdint.h>
 
 /* Where programs live in memory (their own page tables map it). */
 #define USER_BASE       0x0000008000000000ull   /* 512 GiB: the second top-level page table entry */
@@ -23,6 +25,20 @@ bool apps_spawn(const char *name, const char *args);
    window of its own (an "app") or works in a terminal. */
 int  apps_count(void);
 bool apps_info(int i, char *name, bool *windowed);
+/* Ed7 V9: what the Monitor shows about each running program. */
+struct process_info {
+    int      id, parent;              /* thread ids (parent -1: you started it) */
+    char     name[32];
+    uint64_t memory_kb;
+    uint32_t cpu_ticks, started_tick;
+    uint32_t opened, wrote, listed, launched, refused;
+    bool     sandboxed, windowed, trusted;
+    char     last[72];                /* the last thing it did */
+};
+size_t process_snapshot(struct process_info *out, size_t max);
+enum { PA_QUIT, PA_SANDBOX, PA_UNSANDBOX, PA_TRUST };
+bool   process_action(int id, int action);
+
 /* Ed7 V8: the shell's `programs`, `sandbox` and `stop`. */
 void cmd_programs(const char *args);
 void cmd_sandbox(const char *args);

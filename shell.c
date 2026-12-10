@@ -21,6 +21,7 @@
 #include "acpi.h"
 #include "editor.h"
 #include "security.h"
+#include "monitor.h"
 #include "gfx.h"
 #include "mouse.h"
 #include "thread.h"
@@ -330,7 +331,8 @@ static void cmd_about(const char *args) {
     kprint("          Files, Calendar), BMP pictures any computer can open, and a bootloader\n");
     kprint("          of its own (GRUB works too). Programs are watched: protected\n");
     kprint("          places, terminals and big appetites need your OK, and any\n");
-    kprint("          program can be sandboxed ('programs', 'security').\n");
+    kprint("          program can be sandboxed. The Monitor (built in) and the\n");
+    kprint("          watchdog keep an eye on what programs do ('monitor').\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
@@ -399,6 +401,7 @@ static const struct command commands[] = {
     { "ai",      "ai <question>: ask the built-in AI (a small model; Ctrl+C stops it)", cmd_ai },
     { "do",      "do <request>: the AI picks a command, and asks before changing files or switching off", cmd_do },
     { "SECURITY COMMANDS", NULL, NULL},
+    { "monitor", "open the Monitor: what programs are doing, and the watchdog's alerts", cmd_monitor },
     { "programs", "list the running programs: memory, who started them, sandboxed or not", cmd_programs },
     { "stop",    "stop <id|name>: end a program", cmd_stop },
     { "sandbox", "sandbox [off] <id|name>: shut a program in its own folder; sandbox run <program>: start one that way", cmd_sandbox },

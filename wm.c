@@ -36,6 +36,7 @@
 #include "shell.h"
 #include "fs.h"
 #include "process.h"
+#include "monitor.h"
 
 #define C_BG    0x000000
 #define C_FG    0xC2C3C7
@@ -911,7 +912,7 @@ static bool set_canvas_size(int i, int x, int y, int cw, int ch) {
 #define SB_TOP    12
 #define SB_FOOT_N 3
 enum { R_HEAD, R_ITEM };
-enum { A_NONE, A_TERMINAL, A_SPAWN };
+enum { A_NONE, A_TERMINAL, A_SPAWN, A_MONITOR };
 struct sb_row {
     uint8_t kind, section, action;
     char label[32];
@@ -984,6 +985,7 @@ static void sb_build(void) {
     int count = apps_count();
     sb_add(R_HEAD, 0, A_NONE, "", 0, "", "");
     sb_add(R_ITEM, 0, A_TERMINAL, "Terminal", 8, "", "");
+    sb_add(R_ITEM, 0, A_MONITOR, "Monitor", 7, "built in", "");
     for (int i = 0; i < count; i++) {
         if (!apps_info(i, name, &windowed) || !windowed) continue;
         char label[32];
@@ -1129,6 +1131,7 @@ static void sb_activate(int v) {
     swallow_until = timer_ticks() + TIMER_HZ / 2;
     swallow_x = mx; swallow_y = my;
     if (action == A_TERMINAL) wm_new_terminal(80, 25, arg[0] ? arg : NULL);
+    else if (action == A_MONITOR) monitor_open();
     else apps_spawn(arg, "");
 }
 
@@ -1173,6 +1176,13 @@ static struct {
 } ask;
 static struct mutex ask_lock = MUTEX_INIT;
 static struct console *ask_keys;
+static volatile int raise_req = -1;
+
+void wm_raise(int id) {
+    raise_req = id;
+    pending = true;
+    thread_wake(&wake_obj);
+}
 static int desktop_tid = -1;
 
 static int ask_lines(int *widest) {
@@ -1608,6 +1618,7 @@ void wm_run(void) {
     thread_set_console(NULL);
     thread_set_name("desktop");
     desktop_tid = thread_id();
+    thread_protect();
     uint32_t last_clock = timer_ticks();
     for (;;) {
         uint64_t f = irq_save();
@@ -1621,6 +1632,11 @@ void wm_run(void) {
         if (sb_open) { char k; while (sb_open && (k = console_take_key(sb_keys))) sb_key(k); }
         answer_open_request();
         answer_terminal_requests();
+        if (raise_req >= 0) {                                /* wm_raise() */
+            int id = raise_req;
+            raise_req = -1;
+            if (id < MAX_WINDOWS && wins[id].used) focus_window(id);
+        }
         check_closing();
         console_take_any_change();
         for (int k = 0; k < norder; k++) update_window(order[k]);

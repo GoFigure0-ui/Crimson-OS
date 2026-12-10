@@ -29,6 +29,7 @@ struct thread {
     uint32_t cpu_ticks, started;
     int      locks_held;
     bool     kill_pending;
+    bool     system;              /* part of Crimson OS (desktop, Monitor): can't be stopped */
     void    *console;             /* where it prints (NULL: the main console) */
     uint32_t cwd;                 /* current folder (0: the top) */
     /* The SSE (floating-point) registers while not running, saved with
@@ -197,6 +198,8 @@ bool thread_waiting_on(int id, const void *obj) {
     return false;
 }
 
+void thread_protect(void) { threads[current].system = true; }
+
 void thread_kill_console(const void *c) {
     for (int i = 0; i < THREAD_MAX; i++)
         if (alive(&threads[i]) && threads[i].console == c && i != current) thread_kill(threads[i].id);
@@ -208,7 +211,7 @@ bool thread_kill(int id) {
     bool ok = false;
     for (int i = 0; i < THREAD_MAX; i++) {
         struct thread *t = &threads[i];
-        if (t->state == T_FREE || t->state == T_DEAD || t->id != id || i == idle || i == current) continue;
+        if (t->state == T_FREE || t->state == T_DEAD || t->id != id || i == idle || i == current || t->system) continue;
         if (t->locks_held > 0) t->kill_pending = true;   /* stops when it unlocks */
         else t->state = T_DEAD;
         ok = true;

@@ -43,8 +43,16 @@ bool security_ask(const char *name, uint32_t perm, const char *what, const char 
    (for sandboxed programs). */
 bool security_ask_once(const char *name, const char *what, const char *why);
 
-/* Remembers something for the log. */
+/* Remembers something for the log. Refusals, alerts and your decisions
+   are also kept on the disk, in /system/security.log (Ed7 V9). */
 void security_log(const char *name, const char *what, bool allowed);
+void security_alert(const char *name, const char *what);   /* the watchdog */
+
+/* The log for the Monitor: entry k (0 = newest). False past the end. */
+enum { LOG_OK, LOG_REFUSED, LOG_ALERT };
+struct security_entry { uint32_t tick; int kind; char name[32]; char what[88]; };
+bool security_entry(int k, struct security_entry *out);
+uint32_t security_log_count(void);         /* goes up by one with every entry */
 
 /* Shell commands */
 void cmd_security(const char *args);      /* the log */

@@ -49,6 +49,9 @@ bool      wm_take_event(int id, struct wm_event *e);   /* a mouse event, if any 
    Waits for the user and returns the button's number (0 = first), or -1
    if there's no desktop. `def` is the button Enter picks (Esc picks the
    last). Questions from several threads wait their turn. */
+/* (Ed7 V9) Brings window `id` to the front, from any thread. */
+void wm_raise(int id);
+
 int  wm_ask(const char *title, const char *text, const char *const *buttons, int nbuttons, int def);
 
 /* Size of the first terminal window, for the main console at boot. */

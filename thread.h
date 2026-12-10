@@ -50,6 +50,8 @@ void thread_wake(const void *obj);
 /* Stops a thread. Refuses threads 1 (the shell) and the idle thread. A
    thread holding a lock stops as soon as it lets go of it. */
 bool thread_kill(int id);
+/* (Ed7 V9) The running thread becomes part of Crimson OS: nothing can stop it. */
+void thread_protect(void);
 
 /* Each thread has a console it prints to and reads keys from (its window,
    in the desktop), and a current folder. New threads start with their
