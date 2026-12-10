@@ -1,5 +1,6 @@
 CC            = x86_64-elf-gcc
 AS            = x86_64-elf-as
+AR            = x86_64-elf-ar
 # Only for `make iso-grub` (the default CD uses boot/, MyOS's own loader).
 # The i686 GRUB is fine: it boots on any PC BIOS and can load a 64-bit kernel.
 GRUB_MKRESCUE = i686-elf-grub-mkrescue
@@ -56,8 +57,32 @@ WINDOW_APPS = calendar,editor,files,paint                 # these open a window:
 
 apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
 	mkdir -p apps/build
-	$(CC) $(APP_CFLAGS) -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
-		-o $@ apps/crt0.s $< apps/libmyos.c apps/libui.c -lgcc
+	$(CC) $(APP_CFLAGS) $(APP_EXTRA) -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
+		-o $@ apps/crt0.s $< apps/libmyos.c apps/libui.c $(APP_LIBS) -lgcc
+
+# ---------- HTTPS for programs (Edition 8 V4) ----------
+# Mbed TLS (third_party/mbedtls, Apache-2.0) with Crimson OS's settings
+# (apps/tls), the small C library it needs (apps/libc), and the trusted root
+# certificates (third_party/certs), all in apps/build/libtls.a. Only the
+# programs in TLS_APPS link it.
+TLS_APPS    = fetch
+TLS_INC     = -Iapps/libc/include -Iapps/tls -Ithird_party/mbedtls/include -Iapps/build \
+              '-DMBEDTLS_USER_CONFIG_FILE="crimson_tls_config.h"'
+TLS_SRC     = $(wildcard third_party/mbedtls/library/*.c) apps/tls/tls_platform.c apps/libc/libc.c
+TLS_OBJ     = $(TLS_SRC:%.c=apps/build/tls/%.o)
+apps/build/tls/%.o: %.c apps/tls/crimson_tls_config.h $(wildcard apps/libc/include/*.h)
+	mkdir -p $(dir $@)
+	$(CC) -std=gnu99 -ffreestanding -O2 -fpie -fstack-protector-strong -ffunction-sections -fdata-sections \
+		-Ithird_party/mbedtls/library $(TLS_INC) -c $< -o $@
+apps/build/libtls.a: $(TLS_OBJ)
+	rm -f $@
+	$(AR) rcs $@ $^
+apps/build/cacerts.h: third_party/certs/cacert.pem tools/mkcerts.py
+	mkdir -p apps/build
+	python3 -I tools/mkcerts.py $< $@
+$(TLS_APPS:%=apps/build/%): apps/build/libtls.a apps/build/cacerts.h
+$(TLS_APPS:%=apps/build/%): APP_EXTRA = $(TLS_INC) -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--no-relax
+$(TLS_APPS:%=apps/build/%): APP_LIBS = apps/build/libtls.a
 
 apps.bin: $(APP_BINS) tools/mkapps.py
 	python3 -I tools/mkapps.py $@ --window "$(strip $(WINDOW_APPS))" $(APP_BINS)

@@ -183,3 +183,24 @@ The test program `chatty` tries all of this:
 - `chatty page <name>` connects and shows the start of the answer;
 - `chatty flood` connects 40 times quickly, so the watchdog steps in.
 
+## HTTPS and a small C library (Edition 8 V4)
+
+`fetch` is now a program, and it handles https.
+
+- **Encryption** comes from Mbed TLS 3.6.8 (Apache-2.0, in
+  `third_party/mbedtls`), with Crimson OS's settings in
+  `apps/tls/crimson_tls_config.h`.
+- **Certificate checks** are against Mozilla's list of trusted roots
+  (`third_party/certs`, built in).
+- **Randomness** comes only from the CPU's hardware generator, through
+  `random_bytes()`.
+- **A site that can't prove who it is gets refused,** and the reason is
+  shown.
+- **Other programs can use HTTPS too:** add them to `TLS_APPS` in the
+  Makefile so they link `apps/build/libtls.a`.
+
+`apps/libc` is a small standard C library: `string.h`, `stdlib.h`,
+`stdio.h` (`snprintf`/`printf`), `time.h`, `inttypes.h` and `assert.h`.
+It's built on libmyos, so ordinary C code (like Mbed TLS) builds for
+Crimson OS unchanged.
+

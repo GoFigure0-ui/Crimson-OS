@@ -14,6 +14,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 /* Early in kernel_main, before anything is mapped with NX. */
 void hardening_init(void);
@@ -24,6 +25,11 @@ bool cpu_has_smap(void);
 
 /* Not secure enough for keys, but unpredictable enough for placement. */
 uint64_t random64(void);
+
+/* (Ed8 V4) Random numbers good enough for encryption keys: straight from
+   the CPU's own generator (RDRAND). False if the CPU has none, or it
+   failed; nothing weaker is passed off instead. */
+bool random_strong(void *out, size_t len);
 
 /* RFLAGS.AC: with SMAP on, the kernel may touch user memory only while
    it's set. Plain pushf/popf, so it works on every CPU. */

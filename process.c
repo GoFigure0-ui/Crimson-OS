@@ -549,6 +549,7 @@ enum {
     SYS_LAUNCH, SYS_WIN_TITLE,                       /* V4: start another program; window title */
     SYS_CLIP_SET, SYS_CLIP_GET,                      /* V6: the clipboard */
     SYS_NET_CONNECT, SYS_NET_SEND, SYS_NET_RECV, SYS_NET_CLOSE,   /* Ed8 V3: the internet */
+    SYS_RANDOM,                                      /* Ed8 V4: random numbers for encryption */
 };
 
 #define HEAP_LIMIT(p) ((p)->stack_top - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
@@ -1116,6 +1117,10 @@ void syscall_handler(struct registers *r) {
             r->rax = (uint64_t)net_recv((int)r->rdi, (void *)(uintptr_t)r->rsi, r->rdx, (uint32_t)(r->r10 > 600000 ? 600000 : r->r10), p->thread);
             return;
         case SYS_NET_CLOSE: net_close((int)r->rdi, p->thread); r->rax = 0; return;
+        case SYS_RANDOM:                               /* (buffer, length up to 4096) */
+            if (r->rsi > 4096 || !user_range(p, r->rdi, r->rsi)) { r->rax = BAD; return; }
+            r->rax = random_strong((void *)(uintptr_t)r->rdi, r->rsi) ? 0 : (uint64_t)-37;
+            return;
         case SYS_WIN_TITLE: {                          /* (title, taskbar name) */
             char title[FS_PATH_MAX], task[FS_PATH_MAX];
             if (p->window < 0 || !get_path(p, r->rdi, title) || !get_path(p, r->rsi, task)) { r->rax = BAD; return; }

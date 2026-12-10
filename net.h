@@ -32,6 +32,5 @@ void cmd_ping(const char *args);
 void cmd_dhcp(const char *args);
 void cmd_firewall(const char *args);
 void cmd_lookup(const char *args);
-void cmd_fetch(const char *args);
 
 #endif

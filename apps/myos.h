@@ -22,6 +22,7 @@ long uptime_ms(void);
 /* Memory */
 void *malloc(long size);             /* 0 if there's no more */
 void  free(void *ptr);
+long  malloc_size(void *ptr);        /* how big a block from malloc() is (at least what was asked) */
 
 /* Files and folders. Paths work like in the shell ("notes", "/a/b", "../x"),
    starting from the folder the program was run in. Functions returning
@@ -113,6 +114,11 @@ int  net_connect(const char *host, int port);            /* a handle >= 0 */
 long net_send(int h, const void *data, long len);         /* bytes sent */
 long net_recv(int h, void *buf, long max, long wait_ms);  /* bytes; 0 = they closed; -31 = nothing in time */
 void net_close(int h);
+
+/* (Edition 8 V4) Random bytes good enough for encryption keys, from the
+   CPU's hardware generator; up to 4096 at a time. 0 = done; negative if
+   the computer has no such generator. */
+int  random_bytes(void *buf, long len);
 
 /* ---------- Window pieces (Edition 7 V4, libui.c) ----------
    Buttons, a text box and dialogs in the MyOS look, for programs with

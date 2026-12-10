@@ -90,6 +90,22 @@ void hardening_init(void) {
     __stack_chk_guard &= ~(uintptr_t)0xFF;        /* a zero byte stops string overflows from copying past it */
 }
 
+bool random_strong(void *out, size_t len) {
+    if (!has_rdrand) return false;
+    uint8_t *o = out;
+    while (len) {
+        uint64_t r = 0;
+        unsigned char ok = 0;
+        for (int tries = 0; tries < 10 && !ok; tries++)      /* (Intel: retry up to 10 times) */
+            __asm__ volatile ("rdrand %0; setc %1" : "=r"(r), "=qm"(ok));
+        if (!ok) return false;
+        size_t n = len < 8 ? len : 8;
+        for (size_t i = 0; i < n; i++) o[i] = (uint8_t)(r >> (8 * i));
+        o += n; len -= n;
+    }
+    return true;
+}
+
 bool cpu_has_nx(void)   { return has_nx; }
 bool cpu_has_smep(void) { return has_smep; }
 bool cpu_has_smap(void) { return has_smap; }
