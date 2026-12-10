@@ -9,7 +9,11 @@
      - an inline element holding blocks (a link around a whole card, say)
        is treated as a block;
      - tables size their columns from what's in them; flex rows sit side by
-       side; list items get a bullet or a number.
+       side; list items get a bullet or a number;
+     - floats go to the left or right, and lines beside them (in the same
+       formatting context, see "Floats" below) are shortened; clear moves
+       a box below them;
+     - grids put their items in columns from grid-template-columns.
    Letters are Crimson OS's 8x16 font, 1, 2 or 3 times over for bigger text. */
 #include <string.h>
 #include <stdlib.h>
@@ -106,7 +110,7 @@ static void mark_blockish(struct dom_node *root) {
     for (struct dom_node *n = root; n; n = dom_next(n, root)) {
         const struct css_style *st = style(n);
         if (!st || st->display == D_NONE) continue;
-        if (block_level(st->display) && !is_control(n)) {
+        if (block_level(st->display) && !is_control(n) && !st->floating) {   /* (a float inside a line stays a float) */
             for (struct dom_node *p = n->parent; p && p->type == DOM_ELEMENT && p->style && p->style->display == D_INLINE && !(p->flags & F_BLOCKISH); p = p->parent)
                 p->flags |= F_BLOCKISH;
         }
@@ -238,7 +242,7 @@ static void measure_children(struct dom_node *n, int *mn, int *mx, int depth) {
         int a = 0, b = 0;
         measure(c, &a, &b, depth + 1);
         if (a > *mn) *mn = a;
-        if (is_block(c)) {
+        if (is_block(c) && !c->style->floating) {                   /* (floats sit beside what follows) */
             if (line_max > best_max) best_max = line_max;
             line_max = 0;
             if (b > best_max) best_max = b;
@@ -268,6 +272,24 @@ static void measure_now(struct dom_node *n, int *mn, int *mx, int depth) {
             if (a > *mn) *mn = a;
             if (b > *mx) *mx = b;
         }
+    } else if (st->grid && (st->grid_n || st->grid_min > 0) && st->display != D_TABLE) {
+        /* a grid: its columns side by side (fixed ones as given, the rest as wide as the widest item) */
+        int imn = 0, imx = 0;
+        for (struct dom_node *c = n->first; c; c = c->next) {
+            if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
+            int a = 0, b = 0;
+            measure(c, &a, &b, depth + 1);
+            if (a > imn) imn = a;
+            if (b > imx) imx = b;
+        }
+        int k = st->grid_n ? st->grid_n : 1, gap = st->col_gap * zoom * (k - 1);
+        for (int i = 0; i < k; i++) {
+            const struct css_len *t = st->grid_n ? &st->grid_cols[i] : 0;
+            if (t && t->unit == 'p') { *mn += t->v * zoom; *mx += t->v * zoom; }
+            else if (!t) { int g = st->grid_min * zoom; *mn += imn > g ? imn : g; *mx += imx > g ? imx : g; }
+            else { *mn += imn; *mx += imx; }
+        }
+        *mn += gap; *mx += gap;
     } else if (st->display == D_ROW || (st->display == D_FLEX && st->flex_row)) {
         for (struct dom_node *c = n->first; c; c = c->next) {
             if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
@@ -297,6 +319,105 @@ static void shift_range(int from, int to, int dx, int dy) {
     }
 }
 static void shift_items(int from, int dx, int dy) { shift_range(from, L->n, dx, dy); }
+
+/* ---------- Floats ----------
+   Floats live in a "formatting context": the page, and every box that keeps
+   its floats to itself (a float, an inline-block, a table cell, a flex or
+   grid item, overflow:hidden, a box with a background or border...). Inside
+   one, everything is laid out where it will stay (no laying out at y=0 and
+   moving later), so the floats' places are real page coordinates and lines
+   further down, even in other blocks, can be shortened beside them. */
+#define FAR 1000000000
+struct flt { int x0, x1, top, bottom; unsigned char side; };
+struct fctx { struct flt *f; int n, room, min_top, low[3]; };
+#define FC_MAX 256
+static struct fctx fc_stack[FC_MAX];            /* contexts inside contexts (laid out depth first) */
+static int fc_depth;
+static struct fctx *FC;                         /* the context being laid out (never 0 inside layout_page) */
+static int want_bfc;                            /* (set just before layout_block: "this box is its own context") */
+
+/* Starts a context; returns what to give fc_end (0: too deep, the one around it goes on). */
+static int fc_begin(void) {
+    if (fc_depth >= FC_MAX) return 0;
+    struct fctx *fc = &fc_stack[fc_depth++];
+    memset(fc, 0, sizeof *fc);
+    fc->min_top = fc->low[1] = fc->low[2] = -FAR;
+    FC = fc;
+    return 1;
+}
+/* Ends it; returns where its lowest float ends (-FAR: none). */
+static int fc_end(int began) {
+    if (!began || !FC) return -FAR;
+    int b = FC->low[1] > FC->low[2] ? FC->low[1] : FC->low[2];
+    free(FC->f);
+    FC->f = 0;
+    fc_depth--;
+    FC = fc_depth ? &fc_stack[fc_depth - 1] : 0;
+    return b;
+}
+
+/* The room beside the floats for something at [y, y+h) in [x, x+w): *lx..*rx.
+   Returns where the first of the floats in the way ends (FAR: none in the way). */
+static int fc_edges(int y, int h, int x, int w, int *lx, int *rx) {
+    int l = x, r = x + w, next = FAR;
+    if (h < 1) h = 1;
+    if (FC) for (int i = 0; i < FC->n; i++) {
+        struct flt *f = &FC->f[i];
+        if (f->top >= y + h || f->bottom <= y) continue;
+        if (f->side == 1) { if (f->x1 > l) l = f->x1; }
+        else if (f->x0 < r) r = f->x0;
+        if (f->bottom < next) next = f->bottom;
+    }
+    if (r < l) r = l;
+    *lx = l; *rx = r;
+    return next;
+}
+
+/* Below the floats on that side (1 left, 2 right, 3 both); -FAR if there are none. */
+static int clear_y(int side) {
+    if (!FC) return -FAR;
+    int y = -FAR;
+    if ((side & 1) && FC->low[1] > y) y = FC->low[1];
+    if ((side & 2) && FC->low[2] > y) y = FC->low[2];
+    return y;
+}
+
+static void fc_add(int x0, int x1, int top, int bottom, int side) {
+    if (!FC) return;
+    int k = 0;                                   /* floats ending above this one can't be in anything's way any more */
+    for (int i = 0; i < FC->n; i++) if (FC->f[i].bottom > top) FC->f[k++] = FC->f[i];
+    FC->n = k;
+    if (FC->n == FC->room) {
+        if (FC->room >= 4096) return;
+        int room = FC->room ? FC->room * 2 : 16;
+        struct flt *m = realloc(FC->f, (size_t)room * sizeof *m);
+        if (!m) return;
+        FC->f = m; FC->room = room;
+    }
+    FC->f[FC->n++] = (struct flt){ x0, x1, top, bottom, (unsigned char)side };
+    FC->min_top = top;
+    if (bottom > FC->low[side]) FC->low[side] = bottom;
+}
+
+/* A box that keeps its floats inside it (and moves aside for floats around it). */
+static int only_floats(struct dom_node *n) {
+    int any = 0;
+    for (struct dom_node *c = n->first; c; c = c->next) {
+        if (c->type == DOM_TEXT) { for (const char *t = c->text; t && *t; t++) if (*t != ' ' && *t != '\n' && *t != '\t' && *t != '\r') return 0; continue; }
+        if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
+        if (!c->style->floating || !strcmp(c->tag, "img")) return 0;
+        any = 1;
+    }
+    return any;
+}
+static int makes_bfc(struct dom_node *n) {
+    const struct css_style *st = n->style;
+    if (st->floating || st->bfc || st->grid || st->display == D_INLINE_BLOCK || st->display == D_TABLE || st->display == D_CELL || st->display == D_FLEX) return 1;
+    /* (a box with a background or border is meant to hold what's in it: as if it had a clearfix) */
+    if (st->has_background || st->border[0] || st->border[1] || st->border[2] || st->border[3]) return 1;
+    if (!n->parent || n->parent->type != DOM_ELEMENT || !strcmp(n->tag, "html")) return 1;
+    return only_floats(n);                      /* (a row of floated boxes: what clearfixes are for) */
+}
 
 static void borders(const struct css_style *st, int x, int y, int w, int h, struct dom_node *n) {
     if (dark) {                                                      /* dark: thin grey lines only */
@@ -348,11 +469,15 @@ static int list_number(struct dom_node *li) {
 
 static int layout_table(struct dom_node *n, int x, int y, int w, int depth);
 static int layout_flex(struct dom_node *n, int x, int y, int w, int depth);
+static int layout_grid(struct dom_node *n, int x, int y, int w, int depth);
+static int is_grid(const struct css_style *st) { return st->grid && (st->grid_n || st->grid_min > 0); }
 
 /* Lays out block n in the room [x, x+avail) from y. Returns its height
    without margins; *margin_top/bottom say what they are (for collapsing). */
 static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, int *margin_top, int *margin_bottom) {
     const struct css_style *st = n->style;
+    int bfc = want_bfc || makes_bfc(n);
+    want_bfc = 0;
     *margin_top = st->margin[0] * zoom;
     *margin_bottom = st->margin[2] * zoom;
     if (depth > 120) return 0;
@@ -366,9 +491,13 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
     int cx = x + bl + pl, cy = y + bt + pt, cw2 = bw - bl - br - pl - pr;
     if (cw2 < 8) cw2 = 8;
     int h;
+    int began = 0;
+    if (bfc) began = fc_begin();
     if (st->display == D_TABLE) h = layout_table(n, cx, cy, cw2, depth);
+    else if (is_grid(st)) h = layout_grid(n, cx, cy, cw2, depth);
     else if (st->display == D_FLEX && st->flex_row) h = layout_flex(n, cx, cy, cw2, depth);
     else h = layout_flow(n, cx, cy, cw2, depth);
+    if (bfc) { int fb = fc_end(began); if (fb - cy > h) h = fb - cy; }       /* (taller, to hold its floats) */
     if (st->height.unit == 'p' && st->height.v * zoom > h && strcmp(n->tag, "body") && strcmp(n->tag, "html")) h = st->height.v * zoom;
     if (st->display == D_LIST_ITEM && st->list != LS_NONE && !st->hidden) {
         unsigned char *t = store(12);
@@ -393,14 +522,15 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
 }
 
 /* ---------- Lines of text and inline things ---------- */
-enum { A_WORD, A_SPACE, A_BREAK, A_BOX };
+enum { A_WORD, A_SPACE, A_BREAK, A_BOX, A_FLOAT };
 struct atom {
     unsigned char kind, flags, scale;
     struct dom_node *node;              /* element (text: its parent) */
     const struct css_style *st;
     const unsigned char *s; int len;    /* A_WORD: code page 437 */
     int w, h;
-    int first_item, last_item;          /* A_BOX: what was laid out for it (moved into place later) */
+    int first_item, last_item;          /* A_BOX, A_FLOAT: what was laid out for it (moved into place later) */
+    int fw, fh; unsigned char side;     /* A_FLOAT: its size with margins (w and h stay 0), 1 left 2 right */
 };
 static struct atom *atoms;
 static int natoms, atoms_room;
@@ -484,6 +614,7 @@ static void box_atom(struct dom_node *n, int avail, int depth) {
     /* An inline-block: laid out by itself at (0,0), moved into the line later. */
     int first = L->n, mt, mb;
     int save_h = L->height;
+    want_bfc = 1;
     int h = layout_block(n, 0, 0, avail, depth + 1, &mt, &mb);
     int w = 0;
     for (int i = first; i < L->n; i++) if (L->items[i].x + L->items[i].w > w) w = L->items[i].x + L->items[i].w;
@@ -500,12 +631,31 @@ static void box_atom(struct dom_node *n, int avail, int depth) {
     a->first_item = first; a->last_item = L->n;
 }
 
+/* A float: laid out like an inline-block, placed by place_lines when its line comes. */
+static void float_atom(struct dom_node *n, int avail, int depth) {
+    int before = natoms, save_h = L->height;
+    box_atom(n, avail, depth);
+    if (natoms == before) return;
+    struct atom *a = &atoms[natoms - 1];
+    const struct css_style *st = n->style;
+    if (!strcmp(n->tag, "img") || is_control(n)) {                  /* (box_atom leaves out their margins) */
+        int ml = st->margin[3] * zoom, mt = st->margin[0] * zoom;
+        shift_range(a->first_item, a->last_item, ml, mt);
+        a->w += ml + st->margin[1] * zoom; a->h += mt + st->margin[2] * zoom;
+    }
+    L->height = save_h;
+    a->kind = A_FLOAT;
+    a->fw = a->w < 0 ? 0 : a->w; a->fh = a->h < 0 ? 0 : a->h; a->w = a->h = 0;
+    a->side = st->floating == 2 ? 2 : 1;
+}
+
 static void inline_atoms(struct dom_node *n, int avail, int depth) {
     if (depth > 200) return;
     for (struct dom_node *c = n->first; c; c = c->next) {
         if (c->type == DOM_TEXT) { text_atoms(c); continue; }
         if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
         if (!strcmp(c->tag, "br")) { struct atom *a = new_atom(A_BREAK); if (a) { a->st = c->style; a->node = c; a->h = line_h(n->style ? n->style : c->style); } continue; }
+        if (c->style->floating) { float_atom(c, avail, depth); continue; }
         int d = c->style->display;
         if (!strcmp(c->tag, "img") || is_control(c) || d == D_INLINE_BLOCK || (block_level(d) && !(c->flags & F_BLOCKISH))) { box_atom(c, avail, depth); continue; }
         int pl = c->style->padding[3] * zoom + c->style->margin[3] * zoom, pr = c->style->padding[1] * zoom + c->style->margin[1] * zoom;
@@ -527,19 +677,57 @@ static void emit_text(struct atom *a, int x, int y, int lh) {
     L->items[i].text = a->s; L->items[i].len = a->len; L->items[i].scale = a->scale; L->items[i].flags = a->flags;
 }
 
-/* Places atoms [from, to) as lines from y; returns the height used. */
+/* Puts a float laid out at (0,0) at the left or right of [x, x+w), as high as
+   it can go from y: beside the floats already there if there's room, else below them. */
+static void place_float(struct atom *a, int y, int x, int w) {
+    if (FC) {
+        if (y < FC->min_top) y = FC->min_top;                       /* (never above an earlier float) */
+        if (a->node && a->node->style && a->node->style->clear) { int c = clear_y(a->node->style->clear); if (c > y) y = c; }
+    }
+    int lx = x, rx = x + w;
+    for (int guard = 0; guard < 10000; guard++) {
+        int next = fc_edges(y, a->fh, x, w, &lx, &rx);
+        if (rx - lx >= a->fw || next >= FAR) break;
+        y = next;
+    }
+    int fx = a->side == 2 ? rx - a->fw : lx;
+    if (fx < lx) fx = lx;
+    shift_range(a->first_item, a->last_item, fx, y);
+    fc_add(fx, fx + a->fw, y, y + a->fh, a->side);
+}
+
+/* Places atoms [from, to) as lines from y; returns the height used.
+   Lines beside floats are shorter (or move down below them if even the
+   first word won't fit); a float's turn comes at the start of a line, or
+   just under the line it was in. */
 static int place_lines(int from, int to, int x, int y, int w, int align) {
     int top = y, i = from;
     while (i < to) {
-        while (i < to && atoms[i].kind == A_SPACE && !(atoms[i].flags & 1)) i++;   /* no space at a line's start */
+        for (;;) {
+            while (i < to && atoms[i].kind == A_SPACE && !(atoms[i].flags & 1)) i++;   /* no space at a line's start */
+            if (i < to && atoms[i].kind == A_FLOAT) { place_float(&atoms[i], top, x, w); i++; continue; }
+            break;
+        }
         if (i >= to) break;
-        int used = 0, j = i, lh = 0;
+        int lx = x, lw = w;
+        if (FC && FC->n) {
+            int est = atoms[i].h > 0 ? atoms[i].h : 18 * zoom, need = atoms[i].w;
+            for (int guard = 0; guard < 10000; guard++) {
+                int l, r, next = fc_edges(top, est, x, w, &l, &r);
+                lx = l; lw = r - l;
+                if (lw >= need || next >= FAR) break;
+                top = next;
+            }
+            if (lw < 1) lw = 1;
+        }
+        int used = 0, j = i, lh = 0, floats = 0;
         while (j < to) {
             struct atom *a = &atoms[j];
+            if (a->kind == A_FLOAT) { floats = 1; j++; continue; }
             if (a->kind == A_BREAK) { if (!lh) lh = a->h; j++; break; }
-            if (a->kind != A_SPACE && used + a->w > w && used > 0) break;
-            if (a->kind == A_WORD && a->w > w && used == 0) {       /* a word longer than the line: cut it */
-                int c8 = a->w / (a->len ? a->len : 1), fit = w / (c8 ? c8 : 1);
+            if (a->kind != A_SPACE && used + a->w > lw && used > 0) break;
+            if (a->kind == A_WORD && a->w > lw && used == 0) {      /* a word longer than the line: cut it */
+                int c8 = a->w / (a->len ? a->len : 1), fit = lw / (c8 ? c8 : 1);
                 if (fit < 1) fit = 1;
                 if (fit < a->len) {
                     struct atom rest = *a;
@@ -561,10 +749,10 @@ static int place_lines(int from, int to, int x, int y, int w, int align) {
         /* trailing spaces don't count for alignment */
         int k = j;
         int trimmed = used;
-        while (k > i && atoms[k - 1].kind == A_SPACE && !(atoms[k - 1].flags & 1)) { trimmed -= atoms[k - 1].w; k--; }
-        int dx = align == TA_CENTER ? (w - trimmed) / 2 : align == TA_RIGHT ? w - trimmed : 0;
+        while (k > i && ((atoms[k - 1].kind == A_SPACE && !(atoms[k - 1].flags & 1)) || atoms[k - 1].kind == A_FLOAT)) { trimmed -= atoms[k - 1].w; k--; }
+        int dx = align == TA_CENTER ? (lw - trimmed) / 2 : align == TA_RIGHT ? lw - trimmed : 0;
         if (dx < 0) dx = 0;
-        int cx = x + dx;
+        int cx = lx + dx;
         for (int m = i; m < k; m++) {
             struct atom *a = &atoms[m];
             if (a->kind == A_WORD) emit_text(a, cx, top, lh);
@@ -581,6 +769,12 @@ static int place_lines(int from, int to, int x, int y, int w, int align) {
         }
         if (!lh) lh = 18 * zoom;
         top += lh;
+        if (floats) for (int m = i; m < j; m++) if (atoms[m].kind == A_FLOAT) place_float(&atoms[m], top, x, w);
+        struct atom *e = &atoms[j - 1];                              /* <br clear=all> */
+        if (e->kind == A_BREAK && e->st && e->st->clear && e->node && e->node->type == DOM_ELEMENT && !strcmp(e->node->tag, "br")) {
+            int c = clear_y(e->st->clear);
+            if (c > top) top = c;
+        }
         i = j;
     }
     return top - y;
@@ -593,6 +787,7 @@ static int layout_inline_run(struct dom_node *parent, struct dom_node *first, st
         if (c->type == DOM_TEXT) { text_atoms(c); continue; }
         if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
         if (!strcmp(c->tag, "br")) { struct atom *a = new_atom(A_BREAK); if (a) { a->st = c->style; a->node = c; a->h = line_h(parent->style); } continue; }
+        if (c->style->floating) { float_atom(c, w, depth); continue; }
         int d = c->style->display;
         if (!strcmp(c->tag, "img") || is_control(c) || d == D_INLINE_BLOCK) { box_atom(c, w, depth); continue; }
         int pl = c->style->padding[3] * zoom + c->style->margin[3] * zoom, pr = c->style->padding[1] * zoom + c->style->margin[1] * zoom;
@@ -608,30 +803,60 @@ static int layout_inline_run(struct dom_node *parent, struct dom_node *first, st
     return h;
 }
 
+/* A block that's in the flow (not a float). */
+static int flow_block(struct dom_node *c) { return c->type == DOM_ELEMENT && !is_hidden(c) && is_block(c) && !c->style->floating; }
+
 static int layout_flow(struct dom_node *n, int x, int y, int w, int depth) {
     int cy = y, pending = 0, first = 1;
     struct dom_node *c = n->first;
     while (c) {
         if (c->type == DOM_ELEMENT && is_hidden(c)) { c = c->next; continue; }
-        if (c->type == DOM_ELEMENT && is_block(c)) {
-            int mt, mb, start = L->n;
-            int h = layout_block(c, x, 0, w, depth + 1, &mt, &mb);
+        if (flow_block(c)) {
+            /* (laid out where it stays, so floats' places mean the same inside it) */
+            const struct css_style *cs = c->style;
+            int mt = cs->margin[0] * zoom, mb;
             int gap = first ? mt : (mt > pending ? mt : pending);
             if (first && !strcmp(n->tag, "body")) gap = mt;
-            shift_items(start, 0, cy + gap);
-            cy += gap + h;
+            int by = cy + gap, bx = x, bw = w;
+            if (cs->clear) { int cl = clear_y(cs->clear); if (cl > by) by = cl; }
+            if (FC && FC->n && makes_bfc(c)) {                      /* a box of its own: beside the floats, or below them */
+                int mn, mx;
+                measure(c, &mn, &mx, 0);
+                for (int guard = 0; guard < 10000; guard++) {
+                    int l, r, next = fc_edges(by, 1, x, w, &l, &r);
+                    bx = l; bw = r - l;
+                    if (bw >= mn || next >= FAR) break;
+                    by = next;
+                }
+            }
+            int h = layout_block(c, bx, by, bw, depth + 1, &mt, &mb);
+            cy = by + h;
             pending = mb;
             first = 0;
             c = c->next;
             continue;
         }
         struct dom_node *stop = c;
-        while (stop && !(stop->type == DOM_ELEMENT && !is_hidden(stop) && is_block(stop))) stop = stop->next;
+        while (stop && !flow_block(stop)) stop = stop->next;
         int h = layout_inline_run(n, c, stop, x, cy + (first ? 0 : pending), w, depth);
         if (h) { cy += (first ? 0 : pending) + h; pending = 0; first = 0; }
         c = stop;
     }
     return cy - y + pending;
+}
+
+/* The same, as a formatting context of its own (a table cell, a flex or grid item). */
+static int flow_bfc(struct dom_node *n, int x, int y, int w, int depth) {
+    int began = fc_begin();
+    int h = layout_flow(n, x, y, w, depth);
+    int fb = fc_end(began);
+    return fb - y > h ? fb - y : h;
+}
+static int run_bfc(struct dom_node *parent, struct dom_node *first, struct dom_node *stop, int x, int y, int w, int depth) {
+    int began = fc_begin();
+    int h = layout_inline_run(parent, first, stop, x, y, w, depth);
+    int fb = fc_end(began);
+    return fb - y > h ? fb - y : h;
 }
 
 /* ---------- Tables ---------- */
@@ -724,7 +949,7 @@ static int layout_table_in(struct dom_node *t, int x, int y, int w, int depth, s
             int pad = cpad >= 0 ? cpad : 0;
             int first = L->n;
             int pl = st->padding[3] * zoom + pad, pt = st->padding[0] * zoom + pad, pr = st->padding[1] * zoom + pad, pb = st->padding[2] * zoom + pad;
-            int h = layout_flow(c, cx + pl + st->border[3], cy + pt + st->border[0], cwid - pl - pr - st->border[1] - st->border[3], depth + 1);
+            int h = flow_bfc(c, cx + pl + st->border[3], cy + pt + st->border[0], cwid - pl - pr - st->border[1] - st->border[3], depth + 1);
             h += pt + pb + st->border[0] + st->border[2];
             if (st->height.unit == 'p' && st->height.v * zoom > h) h = st->height.v * zoom;
             cells[nc].bg = bg; cells[nc].first = first; cells[nc].last = L->n; cells[nc].h = h; cells[nc].n = c;
@@ -780,16 +1005,175 @@ static int layout_flex_in(struct dom_node *n, int x, int y, int w, int depth, st
     for (int i = 0; i < nk; i++) {
         int first = L->n, mt, mb, h;
         if (is_block(kids[i]) || kids[i]->style->display == D_INLINE_BLOCK) {
+            want_bfc = 1;
             h = layout_block(kids[i], 0, 0, widths[i], depth + 1, &mt, &mb);
             shift_items(first, cx, y + mt);
             h += mt + mb;
         } else {
-            h = layout_inline_run(n, kids[i], kids[i]->next, cx, y, widths[i], depth + 1);
+            h = run_bfc(n, kids[i], kids[i]->next, cx, y, widths[i], depth + 1);
         }
         if (h > maxh) maxh = h;
         cx += widths[i];
     }
     return maxh;
+}
+
+/* ---------- Grids ----------
+   grid-template-columns gives the columns; items fill them in order, row by
+   row (grid-column: span N takes N); a row is as tall as its tallest item,
+   and the items in it are stretched to that height (their backgrounds and
+   borders, that is). */
+#define GRID_COLS 32
+
+/* Makes a box laid out `oldh` tall from `top` `newh` tall: its background and side borders longer, its bottom border lower. */
+static void stretch_box(int first, int last, struct dom_node *n, int top, int oldh, int newh) {
+    for (int i = first; i < last; i++) {
+        struct layout_item *it = &L->items[i];
+        if (it->node != n || it->kind != LI_RECT) continue;
+        if (it->y == top && it->h == oldh) it->h = newh;
+        else if (it->y > top && it->y + it->h == top + oldh) it->y += newh - oldh;
+        if (it->y + it->h > L->height) L->height = it->y + it->h;
+    }
+}
+
+static int grid_span_of(struct dom_node *c, int ncols) {
+    int s = c->style->grid_span;
+    if (s == 255 || s > ncols) s = ncols;
+    return s < 1 ? 1 : s;
+}
+
+/* (kept off the stack: grids in grids in grids...) */
+struct grid_work {
+    int colw[GRID_COLS], colx[GRID_COLS], amin[GRID_COLS], amax[GRID_COLS];
+    struct grid_cell { int first, last, top, h, mt, mb, block; struct dom_node *n; } cells[GRID_COLS];
+};
+static int layout_grid_in(struct dom_node *n, int x, int y, int w, int depth, struct dom_node **kids, int *pos, int nk, struct grid_work *gw);
+static int layout_grid(struct dom_node *n, int x, int y, int w, int depth) {
+    if (depth > 40) return layout_flow(n, x, y, w, depth);
+    int nk = 0;
+    for (struct dom_node *c = n->first; c; c = c->next) {
+        if (c->type == DOM_TEXT) {                                   /* (loose text in a grid: just a block) */
+            for (const char *t = c->text; t && *t; t++) if (*t != ' ' && *t != '\n' && *t != '\t' && *t != '\r') return layout_flow(n, x, y, w, depth);
+            continue;
+        }
+        if (c->type == DOM_ELEMENT && !is_hidden(c)) nk++;
+    }
+    if (!nk) return 0;
+    struct dom_node **kids = malloc((size_t)nk * sizeof *kids);
+    int *pos = malloc((size_t)nk * 3 * sizeof *pos);
+    struct grid_work *gw = calloc(1, sizeof *gw);
+    int h = kids && pos && gw ? layout_grid_in(n, x, y, w, depth, kids, pos, nk, gw) : layout_flow(n, x, y, w, depth);
+    free(kids); free(pos); free(gw);
+    return h;
+}
+
+static int layout_grid_in(struct dom_node *n, int x, int y, int w, int depth, struct dom_node **kids, int *pos, int nk, struct grid_work *gw) {
+    const struct css_style *st = n->style;
+    int cg = st->col_gap * zoom, rg = st->row_gap * zoom;
+    int k = 0;
+    for (struct dom_node *c = n->first; c && k < nk; c = c->next) if (c->type == DOM_ELEMENT && !is_hidden(c)) kids[k++] = c;
+    nk = k;
+    int *pcol = pos, *prow = pos + nk, *pspan = pos + 2 * nk;
+    /* How many columns. */
+    int ncols;
+    if (st->grid_min > 0) {
+        int mw = st->grid_min * zoom;
+        ncols = (w + cg) / (mw + cg);
+        if (ncols < 1) ncols = 1;
+        if (ncols > GRID_COLS) ncols = GRID_COLS;
+        if (st->grid_fit) {                                          /* auto-fit: no empty columns */
+            int total = 0;
+            for (int i = 0; i < nk && total < ncols; i++) { int s = kids[i]->style->grid_span; total += s == 255 ? ncols : s > 1 ? s : 1; }
+            if (total < ncols) ncols = total;
+        }
+    } else ncols = st->grid_n > GRID_COLS ? GRID_COLS : st->grid_n;
+    if (ncols < 1) ncols = 1;
+    /* Where each item goes: in order, row by row. */
+    int col = 0, row = 0;
+    for (int i = 0; i < nk; i++) {
+        int s = grid_span_of(kids[i], ncols);
+        if (col + s > ncols) { col = 0; row++; }
+        pcol[i] = col; prow[i] = row; pspan[i] = s;
+        col += s;
+        if (col >= ncols) { col = 0; row++; }
+    }
+    /* How wide each column is. */
+    int *colw = gw->colw, *colx = gw->colx;
+    int room = w - cg * (ncols - 1);
+    if (room < ncols) room = ncols;
+    if (st->grid_min > 0) {
+        for (int c = 0; c < ncols; c++) colw[c] = room / ncols;
+    } else {
+        int *amin = gw->amin, *amax = gw->amax;                    /* (zeroed by calloc) */
+        int fixed = 0, frsum = 0, autosum = 0, autominsum = 0, nauto = 0;
+        for (int c = 0; c < ncols; c++) if (st->grid_cols[c].unit == 'a')
+            for (int i = 0; i < nk; i++) if (pcol[i] == c && pspan[i] == 1) {
+                int a, b;
+                measure(kids[i], &a, &b, 0);
+                if (a > amin[c]) amin[c] = a;
+                if (b > amax[c]) amax[c] = b;
+            }
+        for (int c = 0; c < ncols; c++) {
+            const struct css_len *t = &st->grid_cols[c];
+            colw[c] = 0;
+            if (t->unit == 'p') { colw[c] = t->v * zoom; fixed += colw[c]; }
+            else if (t->unit == '%') { colw[c] = w * t->v / 100; fixed += colw[c]; }
+            else if (t->unit == 'f') frsum += t->v;
+            else { colw[c] = amax[c]; autosum += amax[c]; autominsum += amin[c]; nauto++; }
+        }
+        int left = room - fixed - autosum;
+        if (left < 0 && nauto) {                                     /* not enough room: auto columns give way, down to their narrowest */
+            int target = autosum + left;
+            if (target < autominsum) target = autominsum;
+            int span = autosum - autominsum;
+            autosum = 0;
+            for (int c = 0; c < ncols; c++) if (st->grid_cols[c].unit == 'a') {
+                colw[c] = amin[c] + (span > 0 ? (int)((long)(amax[c] - amin[c]) * (target - autominsum) / span) : 0);
+                autosum += colw[c];
+            }
+            left = room - fixed - autosum;
+        }
+        if (frsum) {
+            if (left < 0) left = 0;
+            for (int c = 0; c < ncols; c++) if (st->grid_cols[c].unit == 'f') colw[c] = (int)((long)left * st->grid_cols[c].v / frsum);
+        } else if (nauto && left > 0) {
+            for (int c = 0; c < ncols; c++) if (st->grid_cols[c].unit == 'a') colw[c] += left / nauto;
+        }
+    }
+    for (int c = 0; c < ncols; c++) {
+        if (colw[c] < 1) colw[c] = 1;
+        colx[c] = c ? colx[c - 1] + colw[c - 1] + cg : x;
+    }
+    /* The rows. */
+    int cy = y;
+    struct grid_cell *cells = gw->cells;
+    for (int i = 0; i < nk; ) {
+        int r = prow[i], nc = 0, rowh = 0;
+        for (; i < nk && prow[i] == r && nc < GRID_COLS; i++) {
+            struct dom_node *c = kids[i];
+            int c0 = pcol[i], s = pspan[i];
+            int cx = colx[c0], cwid = colx[c0 + s - 1] + colw[c0 + s - 1] - cx;
+            int first = L->n, h, mt = 0, mb = 0;
+            int block = strcmp(c->tag, "img") && !is_control(c);   /* (grid items are blocks, a <span> or <a> too) */
+            if (block) {
+                mt = c->style->margin[0] * zoom;
+                want_bfc = 1;
+                h = layout_block(c, cx, cy + mt, cwid, depth + 1, &mt, &mb);
+            } else h = run_bfc(n, c, c->next, cx, cy, cwid, depth + 1);
+            cells[nc].first = first; cells[nc].last = L->n; cells[nc].top = cy + mt; cells[nc].h = h;
+            cells[nc].mt = mt; cells[nc].mb = mb; cells[nc].block = block; cells[nc].n = c;
+            nc++;
+            if (h + mt + mb > rowh) rowh = h + mt + mb;
+        }
+        for (int m = 0; m < nc; m++) {
+            int newh = rowh - cells[m].mt - cells[m].mb;
+            if (cells[m].block && !cells[m].n->style->height.unit && newh > cells[m].h)
+                stretch_box(cells[m].first, cells[m].last, cells[m].n, cells[m].top, cells[m].h, newh);
+        }
+        cy += rowh;
+        if (i < nk) cy += rg;
+    }
+    return cy - y;
 }
 
 /* ---------- The page ---------- */
@@ -809,11 +1193,15 @@ void layout_page(struct layout *l, struct dom_node *doc, int width, int dk, int 
     }
     mark_blockish(doc);
     struct dom_node *root = html ? html : doc;
+    FC = 0; fc_depth = 0;
+    want_bfc = 0;
     if (!root->style) {                                    /* (a page with no <html>: lay out what's there) */
-        layout_flow(doc, 8 * zoom, 8 * zoom, width - 16 * zoom, 0);
+        flow_bfc(doc, 8 * zoom, 8 * zoom, width - 16 * zoom, 0);
         return;
     }
+    int began = fc_begin();
     int mt, mb;
     int h = layout_block(root, 0, 0, width, 0, &mt, &mb);
+    fc_end(began);
     if (h + mt + mb > L->height) L->height = h + mt + mb;
 }

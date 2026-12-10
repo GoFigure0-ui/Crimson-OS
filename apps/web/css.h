@@ -6,8 +6,10 @@
    attribute, descendant and child (and :first-child, :last-child, :root,
    :link); colours (names, #hex, rgb(), hsl()); lengths in px, em, rem, %,
    pt, vw and vh; custom properties and var(); @media by screen width.
-   The rest (animations, grids, absolute positions...) is skipped, and the
-   page still reads top to bottom. */
+   Floats and clear, and simple grids (grid-template-columns with px, %, fr,
+   auto, minmax() and repeat(), gaps, grid-column: span N) are understood.
+   The rest (animations, grid areas, absolute positions...) is skipped, and
+   the page still reads top to bottom. */
 #ifndef CSS_H
 #define CSS_H
 
@@ -33,6 +35,16 @@ struct css_style {
     unsigned border_color[4];
     struct css_len width, min_width, max_width, height;
     struct css_var *vars;                          /* custom properties (--x), passed down */
+    unsigned char clear;                           /* 1 left, 2 right, 3 both */
+    unsigned char bfc;                             /* 1 overflow not visible, 2 display:flow-root: contains its floats */
+    unsigned char grid;                            /* display: grid / inline-grid */
+    unsigned char grid_n;                          /* grid-template-columns: how many tracks (0 = none given) */
+    unsigned char grid_fit;                        /* repeat(auto-fit, ...) rather than auto-fill */
+    unsigned char grid_span;                       /* grid-column: span N (0 or 1 = one; 255 = the whole row) */
+    short grid_min;                                /* repeat(auto-fill|auto-fit, minmax(Npx, ...)): N px (then grid_n = 0) */
+    short col_gap, row_gap;                        /* px */
+#define CSS_GRID_MAX 16
+    struct css_len grid_cols[CSS_GRID_MAX];        /* unit 'p' px, '%', 'f' fr (v = fr x 100), 'a' auto */
 };
 
 struct css_sheet;

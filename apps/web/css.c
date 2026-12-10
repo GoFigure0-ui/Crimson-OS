@@ -620,6 +620,109 @@ static void border_side(struct css_style *st, int i, const char *v, const struct
     st->border_color[i] = col;
 }
 
+/* ---------- Grids ---------- */
+/* One track size: "200px", "25%", "1fr", "auto", "minmax(a, b)" (as b; b = auto: 1fr). */
+static int grid_track(const char *w, const struct ctx *c, struct css_len *out) {
+    while (sp(*w)) w++;
+    if (istarts(w, "minmax(")) {
+        const char *b = strchr(w, ',');
+        if (!b) return 0;
+        char t[64];
+        int n = 0;
+        b++;
+        while (*b && *b != ')' && n < 63) t[n++] = *b++;
+        t[n] = 0;
+        if (!grid_track(t, c, out)) return 0;
+        if (out->unit == 'a') { out->unit = 'f'; out->v = 100; }
+        return 1;
+    }
+    if (istarts(w, "auto") || istarts(w, "min-content") || istarts(w, "max-content") || istarts(w, "fit-content")) { out->unit = 'a'; out->v = 0; return 1; }
+    const char *s = w;
+    double n = num(&s);
+    if (s != w && istarts(s, "fr")) { if (n < 0) n = 0; if (n > 300) n = 300; out->unit = 'f'; out->v = (short)(n * 100 + 0.5); return 1; }
+    if (parse_len(w, c, out) && out->unit) return 1;
+    return 0;
+}
+
+static void grid_add(struct css_style *st, const struct css_len *t) {
+    if (st->grid_n < CSS_GRID_MAX) st->grid_cols[st->grid_n++] = *t;
+}
+
+/* grid-template-columns: a list of tracks, with repeat(N, ...) and repeat(auto-fill, minmax(Wpx, 1fr)). */
+static void grid_columns(struct css_style *st, const char *v, const struct ctx *c) {
+    char w[256];
+    st->grid_n = 0; st->grid_min = 0; st->grid_fit = 0;
+    while (*v) {
+        v = word(v, w, sizeof w);
+        if (!w[0]) break;
+        if (w[0] == '[') { while (!strchr(w, ']') && *v) v = word(v, w, sizeof w); continue; }   /* [line names] */
+        if (istarts(w, "repeat(")) {
+            char *a = w + 7, *comma = strchr(a, ',');
+            if (!comma) continue;
+            *comma = 0;
+            char *body = comma + 1, *end = body + strlen(body);
+            if (end > body && end[-1] == ')') end[-1] = 0;
+            while (sp(*a)) a++;
+            if (istarts(a, "auto-fill") || istarts(a, "auto-fit")) {
+                char t[128];
+                word(body, t, sizeof t);
+                struct css_len one;
+                const char *mm = t;
+                if (istarts(t, "minmax(")) mm = t + 7;                    /* the minimum is the column's width */
+                if (parse_len(mm, c, &one) && one.unit == 'p' && one.v > 0) {
+                    st->grid_min = one.v; st->grid_n = 0; st->grid_fit = istarts(a, "auto-fit");
+                    return;
+                }
+                continue;
+            }
+            const char *q = a;
+            int times = (int)num(&q);
+            if (times < 1) times = 1;
+            if (times > CSS_GRID_MAX) times = CSS_GRID_MAX;
+            struct css_len list[CSS_GRID_MAX];
+            int nl = 0;
+            const char *b = body;
+            char t[128];
+            while (*b && nl < CSS_GRID_MAX) {
+                b = word(b, t, sizeof t);
+                if (!t[0]) break;
+                if (t[0] == '[') continue;
+                if (grid_track(t, c, &list[nl])) nl++;
+            }
+            for (int k = 0; k < times && nl; k++) for (int i = 0; i < nl; i++) grid_add(st, &list[i]);
+            continue;
+        }
+        struct css_len t;
+        if (grid_track(w, c, &t)) grid_add(st, &t);
+    }
+}
+
+/* grid-column: "span 2", "1 / 3", "1 / -1" (the whole row), "span 2 / auto". */
+static void grid_column(struct css_style *st, const char *v) {
+    while (sp(*v)) v++;
+    st->grid_span = 0;
+    if (istarts(v, "span")) { const char *q = v + 4; int n = (int)num(&q); st->grid_span = (unsigned char)(n < 1 ? 1 : n > 254 ? 254 : n); return; }
+    const char *q = v;
+    int a = (int)num(&q);
+    if (q == v) return;
+    while (sp(*q)) q++;
+    if (*q != '/') return;
+    q++;
+    while (sp(*q)) q++;
+    if (istarts(q, "span")) { q += 4; int n = (int)num(&q); st->grid_span = (unsigned char)(n < 1 ? 1 : n > 254 ? 254 : n); return; }
+    const char *r = q;
+    int b = (int)num(&r);
+    if (r == q) return;
+    if (b < 0 && a > 0) st->grid_span = 255;
+    else if (b > a) st->grid_span = (unsigned char)(b - a > 254 ? 254 : b - a);
+}
+
+static void gap_len(const char *w, const struct ctx *c, short *out) {
+    struct css_len l;
+    if (istarts(w, "normal")) { *out = 0; return; }
+    if (parse_len(w, c, &l) && l.unit == 'p') *out = l.v < 0 ? 0 : l.v;
+}
+
 static void apply(struct css_style *st, const char *prop, const char *raw, struct ctx *c) {
     if (prop[0] == '-' && prop[1] == '-') return;                    /* custom properties: handled earlier */
     char v[512];
@@ -647,6 +750,8 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         else if (r == 2) st->has_background = 0;
     }
     else if (!strcmp(p, "display")) {
+        st->grid = istarts(v, "grid") || istarts(v, "inline-grid");
+        st->bfc = (unsigned char)((st->bfc & ~2) | (istarts(v, "flow-root") ? 2 : 0));
         if (istarts(v, "none")) st->display = D_NONE;
         else if (istarts(v, "inline-block") || istarts(v, "inline-flex") || istarts(v, "inline-table") || istarts(v, "inline-grid")) st->display = D_INLINE_BLOCK;
         else if (istarts(v, "inline")) st->display = D_INLINE;
@@ -746,6 +851,20 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
     else if (!strcmp(p, "height")) { if (parse_len(v, c, &l)) st->height = l; }
     else if (!strcmp(p, "flex-direction")) st->flex_row = !istarts(v, "column");
     else if (!strcmp(p, "float")) st->floating = istarts(v, "left") ? 1 : istarts(v, "right") ? 2 : 0;
+    else if (!strcmp(p, "clear")) st->clear = istarts(v, "left") ? 1 : istarts(v, "right") ? 2 : istarts(v, "both") ? 3 : 0;
+    else if (!strcmp(p, "overflow") || !strcmp(p, "overflow-y")) st->bfc = (unsigned char)((st->bfc & ~1) | (istarts(v, "visible") ? 0 : 1));
+    else if (!strcmp(p, "grid-template-columns")) grid_columns(st, v, c);
+    else if (!strcmp(p, "grid-column")) grid_column(st, v);
+    else if (!strcmp(p, "gap") || !strcmp(p, "grid-gap")) {
+        char w[64];
+        const char *s = word(v, w, 64);
+        gap_len(w, c, &st->row_gap);
+        st->col_gap = st->row_gap;
+        word(s, w, 64);
+        if (w[0]) gap_len(w, c, &st->col_gap);
+    }
+    else if (!strcmp(p, "column-gap") || !strcmp(p, "grid-column-gap")) { char w[64]; word(v, w, 64); gap_len(w, c, &st->col_gap); }
+    else if (!strcmp(p, "row-gap") || !strcmp(p, "grid-row-gap")) { char w[64]; word(v, w, 64); gap_len(w, c, &st->row_gap); }
     else if (!strcmp(p, "clip") || !strcmp(p, "clip-path")) {
         if (strstr(v, "rect(0") || strstr(v, "rect(1px") || strstr(v, "inset(50%") || strstr(v, "inset(100%")) st->display = D_NONE;
     }
@@ -916,6 +1035,12 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
         if (al && (!strcmp(n->tag, "td") || !strcmp(n->tag, "th") || !strcmp(n->tag, "div") || !strcmp(n->tag, "p") || !strcmp(n->tag, "tr")))
             st->align = ieq(al, "center") ? TA_CENTER : ieq(al, "right") ? TA_RIGHT : TA_LEFT;
         if (al && !strcmp(n->tag, "table") && ieq(al, "center")) st->margin_auto = 3;
+        /* <img align=left|right>, <table align=left|right>: floats; <br clear=all> */
+        if (al && !st->floating && (!strcmp(n->tag, "img") || !strcmp(n->tag, "table")))
+            st->floating = ieq(al, "left") ? 1 : ieq(al, "right") ? 2 : 0;
+        const char *ca = dom_attr(n, "clear");
+        if (ca && !st->clear && !strcmp(n->tag, "br"))
+            st->clear = ieq(ca, "left") ? 1 : ieq(ca, "right") ? 2 : (ieq(ca, "all") || ieq(ca, "both")) ? 3 : 0;
         const char *wa = dom_attr(n, "width");
         if (wa && st->width.unit == 0 && strcmp(n->tag, "img")) {
             struct css_len l;
