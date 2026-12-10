@@ -68,6 +68,8 @@ struct tab {
     long scroll, keep;                     /* keep: where it was scrolled to, while asleep */
     long script_bytes;
     int ads, pics_ok, pics_bad;
+    int restyle_due, relayout_due;         /* (a script changed the page / a picture's shape: redo when there's time) */
+    long restyled_at, restyle_cost;        /* (when, and how long it took, in ms) */
     struct js_page *js;                    /* its scripts' world (0 = none) */
     long pic_ms, pic_kb;
     char **hist; int hist_n, hist_at, hist_room;
@@ -324,6 +326,8 @@ static void restyle(struct tab *t) {
     long b = uptime_ms();
     relayout(t);
     t_style = b - a; t_layout = uptime_ms() - b;
+    t->restyled_at = uptime_ms(); t->restyle_cost = t->restyled_at - a;
+    t->restyle_due = t->relayout_due = 0;
 }
 
 /* Elements that plainly hold an advert: taken out of the tree. */
@@ -1317,8 +1321,10 @@ static int load_one_picture(void) {
     T->pics_ok++;
     want->image = shrink(im);
     want->image_state = 2;
-    int sized = dom_attr(want, "width") && dom_attr(want, "height");
-    if (!sized) relayout(T);
+    const char *aw = dom_attr(want, "width"), *ah = dom_attr(want, "height");
+    long w = aw ? atoi(aw) : 0, h = ah ? atoi(ah) : 0;
+    long said = w > 0 && h > 0 ? w * 1000 / h : 0, real = want->image->height ? (long)want->image->width * 1000 / want->image->height : 0;
+    if (!said || real * 50 < said * 49 || real * 50 > said * 51) T->relayout_due = 1;     /* (its box may change shape) */
     return 1;
 }
 
@@ -1531,13 +1537,32 @@ static void sleep_check(void) {
 
 /* ---------- After scripts ran ---------- */
 /* A script sent the page elsewhere, or changed it: act on that. 1 = it went elsewhere. */
-static int after_scripts(void) {
+/* now = 1 after something you did (a click, typing): show the change at once.
+   0 (the page's own timers): only when there's time. A big page can take
+   seconds to restyle, and a page changing itself every second must never
+   stop the Browser listening to you. */
+static int after_scripts_when(int now) {
     if (!T->js) return 0;
     int replace = 0;
     const char *to = js_navigation(T->js, &replace);
     if (to) { char u[1100]; snprintf(u, sizeof u, "%s", to); open_page(u, 0, replace ? 2 : 1); return 1; }
-    if (js_changed(T->js)) { restyle(T); page_title(); set_title(); T->images = set.pictures; }
+    if (js_changed(T->js)) T->restyle_due = 1;
+    if (T->restyle_due && now) { restyle(T); page_title(); set_title(); T->images = set.pictures; }
     return 0;
+}
+static int after_scripts(void) { return after_scripts_when(1); }
+
+/* Background changes (scripts' timers, pictures' shapes), done when the Browser is idle,
+   no more often than four times what they cost (and at most every 1/3 s). 1 = did it. */
+static int catch_up(void) {
+    if (!T->awake || (!T->restyle_due && !T->relayout_due)) return 0;
+    long gap = T->restyle_cost * 4;
+    if (gap < 333) gap = 333;
+    if (uptime_ms() - T->restyled_at < gap) return 0;
+    if (T->restyle_due) { restyle(T); page_title(); set_title(); }
+    else { long a = uptime_ms(); relayout(T); T->restyled_at = uptime_ms(); if (T->restyled_at - a > T->restyle_cost) T->restyle_cost = T->restyled_at - a; T->relayout_due = 0; }
+    T->images = set.pictures;
+    return 1;
 }
 
 /* ---------- Links and forms ---------- */
@@ -2089,12 +2114,14 @@ int main(int argc, char **argv) {
         int got;
         long wait = T->images && set.pictures ? 0 : 1000, due = T->awake ? js_next_timer(T->js) : -1;
         if (due >= 0 && due < wait) wait = due;
+        if ((T->restyle_due || T->relayout_due) && wait > 100) wait = 100;
         if (stashed) { e = stash; stashed = 0; got = 1; }
         else got = wait_event(&e, wait);
         if (T->awake && T->js && js_next_timer(T->js) == 0) {     /* the page's timers */
             js_run_timers(T->js);
-            if (after_scripts() || 1) { if (!got) { draw_all(); continue; } }
+            if (after_scripts_when(0)) continue;
         }
+        if (!got && catch_up()) { draw_all(); continue; }
         if (!got) {
             if (T->images && set.pictures) { if (load_one_picture()) { draw_page(); window_show_part(&pic, 0, TOP_Y, pic.width, view_h()); } }
             else sleep_check();

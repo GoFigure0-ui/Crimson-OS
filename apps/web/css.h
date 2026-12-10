@@ -45,6 +45,8 @@ struct css_style {
     short col_gap, row_gap;                        /* px */
 #define CSS_GRID_MAX 16
     struct css_len grid_cols[CSS_GRID_MAX];        /* unit 'p' px, '%', 'f' fr (v = fr x 100), 'a' auto */
+    unsigned short aspect;                         /* aspect-ratio: width/height x 1000 (0 = none) */
+    unsigned char object_fit;                      /* pictures: 0 fill (stretch), 1 cover (crop), 2 contain (fit inside) */
 };
 
 struct css_sheet;

@@ -868,6 +868,19 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
     else if (!strcmp(p, "clip") || !strcmp(p, "clip-path")) {
         if (strstr(v, "rect(0") || strstr(v, "rect(1px") || strstr(v, "inset(50%") || strstr(v, "inset(100%")) st->display = D_NONE;
     }
+    else if (!strcmp(p, "aspect-ratio")) {
+        const char *s = v;
+        while (sp(*s)) s++;
+        if (istarts(s, "auto")) { st->aspect = 0; s += 4; while (sp(*s)) s++; }
+        const char *t = s;
+        double a = num(&t), b = 1;
+        if (t != s) {
+            while (sp(*t)) t++;
+            if (*t == '/') { t++; const char *u = t; double d = num(&u); if (u != t) b = d; }
+            if (a > 0 && b > 0 && a / b > 0.01 && a / b < 60) st->aspect = (unsigned short)(a / b * 1000 + 0.5);
+        }
+    }
+    else if (!strcmp(p, "object-fit")) st->object_fit = istarts(v, "cover") ? 1 : istarts(v, "contain") || istarts(v, "scale-down") ? 2 : 0;
     else if (!strcmp(p, "position")) st->fixed = istarts(v, "fixed") || istarts(v, "absolute") || istarts(v, "sticky") ? (istarts(v, "sticky") ? 0 : 1) : 0;
 }
 

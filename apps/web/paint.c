@@ -66,8 +66,24 @@ static unsigned blend(unsigned under, unsigned over) {
     return r << 16 | g << 8 | b;
 }
 
-/* A picture, scaled to w x h (an average of the pixels it covers, when shrinking a lot). */
-static void picture(const struct web_image *im, int x, int y, int w, int h) {
+/* A picture, scaled to w x h (an average of the pixels it covers, when shrinking a lot).
+   fit 1 (cover): cropped to fill the box without stretching; 2 (contain): fits inside it. */
+static void picture_part(const struct web_image *im, int sx0, int sy0, int sw, int sh, int x, int y, int w, int h);
+static void picture(const struct web_image *im, int x, int y, int w, int h, int fit) {
+    if (w <= 0 || h <= 0 || im->width <= 0 || im->height <= 0) return;
+    long iw = im->width, ih = im->height;
+    if (fit == 1 && iw * h != ih * w) {
+        if (iw * h > ih * w) { int sw = (int)(ih * w / h); picture_part(im, (int)(iw - sw) / 2, 0, sw ? sw : 1, (int)ih, x, y, w, h); }
+        else { int sh = (int)(iw * h / w); picture_part(im, 0, (int)(ih - sh) / 2, (int)iw, sh ? sh : 1, x, y, w, h); }
+        return;
+    }
+    if (fit == 2 && iw * h != ih * w) {
+        if (iw * h > ih * w) { int nh = (int)(ih * w / iw); y += (h - nh) / 2; h = nh; }
+        else { int nw = (int)(iw * h / ih); x += (w - nw) / 2; w = nw; }
+    }
+    picture_part(im, 0, 0, (int)iw, (int)ih, x, y, w, h);
+}
+static void picture_part(const struct web_image *im, int sx0, int sy0, int sw, int sh, int x, int y, int w, int h) {
     if (w <= 0 || h <= 0) return;
     int y0 = y < V->y ? V->y : y, y1 = y + h > V->y + V->h ? V->y + V->h : y + h;
     int x0 = x < V->x ? V->x : x, x1 = x + w > V->x + V->w ? V->x + V->w : x + w;
@@ -75,13 +91,13 @@ static void picture(const struct web_image *im, int x, int y, int w, int h) {
     if (x0 < 0) x0 = 0;
     if (y1 > T->height) y1 = T->height;
     if (x1 > T->width) x1 = T->width;
-    int fx = im->width / w, fy = im->height / h;
+    int fx = sw / w, fy = sh / h;
     int sx2 = fx >= 2 ? 2 : 1, sy2 = fy >= 2 ? 2 : 1;
     for (int yy = y0; yy < y1; yy++) {
-        long sy = (long)(yy - y) * im->height / h;
+        long sy = sy0 + (long)(yy - y) * sh / h;
         unsigned *row = T->pixels + (long)yy * T->width;
         for (int xx = x0; xx < x1; xx++) {
-            long sx = (long)(xx - x) * im->width / w;
+            long sx = sx0 + (long)(xx - x) * sw / w;
             unsigned p;
             if (sx2 * sy2 == 1) p = im->pixels[sy * im->width + sx];
             else {
@@ -138,6 +154,8 @@ static void control(const struct layout_item *it, int x, int y) {
         const unsigned char *p = (const unsigned char *)l, *e = p + strlen(l);
         while (p < e && len < 70) { char one[2]; const char *s = web_spell(web_next_char(&p, e), one); while (*s && len < 70) buf[len++] = (unsigned char)*s++; }
         int s = h >= 40 ? 2 : 1;
+        if (len * 8 * s > w - 4) len = (w - 4) / (8 * s);          /* (a label that doesn't fit: as much as does) */
+        if (len < 0) len = 0;
         text(x + (w - len * 8 * s) / 2, y + (h - 18 * s) / 2, buf, len, hot && dark ? 0x000000 : fg, s, 0);
         return;
     }
@@ -207,7 +225,7 @@ void paint_page(struct paint_target *t, const struct layout *L, const struct pai
         }
         case LI_IMAGE: {
             struct dom_node *n = it->node;
-            if (n->image) picture(n->image, x, y, it->w, it->h);
+            if (n->image) picture(n->image, x, y, it->w, it->h, n->style ? n->style->object_fit : 0);
             else {
                 fill(x, y, it->w, it->h, v->dark ? 0x1A1A1A : 0xEEEEEE);
                 frame(x, y, it->w, it->h, v->dark ? 0x444444 : 0xBBBBBB);

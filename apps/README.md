@@ -379,3 +379,22 @@ The Browser now has a real page engine in `apps/web`. `fetch` keeps the simple t
 - module scripts;
 - video;
 - `localStorage` that lasts between visits.
+
+## Pictures in their right shape, and busy pages stay responsive (Edition 8 V9)
+
+**Pictures keep their real shape.** When a page's styles set only a picture's width (or only its height), the other side now follows the picture's own shape. Before, it was taken from the page's `width`/`height` hints, which can be wrong (CNN gives 16:9 photos square ones), and the picture was stretched. When a picture arrives with a different shape than the page said, the page is laid out again once the Browser has a moment.
+
+**More CSS for pictures:**
+- `aspect-ratio`: a box kept at a set shape (such as 16:9), and pictures filling it;
+- `object-fit`: `cover` crops a picture to fill its box, and `contain` fits it inside, instead of stretching.
+
+**Button labels stay inside their buttons.** A label too long for its button is cut to fit.
+
+**Pages that change themselves no longer freeze the Browser.**
+- **Background changes:** changes a page's own scripts make on timers are shown when the Browser is idle, no more often than four times what redoing the page costs (at most every third of a second). On a big page like CNN's, redoing the styles takes seconds, and doing it every time a timer changed something stopped the Browser listening to the keyboard.
+- **Your own actions:** what you do (clicks, typing) still shows its effect at once.
+
+**Not yet:**
+- YouTube: its page is built by an app that needs web components;
+- CNN's side-by-side story columns;
+- icons on buttons.

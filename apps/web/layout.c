@@ -134,16 +134,34 @@ static int attr_px(struct dom_node *n, const char *name) {
     return *v == '%' ? 0 : x;
 }
 
+/* A picture's shape (width/height x 1000): its own once loaded, else what the
+   page says (aspect-ratio, then width and height attributes), else 0. */
+static long image_ratio(struct dom_node *n) {
+    if (n->image && n->image->width > 0 && n->image->height > 0) return (long)n->image->width * 1000 / n->image->height;
+    if (n->style && n->style->aspect) return n->style->aspect;
+    int aw = attr_px(n, "width"), ah = attr_px(n, "height");
+    return aw > 0 && ah > 0 ? (long)aw * 1000 / ah : 0;
+}
+
 static void image_size(struct dom_node *n, int avail, int *w, int *h) {
     const struct css_style *st = n->style;
     int aw = attr_px(n, "width"), ah = attr_px(n, "height");
-    if (st && st->width.unit == 'p' && st->width.v > 0) aw = st->width.v;
-    else if (st && st->width.unit == '%') aw = avail * st->width.v / 100;
-    if (st && st->height.unit == 'p' && st->height.v > 0) ah = st->height.v;
+    int css_w = 0, css_h = 0;                                     /* (sizes from the styles win over the attributes) */
+    if (st && st->width.unit == 'p' && st->width.v > 0) css_w = st->width.v;
+    else if (st && st->width.unit == '%') css_w = avail * st->width.v / 100 / (zoom ? zoom : 1);
+    if (st && st->height.unit == 'p' && st->height.v > 0) css_h = st->height.v;
+    else if (st && st->height.unit == '%' && n->parent && n->parent->style && n->parent->style->aspect && css_w)
+        css_h = (int)((long)css_w * 1000 / n->parent->style->aspect);   /* (filling a box of a set shape) */
+    long ratio = image_ratio(n);
     int nw = n->image ? n->image->width : 0, nh = n->image ? n->image->height : 0;
-    if (!aw && !ah) { aw = nw; ah = nh; }
-    else if (aw && !ah) ah = nw ? aw * nh / nw : aw * 3 / 4;
-    else if (!aw && ah) aw = nh ? ah * nw / nh : ah * 4 / 3;
+    if (css_w || css_h) {                                         /* one or both sizes from the styles; the other keeps the shape */
+        aw = css_w; ah = css_h;
+        if (aw && !ah) ah = ratio ? (int)((long)aw * 1000 / ratio) : aw * 3 / 4;
+        else if (!aw && ah) aw = ratio ? (int)((long)ah * ratio / 1000) : ah * 4 / 3;
+    }
+    else if (!aw && !ah) { aw = nw; ah = nh; }
+    else if (aw && !ah) ah = ratio ? (int)((long)aw * 1000 / ratio) : aw * 3 / 4;
+    else if (!aw && ah) aw = ratio ? (int)((long)ah * ratio / 1000) : ah * 4 / 3;
     if (!aw || !ah) { aw = 24; ah = 24; }                         /* not loaded yet, no size given */
     aw *= zoom; ah *= zoom;
     int maxw = st && st->max_width.unit == 'p' && st->max_width.v ? st->max_width.v * zoom : avail;
@@ -499,6 +517,10 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
     else h = layout_flow(n, cx, cy, cw2, depth);
     if (bfc) { int fb = fc_end(began); if (fb - cy > h) h = fb - cy; }       /* (taller, to hold its floats) */
     if (st->height.unit == 'p' && st->height.v * zoom > h && strcmp(n->tag, "body") && strcmp(n->tag, "html")) h = st->height.v * zoom;
+    else if (st->aspect && !st->height.unit) {                   /* aspect-ratio: at least as tall as its shape says */
+        int ah = (int)((long)(bw - bl - br) * 1000 / st->aspect) - bt - bb;
+        if (ah > h && ah < 8000) h = ah;
+    }
     if (st->display == D_LIST_ITEM && st->list != LS_NONE && !st->hidden) {
         unsigned char *t = store(12);
         int len = 0;
