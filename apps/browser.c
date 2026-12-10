@@ -63,6 +63,7 @@ struct tab {
     char **hist; int hist_n, hist_at, hist_room;
     long seen;                     /* when it was last on screen */
     char status[300]; int bad;     /* its bottom line */
+    int internal;                  /* (Ed8 V7) the page is the Browser's own writing (its links may use about:) */
 };
 static struct tab **tabs;
 static int ntabs, cur, first_tab;
@@ -95,6 +96,7 @@ static int starts_ci(const char *s, const char *p) {
     for (; *p; s++, p++) { char x = *s; if (x >= 'A' && x <= 'Z') x += 32; if (x != *p) return 0; }
     return 1;
 }
+static int ends_with(const char *s, const char *e);
 static int is_web(const char *u) { return !starts_ci(u, "about:") && !starts_ci(u, "file:"); }
 static char *strdup_(const char *s) {
     size_t n = strlen(s);
@@ -318,8 +320,8 @@ static void draw_bar(void) {
 static const char *const menu_items[][2] = {
     { "New tab", "Ctrl+T" }, { "Save this site", "Ctrl+D" }, { "Saved sites", "" }, { "History", "" },
     { "All tabs", "" }, { "Downloads", "" }, { "Save page to Downloads", "Ctrl+S" }, { "Find on page", "Ctrl+F" },
-    { "Home page", "" }, { "Make this the home page", "" }, { "Settings", "" } };
-#define MENU_N 11
+    { "Home page", "" }, { "Make this the home page", "" }, { "Settings", "" }, { "Programs", "" } };
+#define MENU_N 12
 static int menu_left(void) { return pic.width - 6 - MENU_W; }
 static int menu_h(void) { return MENU_N * ITEM_H + 8; }
 
@@ -384,6 +386,7 @@ static void set_doc(const char *src, long len, int html) {
     }
     T->awake = 1;
     T->edited = 0;
+    T->internal = 0;
     hover = 0;
     chosen = -1;
     field = -1;
@@ -423,7 +426,7 @@ static void ab_esc(const char *s) {                    /* & < > " made safe */
 }
 static void ab_link(const char *href, const char *text) { ab_add("<a href=\""); ab_esc(href); ab_add("\">"); ab_esc(text); ab_add("</a>"); }
 static void ab_start(void) { ab_len = 0; if (ab) ab[0] = 0; }
-static void ab_show(void) { set_doc(ab ? ab : "", ab_len, 1); }
+static void ab_show(void) { set_doc(ab ? ab : "", ab_len, 1); T->internal = 1; }
 
 static void show_problem(const char *heading, const char *message) {
     ab_start();
@@ -671,7 +674,13 @@ static void page_downloads(void) {
         snprintf(path, sizeof path, "file:" DOWNLOADS "/%s", ent.name);
         snprintf(del, sizeof del, "about:delete?name=%s", ent.name);
         snprintf(size, sizeof size, " (%ld KB) ", (ent.size + 1023) / 1024);
-        ab_add("<li>"); ab_link(path, ent.name); ab_add(size); ab_link(del, "(delete)"); ab_add("</li>");
+        ab_add("<li>"); ab_link(path, ent.name); ab_add(size);
+        if (ends_with(ent.name, ".crimson")) {
+            char inst[200];
+            snprintf(inst, sizeof inst, "about:install?file=%s", ent.name);
+            ab_link(inst, "(install)"); ab_add(" ");
+        }
+        ab_link(del, "(delete)"); ab_add("</li>");
         n++;
     }
     ab_add("</ul>");
@@ -825,6 +834,157 @@ static void unwrap(char *u) {
 }
 
 static void about(const char *want);
+
+/* ---------- Downloads (Ed8 V7) ----------
+   A file that isn't a page is offered for downloading; it's kept in pg's
+   buffer meanwhile (offer_seq says it's still the same file). */
+static char offer_url[1100], offer_type[100];
+static long offer_seq, pg_seq;
+
+static int ends_with(const char *s, const char *e) {
+    size_t a = strlen(s), b = strlen(e);
+    return a >= b && starts_ci(s + a - b, e);
+}
+static int is_program(const char *url, const char *type) {
+    char u[1100];
+    snprintf(u, sizeof u, "%s", url);
+    char *q = strchr(u, '?');
+    if (q) *q = 0;
+    return ends_with(u, ".crimson") || starts_ci(type, "application/x-crimson-program");
+}
+
+/* The file's name from its address: the last part, made safe. */
+static void file_name_of(const char *url, char *out, int max, int program) {
+    char u[1100];
+    snprintf(u, sizeof u, "%s", url);
+    char *q = strchr(u, '?');
+    if (q) *q = 0;
+    const char *last = strrchr(u, '/');
+    last = last ? last + 1 : u;
+    int n = 0;
+    for (const char *c = last; *c && n < max - 10 && n < 50; c++) {
+        char ch = *c;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') out[n++] = ch;
+        else if (n && out[n - 1] != '-') out[n++] = '-';
+    }
+    out[n] = 0;
+    if (!n || out[0] == '.') snprintf(out, (size_t)max, "%s", program ? "program.crimson" : "download");
+}
+
+static void offer_download(int program) {
+    snprintf(offer_url, sizeof offer_url, "%s", T->url);
+    snprintf(offer_type, sizeof offer_type, "%s", pg.type);
+    offer_seq = pg_seq;
+    char name[80], m[200];
+    file_name_of(T->url, name, sizeof name, program);
+    ab_start();
+    ab_add("<title>"); ab_esc(name); ab_add("</title>");
+    if (program) {
+        ab_add("<h1>A Crimson OS program</h1><p>");
+        ab_esc(name);
+        snprintf(m, sizeof m, " (%ld KB) is a program you can install.", (pg.body_len + 1023) / 1024);
+        ab_add(m);
+        ab_add("</p><p><a href=\"about:download\">Download it</a> to " DOWNLOADS ", and then you can install it. "
+               "Crimson OS itself will tell you whether it's signed, and ask you how far to trust it if it isn't.</p>");
+    } else {
+        ab_add("<h1>Not a page</h1><p>");
+        ab_esc(name);
+        snprintf(m, sizeof m, " is a \"%.60s\" file (%ld KB), and the Browser shows only pages and text.", pg.type, (pg.body_len + 1023) / 1024);
+        ab_esc(m);
+        ab_add("</p><p><a href=\"about:download\">Download it</a> to " DOWNLOADS ".</p>");
+    }
+    ab_show();
+}
+
+static void install_file(const char *name);
+static void page_programs(void);
+
+/* about:download: keeps the offered file in /downloads. */
+static void download_offer(void) {
+    if (!offer_url[0]) { show_problem("Nothing to download", "Open the file's link again."); return; }
+    int program = is_program(offer_url, offer_type);
+    if (offer_seq != pg_seq) {                      /* something else was loaded since: get it again */
+        web_poll = 0;
+        if (web_get(offer_url, &pg, loading_note)) { show_problem("Couldn't download it", pg.error); return; }
+        pg_seq++;
+    }
+    char name[80], path[200];
+    file_name_of(offer_url, name, sizeof name, program);
+    make_folder(DOWNLOADS);
+    snprintf(path, sizeof path, DOWNLOADS "/%s", name);
+    char base[80];
+    snprintf(base, sizeof base, "%s", name);
+    char *dot = strrchr(base, '.');
+    const char *ext = "";
+    if (dot) { ext = strrchr(name, '.'); *dot = 0; }
+    for (int k = 2; file_size(path) >= 0 && k < 100; k++) snprintf(path, sizeof path, DOWNLOADS "/%s-%d%s", base, k, ext);
+    long w = file_write(path, pg.body, pg.body_len);
+    if (w < 0) { show_problem("Couldn't save it", error_text(w)); return; }
+    const char *file = strrchr(path, '/') + 1;
+    ab_start();
+    ab_add("<title>Downloaded</title><h1>Downloaded</h1><p>Saved in ");
+    ab_esc(path);
+    ab_add(".</p>");
+    if (program) {
+        char inst[200];
+        snprintf(inst, sizeof inst, "about:install?file=%s", file);
+        ab_add("<p>");
+        ab_link(inst, "Install it");
+        ab_add(" - Crimson OS will check its signature and ask you.</p>");
+    }
+    ab_add("<p><a href=\"about:downloads\">All downloads</a></p>");
+    ab_show();
+    snprintf(T->status, sizeof T->status, "Saved in %s.", path);
+}
+
+/* about:install?file=...: the kernel asks you, in its own window. */
+static void install_file(const char *file) {
+    if (!file[0] || strchr(file, '/')) { show_problem("Can't install that", "Only files in " DOWNLOADS " can be installed from here."); return; }
+    char path[200];
+    snprintf(path, sizeof path, DOWNLOADS "/%s", file);
+    say("Crimson OS is checking it, and will ask you...", 0);
+    int r = install_program(path);
+    ab_start();
+    if (r == 0) {
+        ab_add("<title>Installed</title><h1>Installed</h1><p>");
+        ab_esc(file);
+        ab_add(" is installed. To run it, type its name in a terminal; if it opens a window, it's also under apps in the sidebar.</p>"
+               "<p><a href=\"about:programs\">Your programs</a></p>");
+        snprintf(T->status, sizeof T->status, "Installed.");
+    } else {
+        ab_add("<title>Not installed</title><h1>Not installed</h1><p>");
+        ab_esc(error_text(r));
+        ab_add(".</p><p><a href=\"about:downloads\">Downloads</a></p>");
+        snprintf(T->status, sizeof T->status, "Not installed: %s.", error_text(r));
+    }
+    ab_show();
+    T->bad = r != 0 && r != -40;
+}
+
+static const char *const trust_text[] = { "signed by Crimson OS", "NOT signed: trusted fully", "NOT signed: mild sandbox",
+                                          "NOT signed: internet only", "NOT signed: strict sandbox" };
+
+static void page_programs(void) {
+    ab_start();
+    ab_add("<title>Programs</title><h1>Your programs</h1><p>Programs you've installed. Crimson OS's own programs aren't listed.</p><ul>");
+    struct program_info info;
+    int n = 0;
+    for (int i = 0; program_info(i, &info) == 1; i++, n++) {
+        char line[400], rm[80];
+        info.name[31] = info.publisher[63] = info.about[127] = 0;
+        ab_add("<li><b>"); ab_esc(info.name); ab_add("</b> - ");
+        ab_esc(info.trust >= 0 && info.trust <= 4 ? trust_text[info.trust] : "?");
+        snprintf(line, sizeof line, ", %u KB%s", (info.size + 1023) / 1024, info.windowed ? ", has a window" : "");
+        ab_esc(line);
+        ab_add("<br>from "); ab_esc(info.publisher[0] ? info.publisher : "?"); ab_add(": "); ab_esc(info.about);
+        snprintf(rm, sizeof rm, "about:uninstall?name=%s", info.name);
+        ab_add(" "); ab_link(rm, "(remove)"); ab_add("</li>");
+    }
+    ab_add("</ul>");
+    if (!n) ab_add("<p>None yet. When a link leads to a .crimson file, the Browser offers to download and install it.</p>");
+    ab_add("<p>To change how far an unsigned program is trusted, type  trust &lt;name&gt; full|mild|net|strict  in a terminal.</p>");
+    ab_show();
+}
 static void switch_to(int i);
 static void close_tab(int i);
 
@@ -871,6 +1031,7 @@ static void open_page(const char *where, const char *post, int remember) {
         web_poll = poll_events;
         web_hide_ads = set.ads;
         int r = web_send(want, post, &pg, loading_note);
+        pg_seq++;
         web_poll = 0;
         loading = 0;
         if (r && pg.stopped) {
@@ -887,14 +1048,10 @@ static void open_page(const char *where, const char *post, int remember) {
             T->bad = 1;
         } else {
             snprintf(T->url, sizeof T->url, "%s", pg.url);
-            int html = starts_ci(pg.type, "text/html") || starts_ci(pg.type, "application/xhtml") || !pg.type[0];
-            if (html || starts_ci(pg.type, "text/")) set_doc(pg.body, pg.body_len, html);
-            else {
-                char m[300];
-                snprintf(m, sizeof m, "This is a \"%s\" file, and the Browser shows only pages and text. "
-                         "To keep it, use  fetch <address> <file>  in a terminal.", pg.type);
-                show_problem("Not a page", m);
-            }
+            int program = is_program(T->url, pg.type);
+            int html = !program && (starts_ci(pg.type, "text/html") || starts_ci(pg.type, "application/xhtml") || !pg.type[0]);
+            if (!program && (html || starts_ci(pg.type, "text/"))) set_doc(pg.body, pg.body_len, html);
+            else offer_download(program);
             /* Built by JavaScript: say so, rather than show a blank page. */
             if (html && T->doc.script_bytes > 30000 && visible_chars(&T->doc) < 200) {
                 char title[160], host[300], kb[200];
@@ -1031,6 +1188,25 @@ static void about(const char *want) {
             file_delete(path);
         }
         page = "downloads";
+    } else if (!strcmp(name, "download")) {
+        download_offer();
+        snprintf(T->url, sizeof T->url, "about:downloaded");
+        return;
+    } else if (!strcmp(name, "install")) {
+        const char *q = strstr(want, "file=");
+        install_file(q ? q + 5 : "");
+        snprintf(T->url, sizeof T->url, "about:installed");
+        return;
+    } else if (!strcmp(name, "uninstall")) {
+        const char *q = strstr(want, "name=");
+        if (q) {
+            int r = uninstall_program(q + 5);
+            snprintf(T->url, sizeof T->url, "about:programs");
+            page_programs();
+            snprintf(T->status, sizeof T->status, "%s", r == 0 ? "Removed." : r == -40 ? "Kept." : error_text(r));
+            return;
+        }
+        page = "programs";
     } else page = name[0] ? name : "start";
 
     snprintf(T->url, sizeof T->url, "about:%s", page);
@@ -1040,6 +1216,7 @@ static void about(const char *want) {
     else if (!strcmp(page, "tabs")) page_tabs();
     else if (!strcmp(page, "downloads")) page_downloads();
     else if (!strcmp(page, "settings")) page_settings();
+    else if (!strcmp(page, "programs")) page_programs();
     else show_problem("No such page", "The Browser has no page by that name.");
     snprintf(T->status, sizeof T->status, "The Browser's own page.");
 }
@@ -1151,7 +1328,7 @@ static void follow(int link, int in_new_tab) {
         else say("The Browser can't open that kind of link.", 1);
         return;
     }
-    if (is_web(T->url) && !is_web(to)) { say("A web page can't open the Browser's own pages, or files on this computer.", 1); return; }
+    if (!T->internal && is_web(T->url) && !is_web(to)) { say("A web page can't open the Browser's own pages, or files on this computer.", 1); return; }
     if (in_new_tab) { new_tab(to, 0); return; }
     open_page(to, 0, 1);
 }
@@ -1294,6 +1471,7 @@ static void save_page(void) {
     draw_all();
     web_poll = poll_events;
     int r = web_get(T->url, &pg, loading_note);
+    pg_seq++;
     web_poll = 0;
     loading = 0;
     char m[300];
@@ -1328,6 +1506,7 @@ static void menu_action(int i) {
         say("This is now the home page.", 0);
         break;
     case 10: open_page("about:settings", 0, 1); break;
+    case 11: open_page("about:programs", 0, 1); break;
     }
 }
 

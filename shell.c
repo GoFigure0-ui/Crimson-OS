@@ -31,6 +31,7 @@
 #include "aicmds.h"
 #include "scripts.h"
 #include "process.h"
+#include "programs.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -344,7 +345,9 @@ static void cmd_about(const char *args) {
     kprint("          TCP, and web pages (the Browser, with tabs, search and forms,\n");
     kprint("          and 'fetch', with https); a\n");
     kprint("          firewall that lets in only answers to what Crimson OS asked,\n");
-    kprint("          and internet permission for programs. HTTPS uses Mbed TLS\n");
+    kprint("          and internet permission for programs. Downloaded programs are\n");
+    kprint("          checked for the Crimson OS signature, and you choose how far to\n");
+    kprint("          trust any that aren't signed. HTTPS uses Mbed TLS\n");
     kprint("          (Apache-2.0); see third_party/.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
@@ -418,6 +421,10 @@ static const struct command commands[] = {
     { "programs", "list the running programs: memory, who started them, sandboxed or not", cmd_programs },
     { "stop",    "stop <id|name>: end a program", cmd_stop },
     { "sandbox", "sandbox [off] <id|name>: shut a program in its own folder; sandbox run <program>: start one that way", cmd_sandbox },
+    { "install",   "install <file.crimson>: install a downloaded program (you're asked how far to trust it)", cmd_install },
+    { "uninstall", "uninstall <name>: remove an installed program", cmd_uninstall },
+    { "installed", "installed: list the programs you've installed, and how far each is trusted", cmd_installed },
+    { "trust",     "trust <name> full|mild|net|strict: change how far an unsigned program is trusted", cmd_trust },
     { "permissions", "what programs may always do; permissions forget <name|all>", cmd_permissions },
     { "security", "what programs started, and what they were allowed or refused", cmd_security },
     { "NETWORK COMMANDS", NULL, NULL},
@@ -431,6 +438,11 @@ static const struct command commands[] = {
     { "usb",    "list USB controllers and devices",  cmd_usb_list },
     { "mouse",  "show the mouse, where the pointer is and the buttons", cmd_mouse },
 };
+
+bool shell_is_command(const char *name) {
+    for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) if (strcmp(commands[i].name, name) == 0) return true;
+    return false;
+}
 #define NUM_COMMANDS (sizeof(commands) / sizeof(commands[0]))
 
 static void cmd_help(const char *args) {

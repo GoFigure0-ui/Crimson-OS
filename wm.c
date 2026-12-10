@@ -1173,11 +1173,11 @@ static void sb_scroll_by(int rows) {
 /* ---------- The kernel's question (Ed7 V8) ----------
    A program's thread asks (through security.c) and waits; the desktop
    thread shows the question and gives the answer back. */
-#define ASK_TEXT 400
+#define ASK_TEXT 1000           /* (Ed8 V7: room for the install question) */
 static struct {
     volatile int state;              /* 0 idle, 1 asked, 2 answered */
     char title[40], text[ASK_TEXT];
-    char buttons[3][16];
+    char buttons[5][16];               /* (Ed8 V7: up to 5) */
     int  n, def, chosen, answer;
 } ask;
 static struct mutex ask_lock = MUTEX_INIT;
@@ -1283,7 +1283,7 @@ static void ask_key(char k) {
 }
 
 int wm_ask(const char *title, const char *text, const char *const *buttons, int nbuttons, int def) {
-    if (!running || nbuttons < 1 || nbuttons > 3 || thread_id() == desktop_tid) return -1;   /* (the desktop can't wait for itself) */
+    if (!running || nbuttons < 1 || nbuttons > 5 || thread_id() == desktop_tid) return -1;   /* (the desktop can't wait for itself) */
     mutex_lock(&ask_lock);
     size_t k;
     for (k = 0; title[k] && k < sizeof ask.title - 1; k++) ask.title[k] = title[k];

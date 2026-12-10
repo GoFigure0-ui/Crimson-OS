@@ -20,3 +20,5 @@ model-src/
 boot/*.o
 boot/loader.bin
 isodir-grub/
+tools/build/
+dist/

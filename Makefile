@@ -56,8 +56,8 @@ APP_BINS    = $(APP_SOURCES:apps/%.c=apps/build/%)
 WINDOW_APPS = browser,calendar,editor,files,paint                 # these open a window: "apps" in the sidebar (comma-separated)
 
 apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
-	mkdir -p apps/build
-	$(CC) $(APP_CFLAGS) $(APP_EXTRA) -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
+	mkdir -p $(dir $@)
+	$(CC) $(APP_CFLAGS) -Iapps $(APP_EXTRA) -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
 		-o $@ apps/crt0.s $< apps/libmyos.c apps/libui.c $(APP_LIBS) -lgcc
 
 # ---------- HTTPS for programs (Edition 8 V4) ----------
@@ -94,6 +94,49 @@ apps.bin: $(APP_BINS) tools/mkapps.py
 apps/build/signed_apps.h: $(APP_BINS) tools/mksigned.py
 	python3 -I tools/mksigned.py $@ $(APP_BINS)
 signing.o: apps/build/signed_apps.h
+
+# ---------- Downloadable programs (Edition 8 V7) ----------
+# The Crimson OS key: the public half (keys/, in git) is built into the
+# kernel; the secret half stays on this Mac (SIGN_KEY, never in git), and
+# signs programs. `make signing-key` makes a pair, once.
+SIGN_KEY   ?= $(HOME)/.crimson/signing.key
+CRIMSON_PUB = keys/crimson-signing.pub
+apps/build/crimson_key.h: $(CRIMSON_PUB) tools/mkkey.py
+	mkdir -p apps/build
+	python3 -I tools/mkkey.py $< $@
+programs.o: apps/build/crimson_key.h
+
+tools/build/crimson-sign: tools/crimson-sign.c ed25519.c ed25519.h package.h
+	mkdir -p tools/build
+	cc -O2 -Wall -Wextra -DED25519_SIGNING -iquote . -o $@ tools/crimson-sign.c ed25519.c
+
+signing-key: tools/build/crimson-sign
+	mkdir -m 700 -p $(dir $(SIGN_KEY))
+	tools/build/crimson-sign key $(SIGN_KEY) $(CRIMSON_PUB)
+
+# Programs that aren't on the CD but can be downloaded (apps/dl): `make
+# packages` packs them into dist/programs as .crimson files, signed or
+# not, and `make serve` shares that folder for the Browser to download
+# from (SERVE_ADDR: 127.0.0.1:8080 for QEMU, 192.168.64.1:8080 for UTM).
+DL_SIGNED   = stopwatch
+DL_UNSIGNED = peek
+DL_WINDOWED = stopwatch
+PUBLISHER   = Nicholas Totev
+ABOUT_stopwatch = A stopwatch: start, stop, laps.
+ABOUT_peek      = A test program: tries to look at your files, the clipboard and the internet, and says what it was allowed.
+SERVE_ADDR ?= 127.0.0.1:8080
+apps/build/dl/%: apps/dl/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
+	mkdir -p apps/build/dl
+	$(CC) $(APP_CFLAGS) -Iapps -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
+		-o $@ apps/crt0.s $< apps/libmyos.c apps/libui.c -lgcc
+dist/programs/%.crimson: apps/build/dl/% tools/build/crimson-sign
+	mkdir -p dist/programs
+	tools/build/crimson-sign pack $< $* $(if $(filter $*,$(DL_WINDOWED)),1,0) "$(PUBLISHER)" "$(ABOUT_$*)" $@ \
+		$(if $(filter $*,$(DL_SIGNED)),$(SIGN_KEY))
+packages: $(DL_SIGNED:%=dist/programs/%.crimson) $(DL_UNSIGNED:%=dist/programs/%.crimson)
+serve: packages
+	python3 -I tools/serve.py dist/programs $(SERVE_ADDR)
+.PHONY: packages serve signing-key
 
 # The built-in AI's model, made by tools/export.py and tools/mkmodel.c (see
 # tools/README-ai.md). If it's missing, the ISO is built without it and

@@ -41,6 +41,7 @@
 #include "hardening.h"
 #include "signing.h"
 #include "net.h"
+#include "programs.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
 
@@ -85,9 +86,16 @@ struct process {
     uint32_t w_start;                /* the watchdog's 10-second window */
     uint32_t w_opened, w_listed, w_refused;
     bool     trusted;                /* "Let it continue": the watchdog leaves it alone */
+    uint8_t  level;                   /* (Ed8 V7) an unsigned installed program's sandbox: L_NONE.. */
     uint32_t conns, w_conns;         /* (Ed8 V3) connections made: all, and in the watchdog's window */
     char     last[72];               /* the last thing it did */
 };
+
+/* (Ed8 V7) How a sandboxed program from the internet is kept in (programs.h):
+   L_NONE: the ordinary sandbox (or none); L_MILD: its folder, asks for the
+   rest and for the internet; L_NET: its folder and the internet, never
+   asks; L_STRICT: its folder only, never asks. */
+enum { L_NONE, L_MILD, L_NET, L_STRICT };
 
 static struct process procs[MAX_PROCS];
 static struct mutex proc_lock = MUTEX_INIT;
@@ -234,15 +242,26 @@ static const struct apps_entry *apps_find(const char *name, const void **data, u
     return NULL;
 }
 
-int apps_count(void) {
+static int cd_count(void) {
     uint32_t size;
     const struct apps_header *h = apps_bundle(&size);
     return h ? (int)h->count : 0;
 }
 
+int apps_count(void) { return cd_count() + programs_count(); }
+
 bool apps_info(int i, char *name, bool *windowed) {
     uint32_t size;
     const struct apps_header *h = apps_bundle(&size);
+    int on_cd = h ? (int)h->count : 0;
+    if (i >= on_cd) {                                   /* (Ed8 V7) installed */
+        struct installed e;
+        if (!programs_get(i - on_cd, &e)) return false;
+        memcpy(name, e.name, NAME_MAX - 1);
+        name[NAME_MAX - 1] = '\0';
+        *windowed = e.windowed;
+        return true;
+    }
     if (!h || i < 0 || (uint32_t)i >= h->count) return false;
     const struct apps_entry *e = (const struct apps_entry *)(h + 1) + i;
     memcpy(name, e->name, NAME_MAX - 1);
@@ -266,6 +285,17 @@ void cmd_apps(const char *args) {
         kprint(n);
     }
     kputc('\n');
+    int installed = programs_count();                   /* (Ed8 V7) */
+    if (installed) {
+        kprint("Installed (see 'installed'):\n ");
+        for (int i = 0; i < installed; i++) {
+            struct installed e;
+            if (!programs_get(i, &e)) break;
+            kputc(' ');
+            kprint(e.name);
+        }
+        kputc('\n');
+    }
 }
 
 /* ---------- Loading an ELF file ---------- */
@@ -398,10 +428,12 @@ static void make_sandbox_folder(const char *name);
 
 /* Loads program `name` and starts its thread. Returns it, or NULL after
    saying why not. */
-static struct process *start_program(const char *name, const char *args, const void *file, uint32_t size) {
+static struct process *start_program(const char *name, const char *args, const void *file, uint32_t size, int trust) {
     process_reap();
-    /* (Ed7 V10) Is this the program Crimson OS was built with? */
-    enum sign_result sig = signing_check(name, file, size);
+    /* (Ed7 V10) Is this the program Crimson OS was built with? (Ed8 V7) An
+       installed one was checked by programs_load(): signed, or how far you
+       chose to trust it. */
+    enum sign_result sig = trust < 0 ? signing_check(name, file, size) : trust == TRUST_SIGNED ? SIGNED : NOT_SIGNED;
     if (sig == CHANGED) {
         kprint("Won't run "); kprint(name); kprint(": it has been changed since Crimson OS was built.\n");
         security_log(name, "start (refused: changed since Crimson OS was built)", false);
@@ -427,6 +459,11 @@ static struct process *start_program(const char *name, const char *args, const v
     struct process *by = current_process();
     p->parent = by ? by->thread : -1;
     if (sandbox_next == thread_id()) { p->sandboxed = true; sandbox_next = -1; }   /* `sandbox run` */
+    if (trust == TRUST_MILD || trust == TRUST_NET || trust == TRUST_STRICT) {
+        p->sandboxed = true;
+        p->level = trust == TRUST_MILD ? L_MILD : trust == TRUST_NET ? L_NET : L_STRICT;
+        if (p->level == L_NET) p->granted |= PERM_NETWORK;
+    }
     {
         char what[80] = "start";
         if (by) {                                  /* "start (by files)" */
@@ -460,19 +497,44 @@ static struct process *start_program(const char *name, const char *args, const v
     return p;
 }
 
-/* From the sidebar: starts it without a terminal to wait in. */
-bool apps_spawn(const char *name, const char *args) {
+bool apps_builtin(const char *name) {
     const void *file;
     uint32_t size;
-    if (strlen(name) >= NAME_MAX || !apps_find(name, &file, &size)) return false;
-    return start_program(name, args, file, size) != NULL;
+    return strlen(name) < NAME_MAX && apps_find(name, &file, &size) != NULL;
+}
+
+/* (Ed8 V7) A program from the CD, or else an installed one (checked again
+   each time). False: no program by that name; *started: whether it began. */
+static bool start_named(const char *name, const char *args, struct process **started) {
+    const void *file;
+    uint32_t size;
+    *started = NULL;
+    if (strlen(name) >= NAME_MAX) return false;
+    if (apps_find(name, &file, &size)) { *started = start_program(name, args, file, size, -1); return true; }
+    struct installed e;
+    if (!programs_find(name, &e)) return false;
+    struct loaded_program l;
+    const char *why = programs_load(name, &l);
+    if (why) {
+        kprint("Won't run "); kprint(name); kprint(": "); kprint(why); kprint(".\n");
+        security_log(name, "start (refused: its file was changed)", false);
+        return true;
+    }
+    *started = start_program(name, args, l.elf, l.elf_size, l.trust);   /* (load_elf copies it) */
+    programs_release(&l);
+    return true;
+}
+
+/* From the sidebar: starts it without a terminal to wait in. */
+bool apps_spawn(const char *name, const char *args) {
+    struct process *p;
+    if (!start_named(name, args, &p)) return false;
+    return p != NULL;
 }
 
 bool apps_run(const char *name, const char *args) {
-    const void *file;
-    uint32_t size;
-    if (strlen(name) >= NAME_MAX || !apps_find(name, &file, &size)) return false;
-    struct process *p = start_program(name, args, file, size);
+    struct process *p;
+    if (!start_named(name, args, &p)) return false;
     if (!p) return true;
     int tid = p->thread;
 
@@ -550,7 +612,11 @@ enum {
     SYS_CLIP_SET, SYS_CLIP_GET,                      /* V6: the clipboard */
     SYS_NET_CONNECT, SYS_NET_SEND, SYS_NET_RECV, SYS_NET_CLOSE,   /* Ed8 V3: the internet */
     SYS_RANDOM,                                      /* Ed8 V4: random numbers for encryption */
+    SYS_INSTALL, SYS_UNINSTALL, SYS_PROGRAM_INFO,    /* Ed8 V7: downloaded programs */
 };
+
+/* (Ed8 V7) What a program can learn about an installed one (myos.h). */
+struct user_program_info { char name[32], publisher[64], about[128]; int32_t windowed, trust; uint32_t size; };
 
 #define HEAP_LIMIT(p) ((p)->stack_top - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
 #define BAD ((uint64_t)-1)
@@ -682,6 +748,10 @@ static bool sandbox_allows(struct process *p, const char *path, const char *verb
     for (const char *t = abs; *t && n < sizeof what - 1; t++) what[n++] = *t;
     what[n] = '\0';
     if (listing) { security_log(p->name, what, false); return false; }   /* (sandboxed) */
+    if (p->level == L_NET || p->level == L_STRICT) {   /* (Ed8 V7) these never ask */
+        security_log(p->name, what, false);
+        return false;
+    }
     bool change = verb[0] == 'c';                   /* "change" (else "read") */
     for (int i = 0; i < p->nhanded; i++)            /* handed over already: reading, or changing too? */
         if (strcmp(p->handed[i], abs) == 0 && (p->handed_change[i] || !change)) return true;
@@ -1034,7 +1104,11 @@ static uint64_t sys_net_connect(struct process *p, struct registers *r) {
     do { d[k++] = (char)('0' + port % 10); port /= 10; } while (port);
     while (k) what[n++] = d[--k];
     what[n] = '\0';
-    if (p->sandboxed) { security_log(p->name, what, false); refuse(p); return (uint64_t)-36; }
+    if (p->sandboxed && p->level == L_MILD && !(p->granted & PERM_NETWORK)) {   /* (Ed8 V7) asks, each run */
+        if (!security_ask_once(p->name, "use the internet",
+                               "It isn't signed: nobody vouches for what it sends.")) { refuse(p); return (uint64_t)-36; }
+        p->granted |= PERM_NETWORK;
+    } else if (p->sandboxed && p->level != L_NET && p->level != L_MILD) { security_log(p->name, what, false); refuse(p); return (uint64_t)-36; }
     if (!(p->granted & PERM_NETWORK)) {
         char first[FS_PATH_MAX + 60];
         size_t m = 0;
@@ -1117,6 +1191,30 @@ void syscall_handler(struct registers *r) {
             r->rax = (uint64_t)net_recv((int)r->rdi, (void *)(uintptr_t)r->rsi, r->rdx, (uint32_t)(r->r10 > 600000 ? 600000 : r->r10), p->thread);
             return;
         case SYS_NET_CLOSE: net_close((int)r->rdi, p->thread); r->rax = 0; return;
+        case SYS_INSTALL: {                            /* (path): the kernel asks you */
+            char path[FS_PATH_MAX], abs[FS_PATH_MAX];
+            if (!get_path(p, r->rdi, path) || !security_absolute(path, abs, sizeof abs)) { r->rax = BAD; return; }
+            if (p->sandboxed || security_protection(abs) == 2) { security_log(p->name, "install a program", false); r->rax = (uint64_t)refuse(p); return; }
+            r->rax = (uint64_t)(int64_t)programs_install(abs, p->name);
+            return;
+        }
+        case SYS_UNINSTALL: {                          /* (name): the kernel asks you */
+            char name[FS_PATH_MAX];
+            if (!get_path(p, r->rdi, name)) { r->rax = BAD; return; }
+            if (p->sandboxed) { security_log(p->name, "remove a program", false); r->rax = (uint64_t)refuse(p); return; }
+            r->rax = (uint64_t)(int64_t)programs_uninstall(name, true);
+            return;
+        }
+        case SYS_PROGRAM_INFO: {                       /* (index, struct user_program_info *) -> 1, or 0 past the end */
+            struct installed e;
+            if (!user_range(p, r->rsi, sizeof(struct user_program_info))) { r->rax = BAD; return; }
+            if (!programs_get((int)r->rdi, &e)) { r->rax = 0; return; }
+            struct user_program_info *u = (struct user_program_info *)(uintptr_t)r->rsi;
+            memcpy(u->name, e.name, 32); memcpy(u->publisher, e.publisher, 64); memcpy(u->about, e.about, 128);
+            u->windowed = e.windowed; u->trust = e.trust; u->size = e.size;
+            r->rax = 1;
+            return;
+        }
         case SYS_RANDOM:                               /* (buffer, length up to 4096) */
             if (r->rsi > 4096 || !user_range(p, r->rdi, r->rsi)) { r->rax = BAD; return; }
             r->rax = random_strong((void *)(uintptr_t)r->rdi, r->rsi) ? 0 : (uint64_t)-37;
@@ -1210,6 +1308,7 @@ void cmd_sandbox(const char *args) {
     struct process *q = find_program(args);
     if (!q) { mutex_unlock(&proc_lock); kprint("usage: sandbox <id or name>   or   sandbox off <id or name>   ('programs' lists them)\n"); return; }
     q->sandboxed = !off;
+    if (off) q->level = L_NONE;
     q->nhanded = 0;
     char name[NAME_MAX];
     memcpy(name, q->name, NAME_MAX);
@@ -1273,7 +1372,7 @@ bool process_action(int id, int action) {
     memcpy(name, q->name, NAME_MAX);
     bool ok = true;
     if (action == PA_SANDBOX) { q->sandboxed = true; q->nhanded = 0; }
-    else if (action == PA_UNSANDBOX) q->sandboxed = false;
+    else if (action == PA_UNSANDBOX) { q->sandboxed = false; q->level = L_NONE; }
     else if (action == PA_TRUST) q->trusted = true;
     mutex_unlock(&proc_lock);
     if (action == PA_QUIT) ok = thread_kill(id);

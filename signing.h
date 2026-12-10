@@ -4,9 +4,9 @@
    the kernel itself (tools/mksigned.py makes apps/build/signed_apps.h).
    Before a program starts, its fingerprint is worked out again and looked
    up: a program on the list whose bytes changed is refused; one that
-   isn't on the list at all is "not signed by Crimson OS" (none exist yet;
-   downloaded programs, from Edition 8 on, will be). Safe mode runs only
-   signed programs. */
+   isn't on the list at all is "not signed by Crimson OS". (Ed8 V7)
+   Downloaded programs carry a real signature instead (ed25519.h,
+   programs.h). Safe mode runs only signed programs. */
 #ifndef SIGNING_H
 #define SIGNING_H
 

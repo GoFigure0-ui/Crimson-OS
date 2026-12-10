@@ -124,6 +124,18 @@ void net_close(int h);
    the computer has no such generator. */
 int  random_bytes(void *buf, long len);
 
+/* ---------- Downloaded programs (Edition 8 V7) ----------
+   A program from the internet comes as a .crimson file. Installing it is
+   the kernel's job: install_program() hands it the file, and Crimson OS
+   itself asks you (signed by Crimson OS: install or not; not signed: how far
+   to trust it). 0 = installed; negative: error_text() says why (e.g. you
+   said no). uninstall_program() asks you too. */
+enum { PROGRAM_SIGNED, PROGRAM_TRUSTED, PROGRAM_MILD, PROGRAM_INTERNET_ONLY, PROGRAM_STRICT };
+struct program_info { char name[32], publisher[64], about[128]; int windowed, trust; unsigned size; };
+int install_program(const char *path);
+int uninstall_program(const char *name);
+int program_info(int i, struct program_info *out);   /* the i-th installed one: 1, or 0 past the end */
+
 /* ---------- Window pieces (Edition 7 V4, libui.c) ----------
    Buttons, a text box and dialogs in the MyOS look, for programs with
    windows. Dialogs wait for an answer themselves; they draw over your

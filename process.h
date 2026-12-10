@@ -18,6 +18,7 @@
    no program by that name. */
 bool apps_run(const char *name, const char *args);
 void cmd_apps(const char *args);              /* lists them */
+bool apps_builtin(const char *name);          /* (Ed8 V7) a program on the CD has this name */
 
 /* Starts a program without a terminal waiting for it (the sidebar). */
 bool apps_spawn(const char *name, const char *args);

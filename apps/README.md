@@ -288,3 +288,51 @@ the Browser lights up links.
 - A web page can't open them, can't open files on this computer, and can't send a form to either.
 
 **Kernel:** a click now carries Ctrl (`EVENT_CTRL` in the event's `key`), so programs can tell a Ctrl+click from a plain one.
+
+## Downloading programs (Edition 8 V7)
+
+A program that isn't on the CD comes as a `.crimson` file (`package.h`): a small header saying what it is and who it's from, the program itself, and a **signature**.
+
+**How signing works**
+- The signature is Ed25519, written for Crimson OS in `ed25519.c` and checked against Python's `cryptography` library.
+- The **Crimson OS key** has two halves:
+  - the public half, `keys/crimson-signing.pub`, is built into the kernel;
+  - the secret half stays on the Mac at `~/.crimson/signing.key`, never in git.
+- A program signed with the secret half is one you vouched for. If even one byte changes afterwards, the signature stops matching.
+
+**Installing**
+- When a link leads to a `.crimson` file, the Browser offers to download it to `/downloads` and then install it. In a terminal, `install <file>` does the same.
+- Installing is the **kernel's** job, and the kernel asks you in its own window, which programs can't fake or answer:
+  - **Signed with the Crimson OS key:** install it or not.
+  - **Not signed** (or signed by a key Crimson OS doesn't know), choose how far to trust it:
+    - **Trust it:** like Crimson OS's own programs (after an "Are you sure?").
+    - **Mild sandbox:** its own folder (`/sandbox/<name>`). It asks before touching anything else, and before using the internet.
+    - **Internet only:** its own folder and the internet. Nothing else, and it never asks.
+    - **Strict sandbox:** its own folder and nothing else, ever. This is the default.
+    - **Don't install.**
+  - **Signature that doesn't match** (changed after signing): refused.
+- Installed programs and your choices are kept in `/system/programs`, which only the kernel can reach.
+- Each program is checked again every time it starts.
+- Safe mode runs only signed programs.
+
+**Using them**
+- Programs with a window appear under "apps" in the sidebar; the others are listed under "programs".
+- Shell commands:
+  - `installed` lists them;
+  - `trust <name> full|mild|net|strict` changes an unsigned one;
+  - `uninstall <name>` removes one (and asks first).
+- The Browser's menu has a **Programs** page too.
+
+**Making your own downloadable program**
+1. Put its source in `apps/dl/`.
+2. Add its name to `DL_SIGNED` or `DL_UNSIGNED` in the Makefile.
+3. Run `make packages`. This makes `dist/programs/*.crimson`, signing with `~/.crimson/signing.key` where asked.
+4. `make serve` shares that folder for the Browser to download from:
+   - `SERVE_ADDR=127.0.0.1:8080` (the default) is for QEMU, which reaches it as `http://10.0.2.2:8080`;
+   - `SERVE_ADDR=192.168.64.1:8080` is for UTM's shared network.
+
+`tools/build/crimson-sign check <file> keys/crimson-signing.pub` says whether a package is signed.
+
+There are two examples:
+- **stopwatch**, signed;
+- **peek**, unsigned. It tries to look at your files, the clipboard, the internet and other programs, and says what it was allowed. It's useful for seeing the four trust levels side by side.

@@ -16,6 +16,9 @@ void shell_reboot(void);
 void shell_reboot_safe(void);     /* (Ed7 V10) restart into safe mode */
 void shell_power_off(void);
 
+/* (Ed8 V7) Is `name` one of the shell's own commands? (Installed programs can't take those names.) */
+bool shell_is_command(const char *name);
+
 /* Calls fn for each rerun preset, with the name and command (not
    '\0'-ended; lengths given). Stops early if fn returns false. */
 typedef bool (*preset_fn)(const char *name, size_t name_len,

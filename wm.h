@@ -52,7 +52,7 @@ bool      wm_take_event(int id, struct wm_event *e);   /* a mouse event, if any 
 /* (Ed7 V9) Brings window `id` to the front, from any thread. */
 void wm_raise(int id);
 
-int  wm_ask(const char *title, const char *text, const char *const *buttons, int nbuttons, int def);
+int  wm_ask(const char *title, const char *text, const char *const *buttons, int nbuttons, int def);   /* 1-5 buttons */
 
 /* Size of the first terminal window, for the main console at boot. */
 void wm_first_window_size(size_t *cols, size_t *rows);

@@ -10,6 +10,7 @@ enum {
     SYS_LAUNCH, SYS_WIN_TITLE, SYS_CLIP_SET, SYS_CLIP_GET,
     SYS_NET_CONNECT, SYS_NET_SEND, SYS_NET_RECV, SYS_NET_CLOSE,
     SYS_RANDOM,
+    SYS_INSTALL, SYS_UNINSTALL, SYS_PROGRAM_INFO,
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -58,6 +59,14 @@ const char *error_text(long e) {
     if (e == -35) return "too many connections are open";
     if (e == -36) return "no internet for this program (you said no, or it's sandboxed)";
     if (e == -37) return "this computer has no hardware random-number generator";
+    if (e == -40) return "not installed: you said no";
+    if (e == -41) return "that isn't a Crimson OS program (or it's damaged)";
+    if (e == -42) return "its signature doesn't match: it was changed after it was signed";
+    if (e == -43) return "Crimson OS already has a command or program by that name";
+    if (e == -44) return "safe mode installs and runs only programs signed by Crimson OS";
+    if (e == -45) return "too many programs are installed";
+    if (e == -46) return "it couldn't be saved";
+    if (e == -47) return "no installed program has that name";
     if (e < 0 && -e < (long)(sizeof text / sizeof text[0])) return text[-e];
     return "unknown error";
 }
@@ -286,3 +295,8 @@ int draw_text(struct picture *p, int x, int y, const char *s, unsigned c, int sc
     }
     return x - x0;
 }
+
+/* (Ed8 V7) Downloaded programs: the kernel does the asking. */
+int install_program(const char *path)   { return (int)syscall3(SYS_INSTALL, (long)path, 0, 0); }
+int uninstall_program(const char *name) { return (int)syscall3(SYS_UNINSTALL, (long)name, 0, 0); }
+int program_info(int i, struct program_info *out) { return (int)syscall3(SYS_PROGRAM_INFO, i, (long)out, 0); }
