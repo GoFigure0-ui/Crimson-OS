@@ -340,7 +340,7 @@ static void cmd_about(const char *args) {
     kprint("          watchdog keep an eye on what programs do ('monitor'). Memory\n");
     kprint("          is hardened (no-execute data, read-only code, SMEP/SMAP,\n");
     kprint("          stack canaries, random placement), and there's a safe mode.\n");
-    kprint("          Networking (Edition 8): an Intel e1000 card, DHCP, ping, and a\n");
+    kprint("          Networking (Edition 8): an Intel e1000 card, DHCP, DNS, ping, and a\n");
     kprint("          firewall that lets in only answers to what Crimson OS asked.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
@@ -418,7 +418,8 @@ static const struct command commands[] = {
     { "security", "what programs started, and what they were allowed or refused", cmd_security },
     { "NETWORK COMMANDS", NULL, NULL},
     { "net",     "the network: card, address, router, traffic", cmd_net },
-    { "ping",    "ping <address> [count]: is it there, and how long does an answer take?", cmd_ping },
+    { "ping",    "ping <name or address> [count]: is it there, and how long does an answer take?", cmd_ping },
+    { "lookup",  "lookup <name>: the address a name like example.com stands for", cmd_lookup },
     { "dhcp",    "ask for a network address again", cmd_dhcp },
     { "firewall", "what the firewall lets in, and what it has blocked", cmd_firewall },
     { "HARDWARE COMMANDS", NULL, NULL},

@@ -9,11 +9,15 @@
                elsewhere go to the router;
      ICMP      ping: "echo request" out, "echo reply" back;
      UDP/DHCP  just enough UDP for DHCP, which gives us an address, the
-               router's and the name server's when we start.
+               router's and the name server's when we start;
+     DNS       (Ed8 V2) names to addresses: "example.com" -> 93.184.215.14,
+               asked of the name server over UDP, remembered for as long
+               as the answer says.
 
    The firewall: an incoming packet is only let in if it answers something
-   we asked for (a reply to our ping, a DHCP answer to our request, ARP
-   addressed to us). Everything else is dropped and counted ('firewall').
+   we asked for (a reply to our ping, a DHCP answer to our request, a DNS
+   answer from the server we asked, to the port we asked from, with our
+   question's random number, ARP addressed to us). Everything else is dropped and counted ('firewall').
    A protected thread, "network", looks at the card 100 times a second. */
 
 #include <stdint.h>
@@ -315,6 +319,153 @@ static void dhcp_tick(void) {
     }
 }
 
+/* ---------- DNS (Ed8 V2) ----------
+   A question goes to the name server from a random port with a random
+   16-bit number; only an answer from that server, to that port, with that
+   number, is let in. Answers are remembered for as long as they say (at
+   most an hour). */
+#define DNS_CACHE 24
+static struct { char name[64]; uint32_t ip; uint32_t until; } dns_cache[DNS_CACHE];
+static struct mutex dns_lock = MUTEX_INIT;
+static volatile bool dns_waiting, dns_got;
+static volatile uint16_t dns_id, dns_port;
+static volatile uint32_t dns_server_asked;
+static uint8_t dns_answer[512];
+static volatile size_t dns_answer_len;
+static int dns_wait_obj;
+
+static char lower_c(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+
+/* letters, digits, '-' and dots; parts of 1..63; 253 in all */
+static bool good_name(const char *s) {
+    size_t n = strlen(s), part = 0;
+    if (!n || n > 253 || s[0] == '.' || s[n - 1] == '.') return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == '.') { if (!part) return false; part = 0; continue; }
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) return false;
+        if (++part > 63) return false;
+    }
+    return true;
+}
+
+static bool cache_get(const char *name, uint32_t *ip, uint32_t *left) {
+    for (int i = 0; i < DNS_CACHE; i++) {
+        if (!dns_cache[i].ip || (int32_t)(dns_cache[i].until - timer_ticks()) <= 0) continue;
+        bool same = true;
+        for (size_t k = 0; same && (dns_cache[i].name[k] || name[k]); k++) same = lower_c(dns_cache[i].name[k]) == lower_c(name[k]);
+        if (same) { *ip = dns_cache[i].ip; if (left) *left = (dns_cache[i].until - timer_ticks()) / TIMER_HZ; return true; }
+    }
+    return false;
+}
+
+static void cache_put(const char *name, uint32_t ip, uint32_t ttl) {
+    if (strlen(name) >= sizeof dns_cache[0].name || ttl == 0) return;
+    if (ttl > 3600) ttl = 3600;
+    int slot = 0;
+    for (int i = 0; i < DNS_CACHE; i++) if ((int32_t)(dns_cache[i].until - dns_cache[slot].until) < 0) slot = i;   /* the stalest */
+    memcpy(dns_cache[slot].name, name, strlen(name) + 1);
+    dns_cache[slot].ip = ip;
+    dns_cache[slot].until = timer_ticks() + ttl * TIMER_HZ;
+}
+
+/* Skips a (possibly compressed) name at p; NULL if it runs off the end. */
+static const uint8_t *skip_name(const uint8_t *p, const uint8_t *end) {
+    while (p < end) {
+        if (*p == 0) return p + 1;
+        if ((*p & 0xC0) == 0xC0) return p + 2 <= end ? p + 2 : NULL;
+        p += 1 + *p;
+    }
+    return NULL;
+}
+
+/* name -> addresses (up to max); how many. 0: none; sets *why. */
+static int dns_ask(const char *name, uint32_t *out, int max, uint32_t *ttl_out, const char **why) {
+    uint32_t server = my_dns ? my_dns : 0x01010101;    /* (1.1.1.1 if DHCP gave none) */
+    uint8_t q[300];
+    size_t n = 0;
+    uint16_t id = (uint16_t)random64();
+    q[n++] = (uint8_t)(id >> 8); q[n++] = (uint8_t)id;
+    q[n++] = 0x01; q[n++] = 0x00;                       /* a standard question; please look it up fully */
+    q[n++] = 0; q[n++] = 1; q[n++] = 0; q[n++] = 0; q[n++] = 0; q[n++] = 0; q[n++] = 0; q[n++] = 0;
+    for (const char *s = name; *s; ) {                  /* "www.example.com" -> 3www7example3com0 */
+        const char *dot = s;
+        while (*dot && *dot != '.') dot++;
+        q[n++] = (uint8_t)(dot - s);
+        while (s < dot) q[n++] = (uint8_t)lower_c(*s++);
+        if (*s == '.') s++;
+    }
+    q[n++] = 0;
+    q[n++] = 0; q[n++] = 1;                             /* type A: an IPv4 address */
+    q[n++] = 0; q[n++] = 1;                             /* class IN: the internet */
+
+    uint8_t pkt[sizeof(struct udp) + sizeof q];
+    struct udp *u = (struct udp *)pkt;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint16_t port = (uint16_t)(49152 + random64() % 16384);
+        u->sport = be16(port); u->dport = be16(53);
+        u->len = be16((uint16_t)(sizeof *u + n)); u->csum = 0;
+        memcpy(pkt + sizeof *u, q, n);
+        dns_id = id; dns_port = port; dns_server_asked = server; dns_got = false; dns_waiting = true;
+        if (!ip_send(server, PROTO_UDP, pkt, sizeof *u + n)) { dns_waiting = false; *why = "can't reach the name server"; return 0; }
+        uint32_t end = timer_ticks() + 2 * TIMER_HZ;
+        while (!dns_got && (int32_t)(timer_ticks() - end) < 0) {
+            uint64_t f = irq_save();
+            if (!dns_got) thread_wait(&dns_wait_obj, 5);
+            irq_restore(f);
+        }
+        dns_waiting = false;
+        if (dns_got) break;
+        id = (uint16_t)random64();
+        q[0] = (uint8_t)(id >> 8); q[1] = (uint8_t)id;
+    }
+    if (!dns_got) { *why = "the name server didn't answer"; return 0; }
+
+    const uint8_t *a = dns_answer, *end = dns_answer + dns_answer_len;
+    if (dns_answer_len < 12 || !(a[2] & 0x80)) { *why = "a damaged answer"; return 0; }
+    int rcode = a[3] & 0x0F;
+    if (rcode == 3) { *why = "there's no such name"; return 0; }
+    if (rcode) { *why = "the name server couldn't answer"; return 0; }
+    int qd = a[4] << 8 | a[5], an = a[6] << 8 | a[7];
+    const uint8_t *p = a + 12;
+    for (int i = 0; i < qd && p; i++) { p = skip_name(p, end); if (p) p += 4; }
+    int got = 0;
+    uint32_t ttl_min = 3600;
+    for (int i = 0; i < an && p && p < end; i++) {
+        p = skip_name(p, end);
+        if (!p || p + 10 > end) break;
+        uint16_t type = (uint16_t)(p[0] << 8 | p[1]), cls = (uint16_t)(p[2] << 8 | p[3]);
+        uint32_t ttl = (uint32_t)p[4] << 24 | (uint32_t)p[5] << 16 | (uint32_t)p[6] << 8 | p[7];
+        uint16_t rdlen = (uint16_t)(p[8] << 8 | p[9]);
+        p += 10;
+        if (p + rdlen > end) break;
+        if (type == 1 && cls == 1 && rdlen == 4 && got < max) {   /* an address (others, like aliases, are passed over) */
+            out[got++] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+            if (ttl < ttl_min) ttl_min = ttl;
+        }
+        p += rdlen;
+    }
+    if (!got) { *why = "the name has no IPv4 address"; return 0; }
+    *ttl_out = ttl_min;
+    return got;
+}
+
+/* For everyone (ping now, connections later): a name, or "1.2.3.4". */
+bool net_resolve(const char *name, uint32_t *ip, const char **why) {
+    if (parse_ip(name, ip)) return true;
+    if (!good_name(name)) { *why = "that isn't a name or an address"; return false; }
+    if (!configured) { *why = "there's no network address yet"; return false; }
+    mutex_lock(&dns_lock);
+    bool ok = cache_get(name, ip, NULL);
+    if (!ok) {
+        uint32_t ips[8], ttl;
+        int n = dns_ask(name, ips, 8, &ttl, why);
+        if (n) { *ip = ips[0]; cache_put(name, ips[0], ttl); ok = true; }
+    }
+    mutex_unlock(&dns_lock);
+    return ok;
+}
+
 /* ---------- Receiving, and the firewall ---------- */
 static void receive_ip(const uint8_t *p, size_t len) {
     if (len < sizeof(struct ipv4)) return;
@@ -349,6 +500,18 @@ static void receive_ip(const uint8_t *p, size_t len) {
             const struct dhcp *d = (const struct dhcp *)(body + sizeof *u);
             if (d->op == 2 && be32(d->xid) == dhcp_xid && be32(d->magic) == 0x63825363) {
                 dhcp_receive(d, blen - sizeof *u);     /* the answer to our DHCP question */
+                return;
+            }
+        }
+        if (dns_waiting && src == dns_server_asked && sport == 53 && dport == dns_port &&
+            blen - sizeof *u >= 12 && blen - sizeof *u <= sizeof dns_answer) {
+            const uint8_t *m = body + sizeof *u;
+            if ((uint16_t)(m[0] << 8 | m[1]) == dns_id) {   /* the answer to our question */
+                memcpy(dns_answer, m, blen - sizeof *u);
+                dns_answer_len = blen - sizeof *u;
+                dns_got = true;
+                dns_waiting = false;
+                thread_wake(&dns_wait_obj);
                 return;
             }
         }
@@ -421,7 +584,7 @@ void cmd_net(const char *args) {
     } else {
         kprint("Address:     "); print_ip(my_ip); kprint("  mask "); print_ip(my_mask); kputc('\n');
         kprint("Router:      "); print_ip(my_gw); kputc('\n');
-        kprint("Name server: "); print_ip(my_dns); kprint("  (names come in the next version)\n");
+        kprint("Name server: "); print_ip(my_dns); kputc('\n');
         uint32_t left = lease - (timer_ticks() - lease_at) / TIMER_HZ;
         kprint("Lease:       "); kprint_dec(left / 60); kprint(" min left, from "); print_ip(dhcp_server); kputc('\n');
     }
@@ -433,8 +596,9 @@ void cmd_net(const char *args) {
 void cmd_firewall(const char *args) {
     (void)args;
     kprint("The firewall lets a packet in only if it answers something Crimson OS asked\n"
-           "for: replies to our pings, DHCP answers to our requests, and ARP about us.\n"
-           "Nothing else can reach Crimson OS: no one can connect in, or ping it.\n\n");
+           "for: replies to our pings, DHCP answers to our requests, DNS answers that match\n"
+           "our question exactly, and ARP about us. Nothing else can reach Crimson OS: no\n"
+           "one can connect in, or ping it.\n\n");
     kprint("Blocked so far: "); kprint_dec(dropped);
     kprint("  (ping/ICMP "); kprint_dec(dropped_icmp); kprint(", UDP "); kprint_dec(dropped_udp);
     kprint(", TCP "); kprint_dec(dropped_tcp); kprint(", other "); kprint_dec(dropped_other); kprint(")\n");
@@ -475,11 +639,16 @@ static bool ctrl_c(void) {
 void cmd_ping(const char *args) {
     while (*args == ' ') args++;
     uint32_t dst;
-    if (!parse_ip(args, &dst)) {
-        kprint("usage: ping <address> [count]   e.g. ping 1.1.1.1   (names like example.com come\n"
-               "in the next version)\n");
-        return;
-    }
+    char name[256];
+    size_t nl = 0;
+    while (args[nl] && args[nl] != ' ' && nl < sizeof name - 1) { name[nl] = args[nl]; nl++; }
+    name[nl] = '\0';
+    if (!nl) { kprint("usage: ping <name or address> [count]   e.g. ping example.com, ping 1.1.1.1\n"); return; }
+    if (!have_card) { kprint("No network card.\n"); return; }
+    const char *why = "";
+    if (!net_resolve(name, &dst, &why)) { kprint("Can't ping "); kprint(name); kprint(": "); kprint(why); kprint(".\n"); return; }
+    uint32_t literal;
+    if (!parse_ip(name, &literal)) { kprint(name); kprint(" is "); print_ip(dst); kprint(".\n"); }
     const char *c = args;
     while (*c && *c != ' ') c++;
     while (*c == ' ') c++;
@@ -487,7 +656,6 @@ void cmd_ping(const char *args) {
     if (*c >= '0' && *c <= '9') { count = 0; while (*c >= '0' && *c <= '9') count = count * 10 + (*c++ - '0'); }
     if (count < 1) count = 1;
     if (count > 100) count = 100;
-    if (!have_card) { kprint("No network card.\n"); return; }
     if (!configured) { kprint("No address yet ('net' shows why; 'dhcp' asks again).\n"); return; }
 
     int got = 0;
@@ -526,4 +694,32 @@ void cmd_ping(const char *args) {
     kprint_dec((uint32_t)got); kprint(" of "); kprint_dec((uint32_t)count); kprint(" answered");
     if (got) { kprint(", "); kprint_dec(sum / (uint32_t)got); kprint(" ms on average"); }
     kprint(".\n");
+}
+
+void cmd_lookup(const char *args) {
+    while (*args == ' ') args++;
+    if (!*args) { kprint("usage: lookup <name>   e.g. lookup example.com\n"); return; }
+    if (!have_card) { kprint("No network card.\n"); return; }
+    if (!good_name(args)) { kprint("That isn't a name (letters, digits, - and dots).\n"); return; }
+    if (!configured) { kprint("No address yet ('net' shows why).\n"); return; }
+    uint32_t ip, left;
+    mutex_lock(&dns_lock);
+    if (cache_get(args, &ip, &left)) {
+        mutex_unlock(&dns_lock);
+        kprint(args); kprint(" is "); print_ip(ip);
+        kprint("  (remembered; good for "); kprint_dec(left); kprint(" s more)\n");
+        return;
+    }
+    uint32_t ips[8], ttl;
+    const char *why = "";
+    uint32_t start = timer_ticks();
+    int n = dns_ask(args, ips, 8, &ttl, &why);
+    if (n) cache_put(args, ips[0], ttl);
+    mutex_unlock(&dns_lock);
+    if (!n) { kprint("Can't look up "); kprint(args); kprint(": "); kprint(why); kprint(".\n"); return; }
+    kprint(args); kprint(n == 1 ? " is " : " has these addresses: ");
+    for (int i = 0; i < n; i++) { if (i) kprint(", "); print_ip(ips[i]); }
+    kprint("\n(asked "); print_ip(my_dns ? my_dns : 0x01010101); kprint(", answered in ");
+    kprint_dec((timer_ticks() - start) * (1000 / TIMER_HZ)); kprint(" ms; good for ");
+    kprint_dec(ttl > 3600 ? 3600 : ttl); kprint(" s)\n");
 }
