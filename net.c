@@ -10,6 +10,9 @@
      ICMP      ping: "echo request" out, "echo reply" back;
      UDP/DHCP  just enough UDP for DHCP, which gives us an address, the
                router's and the name server's when we start;
+     TCP       (Ed8 V3) connections out (never in): pieces numbered,
+               acknowledged and sent again if lost; 'fetch' uses them for
+               web pages, and programs through system calls;
      DNS       (Ed8 V2) names to addresses: "example.com" -> 93.184.215.14,
                asked of the name server over UDP, remembered for as long
                as the answer says.
@@ -32,6 +35,8 @@
 #include "keyboard.h"
 #include "security.h"
 #include "hardening.h"
+#include "pmm.h"
+#include "fs.h"
 
 /* ---------- Byte order (the network's is big-endian) ---------- */
 static uint16_t be16(uint16_t v) { return (uint16_t)(v << 8 | v >> 8); }
@@ -466,6 +471,359 @@ bool net_resolve(const char *name, uint32_t *ip, const char **why) {
     return ok;
 }
 
+
+/* ---------- TCP (Ed8 V3) ----------
+   Connections out only: Crimson OS never listens, so nothing can connect
+   in. A connection is a "control block" here: where it goes, what's been
+   sent and acknowledged (so lost pieces are sent again), and a buffer of
+   what came in, in order. The firewall lets a TCP packet in only if it
+   belongs to one of these. Each one belongs to a program (or the kernel,
+   for 'fetch'); a program's are closed when it ends. */
+#define TCP_MAX   16
+#define TCP_RX    (32 * 1024)
+#define TCP_TX    (16 * 1024)
+#define TCP_MSS   1460
+#define TCP_SYN 0x02
+#define TCP_RST 0x04
+#define TCP_PSH 0x08
+#define TCP_ACK 0x10
+#define TCP_FIN 0x01
+
+struct tcp_hdr { uint16_t sport, dport; uint32_t seq, ack; uint8_t off, flags; uint16_t win, csum, urg; } __attribute__((packed));
+
+enum { TC_FREE, TC_SYN_SENT, TC_EST, TC_FIN_WAIT1, TC_FIN_WAIT2, TC_CLOSE_WAIT, TC_LAST_ACK, TC_CLOSED };
+struct tcb {
+    int      state, owner, err;           /* owner: a program's thread, or 0 for the kernel */
+    uint32_t rip; uint16_t rport, lport;
+    uint8_t  mac[6];                       /* the next hop's card, found when connecting */
+    uint32_t iss, snd_una, snd_nxt, snd_wnd, rcv_nxt;
+    uint8_t *rx; size_t rx_head, rx_len;   /* came in, not yet read (a ring) */
+    uint8_t *tx; size_t tx_len;            /* to send: [0, tx_len) starts at snd_una */
+    bool     fin_rcvd, close_wanted, fin_sent;
+    uint32_t rto, rto_at; int retries;
+    uint32_t bytes_in, bytes_out;
+    uint32_t mem_rx, mem_tx;               /* their pages */
+};
+static struct tcb tcbs[TCP_MAX];
+static struct mutex tcp_lock = MUTEX_INIT;
+static uint16_t next_port;
+
+static uint16_t tcp_checksum(const struct tcb *t, const uint8_t *seg, size_t len, bool out) {
+    uint32_t src = out ? my_ip : t->rip, dst = out ? t->rip : my_ip;
+    uint32_t sum = (src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + PROTO_TCP + (uint32_t)len;
+    return checksum(seg, len, sum);
+}
+
+/* One segment out, straight to the card we found when connecting. */
+static void tcp_emit(struct tcb *t, uint8_t flags, uint32_t seq, const uint8_t *data, size_t len) {
+    uint8_t pkt[sizeof(struct ipv4) + sizeof(struct tcp_hdr) + TCP_MSS];
+    struct ipv4 *h = (struct ipv4 *)pkt;
+    struct tcp_hdr *s = (struct tcp_hdr *)(pkt + sizeof *h);
+    size_t free_rx = TCP_RX - t->rx_len;
+    s->sport = be16(t->lport); s->dport = be16(t->rport);
+    s->seq = be32(seq); s->ack = be32((flags & TCP_ACK) ? t->rcv_nxt : 0);
+    s->off = (sizeof *s / 4) << 4; s->flags = flags;
+    s->win = be16((uint16_t)(free_rx > 65535 ? 65535 : free_rx));
+    s->csum = 0; s->urg = 0;
+    if (len) memcpy(pkt + sizeof *h + sizeof *s, data, len);
+    s->csum = tcp_checksum(t, (uint8_t *)s, sizeof *s + len, true);
+    h->ver_ihl = 0x45; h->tos = 0;
+    h->len = be16((uint16_t)(sizeof *h + sizeof *s + len));
+    h->id = be16(ip_id++); h->frag = be16(0x4000);
+    h->ttl = 64; h->proto = PROTO_TCP; h->csum = 0;
+    h->src = be32(my_ip); h->dst = be32(t->rip);
+    h->csum = checksum(h, sizeof *h, 0);
+    eth_send(t->mac, ETH_IP, pkt, sizeof *h + sizeof *s + len);
+}
+
+/* Sends what may be sent now (within the other side's window), and our FIN
+   once everything's out. Called with tcp_lock held. */
+static void tcp_output(struct tcb *t) {
+    if (t->state != TC_EST && t->state != TC_CLOSE_WAIT && t->state != TC_FIN_WAIT1 && t->state != TC_LAST_ACK) return;
+    uint32_t wnd = t->snd_wnd < 8 * TCP_MSS ? t->snd_wnd : 8 * TCP_MSS;
+    if (wnd == 0) wnd = 1;                                   /* (a little probe if they're full) */
+    for (;;) {
+        size_t sent = t->snd_nxt - t->snd_una;               /* (minus our FIN, if counted) */
+        if (t->fin_sent && sent) sent--;
+        if (sent >= t->tx_len || sent >= wnd) break;
+        size_t n = t->tx_len - sent;
+        if (n > TCP_MSS) n = TCP_MSS;
+        if (n > wnd - sent) n = wnd - sent;
+        tcp_emit(t, TCP_ACK | TCP_PSH, t->snd_nxt, t->tx + sent, n);
+        t->snd_nxt += (uint32_t)n;
+        t->bytes_out += (uint32_t)n;
+        if (!t->rto_at) t->rto_at = timer_ticks() + t->rto;
+    }
+    if (t->close_wanted && !t->fin_sent && t->snd_nxt - t->snd_una == t->tx_len) {
+        tcp_emit(t, TCP_FIN | TCP_ACK, t->snd_nxt, NULL, 0);
+        t->snd_nxt++;
+        t->fin_sent = true;
+        t->state = t->state == TC_CLOSE_WAIT ? TC_LAST_ACK : TC_FIN_WAIT1;
+        if (!t->rto_at) t->rto_at = timer_ticks() + t->rto;
+    }
+}
+
+static void tcp_free(struct tcb *t) {
+    if (t->mem_rx) pmm_free_pages(t->mem_rx, TCP_RX / PAGE_SIZE);
+    if (t->mem_tx) pmm_free_pages(t->mem_tx, TCP_TX / PAGE_SIZE);
+    memset(t, 0, sizeof *t);
+}
+
+static void tcp_wake(struct tcb *t) { thread_wake(t); }
+
+/* A TCP segment came in (from the network thread). False: not ours. */
+static bool tcp_input(uint32_t src, const uint8_t *seg, size_t len) {
+    if (len < sizeof(struct tcp_hdr)) return true;
+    const struct tcp_hdr *s = (const struct tcp_hdr *)seg;
+    uint16_t sport = be16(s->sport), dport = be16(s->dport);
+    mutex_lock(&tcp_lock);
+    struct tcb *t = NULL;
+    for (int i = 0; i < TCP_MAX; i++)
+        if (tcbs[i].state != TC_FREE && tcbs[i].rip == src && tcbs[i].rport == sport && tcbs[i].lport == dport) t = &tcbs[i];
+    if (!t) { mutex_unlock(&tcp_lock); return false; }      /* nobody here asked for it */
+    size_t off = (size_t)(s->off >> 4) * 4;
+    if (off < sizeof *s || off > len || tcp_checksum(t, seg, len, false) != 0) { mutex_unlock(&tcp_lock); return true; }
+    uint32_t seq = be32(s->seq), ack = be32(s->ack);
+    uint8_t fl = s->flags;
+    const uint8_t *data = seg + off;
+    size_t dlen = len - off;
+
+    if (fl & TCP_RST) { t->err = t->state == TC_SYN_SENT ? -30 : -32; t->state = TC_CLOSED; tcp_wake(t); mutex_unlock(&tcp_lock); return true; }
+    if (t->state == TC_SYN_SENT) {
+        if ((fl & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && ack == t->iss + 1) {
+            t->rcv_nxt = seq + 1;
+            t->snd_una = ack;
+            t->snd_wnd = be16(s->win);
+            t->state = TC_EST;
+            t->rto_at = 0; t->retries = 0;
+            tcp_emit(t, TCP_ACK, t->snd_nxt, NULL, 0);
+            tcp_output(t);
+            tcp_wake(t);
+        }
+        mutex_unlock(&tcp_lock);
+        return true;
+    }
+    if (fl & TCP_ACK) {                                     /* what they now have */
+        uint32_t acked = ack - t->snd_una;
+        if (acked && acked <= t->snd_nxt - t->snd_una) {
+            size_t data_acked = acked;
+            if (t->fin_sent && ack == t->snd_nxt) data_acked--;   /* (our FIN counts as one) */
+            if (data_acked > t->tx_len) data_acked = t->tx_len;
+            memmove(t->tx, t->tx + data_acked, t->tx_len - data_acked);
+            t->tx_len -= data_acked;
+            t->snd_una = ack;
+            t->retries = 0;
+            t->rto = TIMER_HZ;
+            t->rto_at = t->snd_una == t->snd_nxt ? 0 : timer_ticks() + t->rto;
+            if (t->fin_sent && ack == t->snd_nxt) {             /* our FIN arrived */
+                if (t->state == TC_FIN_WAIT1) t->state = t->fin_rcvd ? TC_CLOSED : TC_FIN_WAIT2;
+                else if (t->state == TC_LAST_ACK) t->state = TC_CLOSED;
+            }
+            tcp_wake(t);
+        }
+        t->snd_wnd = be16(s->win);
+    }
+    if (dlen || (fl & TCP_FIN)) {
+        if (seq == t->rcv_nxt && !t->fin_rcvd) {               /* the next piece, in order */
+            size_t room = TCP_RX - t->rx_len, n = dlen < room ? dlen : room;
+            for (size_t k = 0; k < n; k++) t->rx[(t->rx_head + t->rx_len + k) % TCP_RX] = data[k];
+            t->rx_len += n;
+            t->rcv_nxt += (uint32_t)n;
+            t->bytes_in += (uint32_t)n;
+            if ((fl & TCP_FIN) && n == dlen) {
+                t->rcv_nxt++;
+                t->fin_rcvd = true;
+                if (t->state == TC_EST) t->state = TC_CLOSE_WAIT;
+                else if (t->state == TC_FIN_WAIT2) t->state = TC_CLOSED;
+                else if (t->state == TC_FIN_WAIT1) t->state = TC_CLOSED;
+            }
+            tcp_wake(t);
+        }
+        tcp_emit(t, TCP_ACK, t->snd_nxt, NULL, 0);             /* (out of order: says again what we need) */
+    }
+    tcp_output(t);
+    mutex_unlock(&tcp_lock);
+    return true;
+}
+
+/* Every tick (network thread): send again what wasn't acknowledged in time. */
+static void tcp_tick(void) {
+    mutex_lock(&tcp_lock);
+    uint32_t now = timer_ticks();
+    for (int i = 0; i < TCP_MAX; i++) {
+        struct tcb *t = &tcbs[i];
+        if (t->state == TC_FREE || t->state == TC_CLOSED || !t->rto_at || (int32_t)(now - t->rto_at) < 0) continue;
+        if (++t->retries > 6) { t->err = t->state == TC_SYN_SENT ? -31 : -31; t->state = TC_CLOSED; tcp_wake(t); continue; }
+        t->rto = t->rto * 2 > 8 * TIMER_HZ ? 8 * TIMER_HZ : t->rto * 2;
+        t->rto_at = now + t->rto;
+        if (t->state == TC_SYN_SENT) { tcp_emit(t, TCP_SYN, t->iss, NULL, 0); continue; }
+        t->snd_nxt = t->snd_una;                                 /* go back and send it all again */
+        if (t->fin_sent) { t->fin_sent = false; if (t->state == TC_FIN_WAIT1) t->state = TC_EST; if (t->state == TC_LAST_ACK) t->state = TC_CLOSE_WAIT; }
+        tcp_output(t);
+    }
+    mutex_unlock(&tcp_lock);
+}
+
+/* ---------- Using connections ---------- */
+int net_connect(uint32_t ip, uint16_t port, int owner) {
+    if (!configured) return -33;
+    uint8_t mac[6];
+    uint32_t hop = ((ip & my_mask) == (my_ip & my_mask)) ? ip : my_gw;
+    if (!hop || !arp_resolve(hop, mac)) return -30;
+    mutex_lock(&tcp_lock);
+    int h = -1;
+    for (int i = 0; i < TCP_MAX; i++) if (tcbs[i].state == TC_FREE) { h = i; break; }
+    if (h < 0) { mutex_unlock(&tcp_lock); return -35; }
+    struct tcb *t = &tcbs[h];
+    memset(t, 0, sizeof *t);
+    t->mem_rx = pmm_alloc_pages(TCP_RX / PAGE_SIZE);
+    t->mem_tx = pmm_alloc_pages(TCP_TX / PAGE_SIZE);
+    if (!t->mem_rx || !t->mem_tx) { tcp_free(t); mutex_unlock(&tcp_lock); return -35; }
+    t->rx = (uint8_t *)(uintptr_t)t->mem_rx;
+    t->tx = (uint8_t *)(uintptr_t)t->mem_tx;
+    t->owner = owner;
+    t->rip = ip; t->rport = port;
+    if (!next_port) next_port = (uint16_t)(49152 + random64() % 10000);
+    t->lport = next_port++;
+    if (next_port < 49152) next_port = 49152;
+    memcpy(t->mac, mac, 6);
+    t->iss = (uint32_t)random64();
+    t->snd_una = t->iss; t->snd_nxt = t->iss + 1;
+    t->rto = TIMER_HZ; t->rto_at = timer_ticks() + t->rto;
+    t->state = TC_SYN_SENT;
+    tcp_emit(t, TCP_SYN, t->iss, NULL, 0);
+    /* Wait for the answer (up to about a minute, with the tries above). */
+    while (t->state == TC_SYN_SENT) {
+        mutex_unlock(&tcp_lock);
+        uint64_t f = irq_save();
+        if (t->state == TC_SYN_SENT) thread_wait(t, TIMER_HZ / 4);
+        irq_restore(f);
+        mutex_lock(&tcp_lock);
+    }
+    int r = h;
+    if (t->state != TC_EST) { r = t->err ? t->err : -30; tcp_free(t); }
+    mutex_unlock(&tcp_lock);
+    return r;
+}
+
+static struct tcb *mine(int h, int owner) {
+    if (h < 0 || h >= TCP_MAX || tcbs[h].state == TC_FREE || tcbs[h].owner != owner) return NULL;
+    return &tcbs[h];
+}
+
+/* Queues len bytes (waits for room). How many, or a negative error. */
+long net_send(int h, const void *data, size_t len, int owner) {
+    const uint8_t *d = data;
+    size_t done = 0;
+    mutex_lock(&tcp_lock);
+    struct tcb *t = mine(h, owner);
+    if (!t) { mutex_unlock(&tcp_lock); return -1; }
+    while (done < len) {
+        if (t->state != TC_EST && t->state != TC_CLOSE_WAIT) { long e = t->err ? t->err : -32; mutex_unlock(&tcp_lock); return done ? (long)done : e; }
+        size_t room = TCP_TX - t->tx_len, n = len - done < room ? len - done : room;
+        if (n) {
+            memcpy(t->tx + t->tx_len, d + done, n);
+            t->tx_len += n;
+            done += n;
+            tcp_output(t);
+            continue;
+        }
+        mutex_unlock(&tcp_lock);
+        uint64_t f = irq_save();
+        thread_wait(t, TIMER_HZ / 4);
+        irq_restore(f);
+        mutex_lock(&tcp_lock);
+        if (!mine(h, owner)) { mutex_unlock(&tcp_lock); return -1; }
+    }
+    mutex_unlock(&tcp_lock);
+    return (long)done;
+}
+
+/* Up to max bytes that came in, waiting up to wait_ms for some. 0 = the
+   other side closed (and everything was read); -31 = nothing in time. */
+long net_recv(int h, void *buf, size_t max, uint32_t wait_ms, int owner) {
+    uint8_t *b = buf;
+    uint32_t end = timer_ticks() + (wait_ms * TIMER_HZ + 999) / 1000;
+    mutex_lock(&tcp_lock);
+    struct tcb *t = mine(h, owner);
+    if (!t) { mutex_unlock(&tcp_lock); return -1; }
+    while (!t->rx_len) {
+        if (t->fin_rcvd || t->state == TC_CLOSED) { long e = t->err; mutex_unlock(&tcp_lock); return e ? e : 0; }
+        if ((int32_t)(timer_ticks() - end) >= 0) { mutex_unlock(&tcp_lock); return -31; }
+        mutex_unlock(&tcp_lock);
+        uint64_t f = irq_save();
+        thread_wait(t, 2);
+        irq_restore(f);
+        mutex_lock(&tcp_lock);
+        if (!mine(h, owner)) { mutex_unlock(&tcp_lock); return -1; }
+    }
+    size_t n = t->rx_len < max ? t->rx_len : max;
+    bool was_full = TCP_RX - t->rx_len < TCP_MSS;
+    for (size_t k = 0; k < n; k++) b[k] = t->rx[(t->rx_head + k) % TCP_RX];
+    t->rx_head = (t->rx_head + n) % TCP_RX;
+    t->rx_len -= n;
+    if (was_full && t->state != TC_CLOSED) tcp_emit(t, TCP_ACK, t->snd_nxt, NULL, 0);   /* "there's room again" */
+    mutex_unlock(&tcp_lock);
+    return (long)n;
+}
+
+/* Says goodbye (sends what's left, then FIN) and lets it go. */
+void net_close(int h, int owner) {
+    mutex_lock(&tcp_lock);
+    struct tcb *t = mine(h, owner);
+    if (!t) { mutex_unlock(&tcp_lock); return; }
+    t->close_wanted = true;
+    tcp_output(t);
+    /* Give the goodbye a moment, then forget it either way. */
+    uint32_t end = timer_ticks() + 2 * TIMER_HZ;
+    while (t->state != TC_CLOSED && (int32_t)(timer_ticks() - end) < 0) {
+        mutex_unlock(&tcp_lock);
+        uint64_t f = irq_save();
+        thread_wait(t, 5);
+        irq_restore(f);
+        mutex_lock(&tcp_lock);
+    }
+    if (t->state != TC_CLOSED) tcp_emit(t, TCP_RST | TCP_ACK, t->snd_nxt, NULL, 0);
+    tcp_free(t);
+    mutex_unlock(&tcp_lock);
+}
+
+/* A program ended: its connections go (with a reset). */
+void net_release_owner(int owner) {
+    if (!owner) return;
+    mutex_lock(&tcp_lock);
+    for (int i = 0; i < TCP_MAX; i++) {
+        struct tcb *t = &tcbs[i];
+        if (t->state == TC_FREE || t->owner != owner) continue;
+        if (t->state != TC_CLOSED && t->state != TC_SYN_SENT) tcp_emit(t, TCP_RST | TCP_ACK, t->snd_nxt, NULL, 0);
+        tcp_free(t);
+    }
+    mutex_unlock(&tcp_lock);
+}
+
+int net_connections_of(int owner, uint32_t *bytes_in, uint32_t *bytes_out) {
+    int n = 0;
+    *bytes_in = *bytes_out = 0;
+    mutex_lock(&tcp_lock);
+    for (int i = 0; i < TCP_MAX; i++)
+        if (tcbs[i].state != TC_FREE && tcbs[i].owner == owner) { n++; *bytes_in += tcbs[i].bytes_in; *bytes_out += tcbs[i].bytes_out; }
+    mutex_unlock(&tcp_lock);
+    return n;
+}
+
+const char *net_error_text(long e) {
+    switch (e) {
+        case -30: return "the other side refused, or couldn't be reached";
+        case -31: return "no answer in time";
+        case -32: return "the connection was broken off";
+        case -33: return "there's no network address yet";
+        case -34: return "that name wasn't found";
+        case -35: return "too many connections are open";
+        case -36: return "Crimson OS refused (no network permission)";
+    }
+    return "something went wrong";
+}
+
 /* ---------- Receiving, and the firewall ---------- */
 static void receive_ip(const uint8_t *p, size_t len) {
     if (len < sizeof(struct ipv4)) return;
@@ -518,7 +876,11 @@ static void receive_ip(const uint8_t *p, size_t len) {
         drop(src, PROTO_UDP, dport);
         return;
     }
-    if (h->proto == PROTO_TCP && blen >= 4) { drop(src, PROTO_TCP, (uint16_t)(body[2] << 8 | body[3])); return; }
+    if (h->proto == PROTO_TCP && blen >= 4) {
+        if (for_us && dst == my_ip && tcp_input(src, body, blen)) return;   /* part of a connection we opened */
+        drop(src, PROTO_TCP, (uint16_t)(body[2] << 8 | body[3]));      /* anything else: nobody gets in */
+        return;
+    }
     drop(src, h->proto, 0);
 }
 
@@ -551,6 +913,7 @@ static void network_thread(void *arg) {
             else if (type == ETH_ARP) receive_arp(frame_in + sizeof *e, n - sizeof *e);
         }
         dhcp_tick();
+        tcp_tick();
         thread_sleep_ticks(1);
     }
 }
@@ -597,8 +960,8 @@ void cmd_firewall(const char *args) {
     (void)args;
     kprint("The firewall lets a packet in only if it answers something Crimson OS asked\n"
            "for: replies to our pings, DHCP answers to our requests, DNS answers that match\n"
-           "our question exactly, and ARP about us. Nothing else can reach Crimson OS: no\n"
-           "one can connect in, or ping it.\n\n");
+           "our question exactly, packets of connections Crimson OS opened itself, and ARP\n"
+           "about us. Nothing else can reach Crimson OS: no one can connect in, or ping it.\n\n");
     kprint("Blocked so far: "); kprint_dec(dropped);
     kprint("  (ping/ICMP "); kprint_dec(dropped_icmp); kprint(", UDP "); kprint_dec(dropped_udp);
     kprint(", TCP "); kprint_dec(dropped_tcp); kprint(", other "); kprint_dec(dropped_other); kprint(")\n");
@@ -722,4 +1085,208 @@ void cmd_lookup(const char *args) {
     kprint("\n(asked "); print_ip(my_dns ? my_dns : 0x01010101); kprint(", answered in ");
     kprint_dec((timer_ticks() - start) * (1000 / TIMER_HZ)); kprint(" ms; good for ");
     kprint_dec(ttl > 3600 ? 3600 : ttl); kprint(" s)\n");
+}
+
+/* ---------- fetch: web pages over plain HTTP (Ed8 V3) ---------- */
+#define PAGE_MAX (1024 * 1024)
+
+struct url { char host[256]; uint16_t port; char path[512]; bool https; };
+
+static bool parse_url(const char *s, struct url *u) {
+    memset(u, 0, sizeof *u);
+    u->port = 80;
+    if (strncmp(s, "https://", 8) == 0) { u->https = true; u->port = 443; s += 8; }
+    else if (strncmp(s, "http://", 7) == 0) s += 7;
+    size_t n = 0;
+    while (*s && *s != '/' && *s != ':' && *s != ' ' && n < sizeof u->host - 1) u->host[n++] = *s++;
+    u->host[n] = '\0';
+    if (!n) return false;
+    if (*s == ':') {
+        s++;
+        uint32_t p = 0;
+        while (*s >= '0' && *s <= '9') p = p * 10 + (uint32_t)(*s++ - '0');
+        if (!p || p > 65535) return false;
+        u->port = (uint16_t)p;
+    }
+    n = 0;
+    if (*s != '/') u->path[n++] = '/';
+    while (*s && *s != ' ' && n < sizeof u->path - 1) u->path[n++] = *s++;
+    u->path[n] = '\0';
+    return true;
+}
+
+static char lc(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+static bool starts_ci(const char *s, const char *p) { while (*p) if (lc(*s++) != lc(*p++)) return false; return true; }
+
+/* The value of header `name` in the headers [h, end), copied into out. */
+static bool header(const char *h, const char *end, const char *name, char *out, size_t max) {
+    size_t nl = strlen(name);
+    for (const char *p = h; p < end; ) {
+        const char *e = p;
+        while (e < end && *e != '\n') e++;
+        if ((size_t)(e - p) > nl && starts_ci(p, name) && p[nl] == ':') {
+            const char *v = p + nl + 1;
+            while (v < e && *v == ' ') v++;
+            size_t n = 0;
+            while (v < e && *v != '\r' && n < max - 1) out[n++] = *v++;
+            out[n] = '\0';
+            return true;
+        }
+        p = e + 1;
+    }
+    return false;
+}
+
+/* Gets the page: *page (pmm pages, PAGE_MAX) holds the whole answer,
+   headers and all. Returns its length, or a negative error. */
+static long http_get(const struct url *u, char *page, uint32_t *ip_used) {
+    const char *why = "";
+    uint32_t ip;
+    if (!net_resolve(u->host, &ip, &why)) { kprint("Can't find "); kprint(u->host); kprint(": "); kprint(why); kprint(".\n"); return -34; }
+    *ip_used = ip;
+    int h = net_connect(ip, u->port, 0);
+    if (h < 0) return h;
+    char req[1024];
+    size_t n = 0;
+    const char *parts[] = { "GET ", u->path, " HTTP/1.0\r\nHost: ", u->host,
+                            "\r\nUser-Agent: CrimsonOS/8 (fetch)\r\nAccept: text/html, text/plain, */*\r\nConnection: close\r\n\r\n" };
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
+        for (const char *p = parts[i]; *p && n < sizeof req - 1; p++) req[n++] = *p;
+    long r = net_send(h, req, n, 0);
+    if (r < 0) { net_close(h, 0); return r; }
+    long total = 0;
+    for (;;) {
+        if (total >= PAGE_MAX - 1) break;
+        long got = net_recv(h, page + total, (size_t)(PAGE_MAX - 1 - total), 15000, 0);
+        if (got == 0) break;                               /* they closed: that's all */
+        if (got < 0) { if (!total) { net_close(h, 0); return got; } break; }
+        total += got;
+        if (ctrl_c()) { kprint("^C\n"); break; }
+    }
+    net_close(h, 0);
+    page[total] = '\0';
+    return total;
+}
+
+/* Prints HTML as plain text: tags dropped (block ones become new lines),
+   scripts and styles skipped, &amp; and friends turned back into
+   characters, runs of spaces made one. At most `lines` lines. */
+static void print_html(const char *s, const char *end, int lines) {
+    int col = 0, shown = 0, blank = 1;
+    bool space = false;
+    while (s < end && shown < lines) {
+        if (*s == '<') {
+            const char *t = s + 1;
+            bool closing = *t == '/';
+            if (closing) t++;
+            char tag[12]; int k = 0;
+            while (t < end && k < 11 && ((*t >= 'a' && *t <= 'z') || (*t >= 'A' && *t <= 'Z') || (*t >= '0' && *t <= '9'))) tag[k++] = lc(*t++);
+            tag[k] = '\0';
+            if (!closing && (strcmp(tag, "script") == 0 || strcmp(tag, "style") == 0)) {   /* skip to its end */
+                const char *close = strcmp(tag, "script") == 0 ? "</script" : "</style";
+                while (s < end && !starts_ci(s, close)) s++;
+            }
+            while (s < end && *s != '>') s++;
+            if (s < end) s++;
+            static const char *const block[] = { "p", "br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr", "title", "ul", "ol", "table", "pre", "hr", "blockquote", "section", "article", "header", "footer", "nav" };
+            for (size_t b = 0; b < sizeof block / sizeof block[0]; b++)
+                if (strcmp(tag, block[b]) == 0) {
+                    if (col) { kputc('\n'); col = 0; shown++; blank = 0; }
+                    else if (!blank && (tag[0] == 'p' || tag[0] == 'h')) { kputc('\n'); shown++; blank = 1; }
+                    space = false;
+                    if (strcmp(tag, "li") == 0 && !closing) { kprint("  - "); col = 4; }
+                    break;
+                }
+            continue;
+        }
+        char c = *s++;
+        if (c == '&') {                                    /* entities */
+            static const struct { const char *e; char c; } ent[] = {
+                { "amp;", '&' }, { "lt;", '<' }, { "gt;", '>' }, { "quot;", '"' }, { "#39;", '\'' }, { "apos;", '\'' }, { "nbsp;", ' ' } };
+            for (size_t e = 0; e < sizeof ent / sizeof ent[0]; e++)
+                if (starts_ci(s, ent[e].e)) { c = ent[e].c; s += strlen(ent[e].e); break; }
+        }
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') { space = col > 0; continue; }
+        if ((unsigned char)c < 32) continue;
+        if (space) { if (col >= 76) { kputc('\n'); col = 0; shown++; } else { kputc(' '); col++; } space = false; }
+        if ((unsigned char)c >= 128) c = '?';               /* (beyond plain English letters, for now) */
+        kputc(c);
+        col++;
+        blank = 0;
+    }
+    if (col) kputc('\n');
+    if (shown >= lines) kprint("[...more: save the whole page with  fetch <address> <file>]\n");
+}
+
+void cmd_fetch(const char *args) {
+    while (*args == ' ') args++;
+    char addr[600], file[256] = "";
+    size_t n = 0;
+    while (*args && *args != ' ' && n < sizeof addr - 1) addr[n++] = *args++;
+    addr[n] = '\0';
+    while (*args == ' ') args++;
+    for (n = 0; *args && *args != ' ' && n < sizeof file - 1; ) file[n++] = *args++;
+    file[n] = '\0';
+    struct url u;
+    if (!addr[0] || !parse_url(addr, &u)) {
+        kprint("usage: fetch <address> [file]   e.g. fetch example.com, fetch info.cern.ch\n"
+               "Shows the page as text, or saves it into the file. Plain http only for now:\n"
+               "https (most big sites) comes in the next version.\n");
+        return;
+    }
+    if (!have_card) { kprint("No network card.\n"); return; }
+    if (!configured) { kprint("No network address yet ('net' shows why).\n"); return; }
+    uint32_t mem = pmm_alloc_pages(PAGE_MAX / PAGE_SIZE);
+    if (!mem) { kprint("Not enough memory.\n"); return; }
+    char *page = (char *)(uintptr_t)mem;
+    for (int hop = 0; hop < 4; hop++) {
+        if (u.https) {
+            kprint("That's an https address: encrypted pages come in the next version (Ed8 V4).\n");
+            break;
+        }
+        uint32_t ip = 0;
+        uint32_t start = timer_ticks();
+        long len = http_get(&u, page, &ip);
+        if (len == -34) break;
+        if (len < 0) { kprint("Couldn't get it from "); kprint(u.host); kprint(": "); kprint(net_error_text(len)); kprint(".\n"); break; }
+        char *body = page;
+        while (body + 3 < page + len && !(body[0] == '\r' && body[1] == '\n' && body[2] == '\r' && body[3] == '\n')) body++;
+        if (body + 3 >= page + len) { kprint("That didn't look like a web page (no HTTP answer).\n"); break; }
+        char *hdr_end = body;
+        body += 4;
+        int status = 0;
+        const char *sp = page;
+        while (sp < hdr_end && *sp != ' ') sp++;
+        while (sp < hdr_end && *sp == ' ') sp++;
+        while (sp < hdr_end && *sp >= '0' && *sp <= '9') status = status * 10 + (*sp++ - '0');
+        char type[80] = "", loc[600] = "";
+        header(page, hdr_end, "Content-Type", type, sizeof type);
+        if (status >= 300 && status < 400 && header(page, hdr_end, "Location", loc, sizeof loc)) {
+            kprint("(moved to "); kprint(loc); kprint(")\n");
+            struct url next;
+            if (loc[0] == '/') { next = u; size_t k = 0; for (; loc[k] && k < sizeof next.path - 1; k++) next.path[k] = loc[k]; next.path[k] = '\0'; }
+            else if (!parse_url(loc, &next)) { kprint("Couldn't follow that.\n"); break; }
+            u = next;
+            continue;
+        }
+        long blen = len - (body - page);
+        kprint("From "); kprint(u.host); kprint(" ("); print_ip(ip); kprint("): ");
+        kprint_dec((uint32_t)status); kprint(status == 200 ? " OK, " : ", ");
+        kprint_dec((uint32_t)blen); kprint(" bytes");
+        if (type[0]) { kprint(", "); kprint(type); }
+        kprint(" in "); kprint_dec((timer_ticks() - start) * (1000 / TIMER_HZ)); kprint(" ms\n");
+        if (file[0]) {
+            enum fs_result r = fs_write(file, body, (size_t)blen);
+            if (r == FS_OK) { kprint("Saved it in "); kprint(file); kprint(".\n"); }
+            else { kprint("Couldn't save it: "); kprint(fs_error_string(r)); kprint(".\n"); }
+        } else {
+            kputc('\n');
+            bool html = starts_ci(type, "text/html") || !type[0];
+            if (html) print_html(body, page + len, 60);
+            else if (starts_ci(type, "text/")) { int lines = 0; for (char *c = body; c < page + len && lines < 60; c++) { kputc(*c); if (*c == '\n') lines++; } }
+            else kprint("(it isn't text: save it with  fetch <address> <file>)\n");
+        }
+        break;
+    }
+    pmm_free_pages(mem, PAGE_MAX / PAGE_SIZE);
 }

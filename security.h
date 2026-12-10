@@ -26,6 +26,7 @@
 #define PERM_TERMINAL  0x2      /* type a command into a new terminal */
 #define PERM_MEMORY    0x4      /* more than the usual memory limit */
 #define PERM_DISK      0x8      /* write more than the usual amount */
+#define PERM_NETWORK   0x10     /* (Ed8 V3) use the internet */
 
 /* The place `path` means (relative to the running thread's folder), as a
    tidy absolute path: "/a/b". False if it's too long. */

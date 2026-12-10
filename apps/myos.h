@@ -105,6 +105,15 @@ const unsigned char *font_8x16(void);
 int  clipboard_set(const char *text, long len);
 long clipboard_get(char *buf, long room);
 
+/* ---------- The internet (Edition 8 V3) ----------
+   A connection to a computer on the internet (TCP). The first time, the
+   user is asked whether this program may use the internet; a sandboxed
+   one can't. Errors are negative (error_text() says what). */
+int  net_connect(const char *host, int port);            /* a handle >= 0 */
+long net_send(int h, const void *data, long len);         /* bytes sent */
+long net_recv(int h, void *buf, long max, long wait_ms);  /* bytes; 0 = they closed; -31 = nothing in time */
+void net_close(int h);
+
 /* ---------- Window pieces (Edition 7 V4, libui.c) ----------
    Buttons, a text box and dialogs in the MyOS look, for programs with
    windows. Dialogs wait for an answer themselves; they draw over your

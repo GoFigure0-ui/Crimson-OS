@@ -301,6 +301,7 @@ static const char *perm_name(uint32_t bit) {
         case PERM_TERMINAL:  return "run commands in a terminal";
         case PERM_MEMORY:    return "use more memory than usual";
         case PERM_DISK:      return "write a lot to the disk";
+        case PERM_NETWORK:   return "use the internet";
     }
     return "?";
 }
@@ -324,7 +325,7 @@ void cmd_permissions(const char *args) {
     int shown = 0;
     for (int i = 0; i < nremembered; i++) {
         if (!remembered[i].perms) continue;
-        for (uint32_t bit = 1; bit <= PERM_DISK; bit <<= 1) {
+        for (uint32_t bit = 1; bit <= PERM_NETWORK; bit <<= 1) {
             if (!(remembered[i].perms & bit)) continue;
             kprint("  "); kprint(remembered[i].name); kprint(" may always "); kprint(perm_name(bit)); kputc('\n');
             shown++;

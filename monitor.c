@@ -163,7 +163,8 @@ static void draw_programs(void) {
     text(W - 420, 44, "MEMORY", C_DIM, C_BG, 0);
     text(W - 330, 44, "CPU", C_DIM, C_BG, 0);
     text(W - 280, 44, "FILES", C_DIM, C_BG, 0);
-    text(W - 180, 44, "STATUS", C_DIM, C_BG, 0);
+    text(W - 205, 44, "NET", C_DIM, C_BG, 0);
+    text(W - 160, 44, "STATUS", C_DIM, C_BG, 0);
     if (!norder) text(12, LIST_Y + 4, "No programs are running. (The desktop, terminals and the Monitor are part of Crimson OS.)", C_DIM, C_BG, (W - 24) / 8);
     for (int r = 0; r < norder; r++) {
         int y = LIST_Y + r * ROW;
@@ -181,8 +182,9 @@ static void draw_programs(void) {
         text(W - 420, y + 2, t, fg, bg, 0);
         o = num(t, (uint64_t)cpu_of(q->id)); put(o, "%"); text(W - 330, y + 2, t, fg, bg, 0);
         o = num(t, q->opened); o = put(o, " / "); num(o, q->wrote); text(W - 280, y + 2, t, fg, bg, 0);
+        num(t, (uint64_t)q->open_conns); text(W - 205, y + 2, q->open_conns ? t : "-", q->open_conns ? fg : dim, bg, 0);
         const char *st = q->sandboxed ? "sandboxed" : q->trusted ? "trusted" : q->refused ? "refused some" : "running";
-        text(W - 180, y + 2, st, q->sandboxed || q->refused ? (on ? C_BG : C_RED) : fg, bg, 0);
+        text(W - 160, y + 2, st, q->sandboxed || q->refused ? (on ? C_BG : C_RED) : fg, bg, 0);
     }
     /* The chosen one, in detail, with what can be done. */
     int y = detail_y();
@@ -199,7 +201,9 @@ static void draw_programs(void) {
     o = put(o, ", looked in "); o = num(o, q->listed); o = put(o, " folders, started "); o = num(o, q->launched);
     o = put(o, " programs, refused "); o = num(o, q->refused); put(o, " times.");
     text(12, y + 20, t, C_FG, C_BG, (W - 24) / 8);
-    o = put(t, "Last: "); put(o, q->last[0] ? q->last : "(nothing yet)");
+    o = put(t, "Internet: "); o = num(o, q->conns); o = put(o, q->conns == 1 ? " connection made, " : " connections made, ");
+    o = num(o, (uint64_t)q->open_conns); o = put(o, " open now ("); o = num(o, q->net_in / 1024); o = put(o, " KB in, ");
+    o = num(o, q->net_out / 1024); o = put(o, " KB out).   Last: "); put(o, q->last[0] ? q->last : "(nothing yet)");
     text(12, y + 40, t, C_DIM, C_BG, (W - 24) / 8);
     button(12, y + 66, 80, "Quit", false);
     button(100, y + 66, 170, q->sandboxed ? "Let out of sandbox" : "Sandbox", false);

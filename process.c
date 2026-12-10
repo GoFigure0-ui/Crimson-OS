@@ -40,6 +40,7 @@
 #include "security.h"
 #include "hardening.h"
 #include "signing.h"
+#include "net.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
 
@@ -84,6 +85,7 @@ struct process {
     uint32_t w_start;                /* the watchdog's 10-second window */
     uint32_t w_opened, w_listed, w_refused;
     bool     trusted;                /* "Let it continue": the watchdog leaves it alone */
+    uint32_t conns, w_conns;         /* (Ed8 V3) connections made: all, and in the watchdog's window */
     char     last[72];               /* the last thing it did */
 };
 
@@ -191,6 +193,7 @@ void process_reap(void) {
     for (int i = 0; i < MAX_PROCS; i++) {
         struct process *p = &procs[i];
         if (p->used && p->thread > 0 && !thread_alive(p->thread)) {
+            net_release_owner(p->thread);        /* (Ed8 V3) its connections go too */
             free_address_space(p->cr3);
             p->used = false;
         }
@@ -545,6 +548,7 @@ enum {
     SYS_WIN_OPEN, SYS_WIN_SHOW, SYS_EVENT, SYS_DATE_TIME, SYS_FONT,   /* V3: windows */
     SYS_LAUNCH, SYS_WIN_TITLE,                       /* V4: start another program; window title */
     SYS_CLIP_SET, SYS_CLIP_GET,                      /* V6: the clipboard */
+    SYS_NET_CONNECT, SYS_NET_SEND, SYS_NET_RECV, SYS_NET_CLOSE,   /* Ed8 V3: the internet */
 };
 
 #define HEAP_LIMIT(p) ((p)->stack_top - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
@@ -714,7 +718,7 @@ static void note(struct process *p, const char *what) {
 static void window_roll(struct process *p) {
     if (timer_ticks() - p->w_start >= W_SECONDS * TIMER_HZ) {
         p->w_start = timer_ticks();
-        p->w_opened = p->w_listed = p->w_refused = 0;
+        p->w_opened = p->w_listed = p->w_refused = p->w_conns = 0;
     }
 }
 
@@ -1014,6 +1018,43 @@ static uint64_t sys_clip_get(struct process *p, struct registers *r) {   /* (buf
     return whole;
 }
 
+/* ---------- The internet (Ed8 V3) ----------
+   (host, port) -> a connection's handle. The first time, the user is
+   asked; a sandboxed program never gets one; the watchdog counts them. */
+#define W_CONNS 30                         /* connections in 10 s */
+static uint64_t sys_net_connect(struct process *p, struct registers *r) {
+    char host[FS_PATH_MAX], what[FS_PATH_MAX + 40];
+    if (!get_path(p, r->rdi, host) || r->rsi == 0 || r->rsi > 65535) return BAD;
+    size_t n = 0;
+    for (const char *t = "connect to "; *t; t++) what[n++] = *t;
+    for (const char *t = host; *t && n < sizeof what - 8; t++) what[n++] = *t;
+    what[n++] = ':';
+    char d[6]; int k = 0; uint32_t port = (uint32_t)r->rsi;
+    do { d[k++] = (char)('0' + port % 10); port /= 10; } while (port);
+    while (k) what[n++] = d[--k];
+    what[n] = '\0';
+    if (p->sandboxed) { security_log(p->name, what, false); refuse(p); return (uint64_t)-36; }
+    if (!(p->granted & PERM_NETWORK)) {
+        char first[FS_PATH_MAX + 60];
+        size_t m = 0;
+        for (const char *t = "use the internet (first: "; *t; t++) first[m++] = *t;
+        for (const char *t = what + 11; *t && m < sizeof first - 2; t++) first[m++] = *t;
+        first[m++] = ')'; first[m] = '\0';
+        if (!security_ask(p->name, PERM_NETWORK, first,
+                          "A program on the internet could send away what it can read.")) { refuse(p); return (uint64_t)-36; }
+        p->granted |= PERM_NETWORK;
+    }
+    p->conns++;
+    note(p, what);
+    security_log(p->name, what, true);
+    window_roll(p);
+    if (++p->w_conns == W_CONNS && !watchdog(p, "is making a great many connections quickly")) return (uint64_t)-36;
+    uint32_t ip;
+    const char *why = "";
+    if (!net_resolve(host, &ip, &why)) return (uint64_t)-34;
+    return (uint64_t)(int64_t)net_connect(ip, (uint16_t)r->rsi, p->thread);
+}
+
 void syscall_handler(struct registers *r) {
     struct process *p = current_process();
     if (!p) { r->rax = BAD; return; }
@@ -1065,6 +1106,16 @@ void syscall_handler(struct registers *r) {
         case SYS_LAUNCH:    r->rax = sys_launch(p, r); return;
         case SYS_CLIP_SET:  r->rax = sys_clip_set(p, r); return;
         case SYS_CLIP_GET:  r->rax = sys_clip_get(p, r); return;
+        case SYS_NET_CONNECT: r->rax = sys_net_connect(p, r); return;
+        case SYS_NET_SEND:
+            if (r->rdx > (1u << 20) || !user_range(p, r->rsi, r->rdx)) { r->rax = BAD; return; }
+            r->rax = (uint64_t)net_send((int)r->rdi, (const void *)(uintptr_t)r->rsi, r->rdx, p->thread);
+            return;
+        case SYS_NET_RECV:
+            if (r->rdx > (1u << 20) || !user_range(p, r->rsi, r->rdx)) { r->rax = BAD; return; }
+            r->rax = (uint64_t)net_recv((int)r->rdi, (void *)(uintptr_t)r->rsi, r->rdx, (uint32_t)(r->r10 > 600000 ? 600000 : r->r10), p->thread);
+            return;
+        case SYS_NET_CLOSE: net_close((int)r->rdi, p->thread); r->rax = 0; return;
         case SYS_WIN_TITLE: {                          /* (title, taskbar name) */
             char title[FS_PATH_MAX], task[FS_PATH_MAX];
             if (p->window < 0 || !get_path(p, r->rdi, title) || !get_path(p, r->rsi, task)) { r->rax = BAD; return; }
@@ -1199,9 +1250,11 @@ size_t process_snapshot(struct process_info *out, size_t max) {
         o->opened = q->opened; o->wrote = q->wrote; o->listed = q->listed;
         o->launched = q->started; o->refused = q->refused;
         o->sandboxed = q->sandboxed; o->windowed = q->windowed; o->trusted = q->trusted;
+        o->conns = q->conns;
         memcpy(o->last, q->last, sizeof o->last);
     }
     mutex_unlock(&proc_lock);
+    for (size_t i = 0; i < n; i++) out[i].open_conns = net_connections_of(out[i].id, &out[i].net_in, &out[i].net_out);
     return n;
 }
 

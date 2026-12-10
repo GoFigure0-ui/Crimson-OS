@@ -340,8 +340,9 @@ static void cmd_about(const char *args) {
     kprint("          watchdog keep an eye on what programs do ('monitor'). Memory\n");
     kprint("          is hardened (no-execute data, read-only code, SMEP/SMAP,\n");
     kprint("          stack canaries, random placement), and there's a safe mode.\n");
-    kprint("          Networking (Edition 8): an Intel e1000 card, DHCP, DNS, ping, and a\n");
-    kprint("          firewall that lets in only answers to what Crimson OS asked.\n");
+    kprint("          Networking (Edition 8): an Intel e1000 card, DHCP, DNS, ping, TCP\n");
+    kprint("          and web pages ('fetch'), a firewall that lets in only answers to\n");
+    kprint("          what Crimson OS asked, and internet permission for programs.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
@@ -419,6 +420,7 @@ static const struct command commands[] = {
     { "NETWORK COMMANDS", NULL, NULL},
     { "net",     "the network: card, address, router, traffic", cmd_net },
     { "ping",    "ping <name or address> [count]: is it there, and how long does an answer take?", cmd_ping },
+    { "fetch",   "fetch <address> [file]: a web page (plain http for now) as text, or saved", cmd_fetch },
     { "lookup",  "lookup <name>: the address a name like example.com stands for", cmd_lookup },
     { "dhcp",    "ask for a network address again", cmd_dhcp },
     { "firewall", "what the firewall lets in, and what it has blocked", cmd_firewall },

@@ -163,3 +163,23 @@ them fail:
 - `attack kernel` reads kernel memory;
 - `attack where` shows where its stack and heap landed.
 
+## The internet (Edition 8 V3)
+
+```c
+int h = net_connect("example.com", 80);          /* a handle, or a negative error */
+net_send(h, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n", 37);
+char buf[1024];
+long n = net_recv(h, buf, sizeof buf, 5000);      /* waits up to 5 s; 0 = they closed */
+net_close(h);
+```
+
+The first time a program connects, Crimson OS asks the user whether it may
+use the internet. Sandboxed programs never get a connection. The watchdog
+steps in at 30 connections in 10 seconds. A program's connections close
+when it ends, and the Monitor shows them. Connections only go out:
+nothing can connect in.
+
+The test program `chatty` tries all of this:
+- `chatty page <name>` connects and shows the start of the answer;
+- `chatty flood` connects 40 times quickly, so the watchdog steps in.
+

@@ -34,6 +34,9 @@ struct process_info {
     uint32_t opened, wrote, listed, launched, refused;
     bool     sandboxed, windowed, trusted;
     char     last[72];                /* the last thing it did */
+    uint32_t conns;                   /* (Ed8 V3) connections it has made */
+    int      open_conns;              /* open now */
+    uint32_t net_in, net_out;         /* bytes, on the open ones */
 };
 size_t process_snapshot(struct process_info *out, size_t max);
 enum { PA_QUIT, PA_SANDBOX, PA_UNSANDBOX, PA_TRUST };

@@ -8,6 +8,7 @@ enum {
     SYS_SBRK, SYS_FILE_READ, SYS_FILE_WRITE, SYS_FILE_INFO, SYS_FILE_DELETE, SYS_DIR_LIST, SYS_MKDIR, SYS_RENAME,
     SYS_WIN_OPEN, SYS_WIN_SHOW, SYS_EVENT, SYS_DATE_TIME, SYS_FONT,
     SYS_LAUNCH, SYS_WIN_TITLE, SYS_CLIP_SET, SYS_CLIP_GET,
+    SYS_NET_CONNECT, SYS_NET_SEND, SYS_NET_RECV, SYS_NET_CLOSE,
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -48,6 +49,13 @@ const char *error_text(long e) {
     };
     if (e == -1) return "Crimson OS refused (a bad pointer or size)";
     if (e == -20) return "not allowed (Crimson OS protects that, or you said no)";
+    if (e == -30) return "the other side refused, or couldn't be reached";
+    if (e == -31) return "no answer in time";
+    if (e == -32) return "the connection was broken off";
+    if (e == -33) return "there's no network address yet";
+    if (e == -34) return "that name wasn't found";
+    if (e == -35) return "too many connections are open";
+    if (e == -36) return "no internet for this program (you said no, or it's sandboxed)";
     if (e < 0 && -e < (long)(sizeof text / sizeof text[0])) return text[-e];
     return "unknown error";
 }
@@ -193,6 +201,10 @@ void window_show_part(struct picture *pic, int x, int y, int w, int h) {
     syscall5(SYS_WIN_SHOW, (long)pic->pixels, x, y, ((long)w << 32) | (unsigned)h, picture_size(pic));
 }
 void window_title(const char *title, const char *task) { syscall3(SYS_WIN_TITLE, (long)title, (long)(task ? task : title), 0); }
+int  net_connect(const char *host, int port)           { return (int)syscall3(SYS_NET_CONNECT, (long)host, port, 0); }
+long net_send(int h, const void *data, long len)         { return syscall3(SYS_NET_SEND, h, (long)data, len); }
+long net_recv(int h, void *buf, long max, long wait_ms)  { return syscall4(SYS_NET_RECV, h, (long)buf, max, wait_ms); }
+void net_close(int h)                                    { syscall3(SYS_NET_CLOSE, h, 0, 0); }
 int launch(const char *program, const char *args) { return (int)syscall3(SYS_LAUNCH, (long)program, (long)(args ? args : ""), 0); }
 int open_terminal(const char *command)            { return (int)syscall3(SYS_LAUNCH, (long)command, (long)"", 1); }
 int wait_event(struct event *e, long wait_ms) { return (int)syscall3(SYS_EVENT, (long)e, wait_ms, 0); }
