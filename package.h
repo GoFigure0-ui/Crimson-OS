@@ -17,6 +17,8 @@
 #define PACKAGE_MAGIC   "CRIMSON1"
 #define PACKAGE_HEADER  512
 #define PACKAGE_MAX     (16u << 20)        /* 16 MB, header and program together */
+#define PKG_ELF         0                  /* (older packages have 0 here) */
+#define PKG_WINDOWS     1
 
 struct package {
     char     magic[8];          /* "CRIMSON1" */
@@ -26,7 +28,8 @@ struct package {
     char     publisher[64];     /* who it says it's from (only the signature proves it) */
     char     about[256];        /* one or two lines about it */
     uint8_t  windowed;          /* 1 = it opens a window (an app in the sidebar) */
-    uint8_t  reserved[47];
+    uint8_t  format;            /* (Ed9 V3) PKG_ELF: a Crimson program; PKG_WINDOWS: a Windows .exe (winrun runs it) */
+    uint8_t  reserved[46];
     uint8_t  key[32];           /* the public key that signed it; all 0 = not signed */
     uint8_t  signature[64];
 } __attribute__((packed));

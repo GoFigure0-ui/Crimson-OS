@@ -306,6 +306,19 @@ static const char *perm_name(uint32_t bit) {
     return "?";
 }
 
+/* (Ed9 V3) Forgets every "Always allow" for a program (when it's
+   uninstalled, so a different program installed later under the same
+   name doesn't inherit them). */
+void security_forget(const char *name) {
+    mutex_lock(&perm_lock);
+    load_remembered();
+    bool changed = false;
+    for (int i = 0; i < nremembered; i++)
+        if (strcmp(remembered[i].name, name) == 0 && remembered[i].perms) { remembered[i].perms = 0; changed = true; }
+    if (changed) save_remembered();
+    mutex_unlock(&perm_lock);
+}
+
 void cmd_permissions(const char *args) {
     while (*args == ' ') args++;
     mutex_lock(&perm_lock);

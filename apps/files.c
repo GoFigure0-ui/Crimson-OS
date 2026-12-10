@@ -114,12 +114,16 @@ static char *put_size(char *o, long n) {
 }
 
 /* ---------- What things are ---------- */
-enum { K_FOLDER, K_PICTURE, K_SCRIPT, K_TEXT, K_FILE };
-static const char *const kind_names[] = { "Folder", "Picture", "Script", "Text", "File" };
+enum { K_FOLDER, K_PICTURE, K_SCRIPT, K_TEXT, K_FILE, K_PROGRAM, K_WINDOWS };
+static const char *const kind_names[] = { "Folder", "Picture", "Script", "Text", "File", "Program", "Windows program" };
 
 static int kind_of(const struct entry *e) {
     if (e->is_dir) return K_FOLDER;
     if (ends_with(e->name, ".bmp")) return K_PICTURE;
+    /* (Ed9 V3) Programs to install: by their names only (reading every
+       file to look would count as opening it, and the watchdog counts). */
+    if (ends_with(e->name, ".crimson")) return K_PROGRAM;
+    if (ends_with(e->name, ".exe") || ends_with(e->name, ".EXE")) return K_WINDOWS;
     if (str_eq(dir_of((int)(e - items)), "/scripts")) return K_SCRIPT;
     if (ends_with(e->name, ".txt") || ends_with(e->name, ".md") || !contains(e->name, '.')) return K_TEXT;
     return K_FILE;
@@ -605,6 +609,16 @@ static void open_item(int i) {
     int k = kind_of(&items[i]), r;
     if (k == K_FOLDER) { go(p, 1); return; }
     char *o;
+    if (k == K_PROGRAM || k == K_WINDOWS) {           /* (Ed9 V3) Crimson OS itself asks you */
+        say("Crimson OS is asking you about installing it...");
+        draw_all();
+        r = install_program(p);
+        if (r == 0) o = put(msg, "Installed. Type its name in a terminal to run it ('installed' lists it).");
+        else if (r == -48) o = put(msg, "Crimson can't run this Windows program ('security' says why).");
+        else { o = put(msg, "Not installed: "); o = put(o, error_text(r)); }
+        say(msg);
+        return;
+    }
     if (k == K_PICTURE) { r = launch("paint", p); o = put(msg, "Opening "); }
     else if (k == K_SCRIPT) { o = put(cmd, "run "); put(o, p); r = open_terminal(cmd); o = put(msg, "Running "); }
     else { r = launch("editor", p); o = put(msg, "Opening "); }

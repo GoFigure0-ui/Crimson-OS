@@ -459,3 +459,29 @@ They're built on the Mac by the same x86_64-elf tools in Windows (PE) mode (`tes
 **Not yet:**
 - MinGW's `_Thread_local` variables: they use a pthreads library that needs threads (V7–V8).
 - Files (V4), windows (V5), and wide-character (Unicode) text.
+
+## Windows programs from the internet (Edition 9 V3)
+
+**Getting a .exe onto Crimson.**
+- **The Browser** recognises Windows programs:
+  - by a link ending in `.exe`;
+  - by the type the site gives (`application/x-msdownload`, `application/vnd.microsoft.portable-executable`, `application/x-dosexec`);
+  - or, for a plain "file" type, by its first bytes ("MZ").
+
+  It offers to download the program to `/downloads`, and then to install it. The downloads page has an "(install)" link for `.exe` files too.
+- **Files** shows `.exe` files as "Windows program" and `.crimson` files as "Program". Opening one installs it, and Crimson OS itself asks you. Files decides by the name, so it never has to read every file, which the watchdog would count.
+- **The shell:** `install /downloads/tool.exe`.
+
+**Installing.**
+- **The kernel wraps it.** A plain `.exe` has no package header, so the kernel gives it one, marked as a Windows program (`format` in `package.h`).
+- **Its name comes from the file's name:** `Hello_World.EXE` becomes `hello_world`. If Crimson already has something by that name, `-win` is added (`hellowin.exe` becomes `hellowin-win`).
+- **It checks it first.** The kernel runs the same check it does before running one, so a 32-bit, ARM, DLL or .NET file is refused at once, with the reason, and the security log records it.
+- **A Windows program nobody signed always runs in a sandbox.** The question offers Mild, Internet only, Strict (the default) and Don't install, with no "Trust it". `trust <name> full` refuses them too.
+- **Signed ones.** `tools/crimson-sign` can now pack and sign a `.exe` as well. A signed one installs like any signed program.
+- **Running it:** type its name. The kernel checks it again each time it starts, then runs it with winrun as before.
+
+**The Monitor** says when a program is a Windows program and which sandbox you installed it in. "Let out of sandbox" now asks you first for a program you installed in a sandbox. It asks before taking the Monitor's lock, so nothing else waits on your answer.
+
+**Uninstalling** also forgets that program's "Always allow" answers, so a different program installed later under the same name starts afresh. Its folder in `/sandbox` still stays.
+
+**Not yet:** files (V4), windows (V5).

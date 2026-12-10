@@ -68,5 +68,6 @@ void security_request_safe(void);         /* the next start is in safe mode */
 /* Shell commands */
 void cmd_security(const char *args);      /* the log */
 void cmd_permissions(const char *args);   /* "always allow" decisions; forget <name|all> */
+void security_forget(const char *name);   /* (Ed9 V3) forget its "Always allow"s (uninstalled) */
 
 #endif

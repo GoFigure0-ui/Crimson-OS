@@ -450,6 +450,12 @@ static const char *pe_check(const void *file, uint32_t size, struct pe_facts *ou
     return NULL;
 }
 
+/* (Ed9 V3) For the installer (programs.c): the same check. */
+const char *process_windows_check(const void *file, uint32_t size) {
+    struct pe_facts f;
+    return pe_check(file, size, &f);
+}
+
 /* Sets a page's protection: writable or not, runnable or not. */
 static void set_prot(uint64_t cr3, uint64_t va, bool write, bool exec) {
     uint64_t *pte = pte_of(cr3, va);
@@ -1656,6 +1662,8 @@ size_t process_snapshot(struct process_info *out, size_t max) {
         o->launched = q->started; o->refused = q->refused;
         o->sandboxed = q->sandboxed; o->windowed = q->windowed; o->trusted = q->trusted;
         o->conns = q->conns;
+        o->windows = q->pe;
+        o->level = q->level;
         memcpy(o->last, q->last, sizeof o->last);
     }
     mutex_unlock(&proc_lock);
@@ -1664,6 +1672,31 @@ size_t process_snapshot(struct process_info *out, size_t max) {
 }
 
 bool process_action(int id, int action) {
+    /* (Ed9 V3) An installed program you put in a sandbox when you
+       installed it only comes out if you confirm. Asked before taking
+       the lock: the question waits for you, and nothing else should. */
+    if (action == PA_UNSANDBOX) {
+        mutex_lock(&proc_lock);
+        char who[NAME_MAX] = "";
+        uint8_t level = L_NONE;
+        bool windows = false;
+        for (int i = 0; i < MAX_PROCS; i++)
+            if (procs[i].used && procs[i].thread == id) { memcpy(who, procs[i].name, NAME_MAX); level = procs[i].level; windows = procs[i].pe; }
+        mutex_unlock(&proc_lock);
+        if (level != L_NONE) {
+            static char text[300];
+            size_t n = 0;
+            const char *parts[] = { "Let ", who, " out of its sandbox for this run?\n\nYou installed it ",
+                                    level == L_STRICT ? "in the strict sandbox" : level == L_NET ? "with the internet only" : "in the mild sandbox",
+                                    windows ? " (a Windows program nobody vouches for).\n" : ".\n",
+                                    "Out of the sandbox, it could read and change your files." };
+            for (size_t k = 0; k < sizeof parts / sizeof *parts; k++)
+                for (const char *c = parts[k]; *c && n < sizeof text - 1; c++) text[n++] = *c;
+            text[n] = '\0';
+            static const char *const b[] = { "Let it out", "Keep it in" };
+            if (wm_ask("Let a program out of its sandbox?", text, b, 2, 1) != 0) return false;
+        }
+    }
     mutex_lock(&proc_lock);
     struct process *q = NULL;
     for (int i = 0; i < MAX_PROCS; i++)

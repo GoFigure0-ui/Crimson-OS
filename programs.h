@@ -42,6 +42,7 @@ struct installed {
 #define PROG_FULL        (-45)      /* too many installed */
 #define PROG_NO_ROOM     (-46)      /* couldn't save it */
 #define PROG_NOT_FOUND   (-47)      /* no installed program by that name */
+#define PROG_WINDOWS_CANT (-48)     /* (Ed9 V3) a Windows program Crimson can't run (programs_error says why) */
 const char *programs_error(int code);
 
 int  programs_install(const char *path, const char *asked_by);   /* 0 = installed */

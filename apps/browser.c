@@ -730,7 +730,7 @@ static void page_downloads(void) {
         snprintf(del, sizeof del, "about:delete?name=%s", ent.name);
         snprintf(size, sizeof size, " (%ld KB) ", (ent.size + 1023) / 1024);
         ab_add("<li>"); ab_link(path, ent.name); ab_add(size);
-        if (ends_with(ent.name, ".crimson")) { char inst[200]; snprintf(inst, sizeof inst, "about:install?file=%s", ent.name); ab_link(inst, "(install)"); ab_add(" "); }
+        if (ends_with(ent.name, ".crimson") || ends_with(ent.name, ".exe")) { char inst[200]; snprintf(inst, sizeof inst, "about:install?file=%s", ent.name); ab_link(inst, "(install)"); ab_add(" "); }
         ab_link(del, "(delete)"); ab_add("</li>");
         n++;
     }
@@ -852,7 +852,7 @@ static void page_programs(void) {
         ab_add(" "); ab_link(rm, "(remove)"); ab_add("</li>");
     }
     ab_add("</ul>");
-    if (!n) ab_add("<p>None yet. When a link leads to a .crimson file, the Browser offers to download and install it.</p>");
+    if (!n) ab_add("<p>None yet. When a link leads to a program (a .crimson file, or a Windows .exe), the Browser offers to download and install it.</p>");
     ab_add("<p>To change how far an unsigned program is trusted, type  trust &lt;name&gt; full|mild|net|strict  in a terminal.</p>");
     ab_show();
 }
@@ -950,12 +950,24 @@ static void unwrap(char *u) {                  /* a DuckDuckGo result goes to th
 static char offer_url[1100], offer_type[100];
 static long offer_seq, pg_seq;
 
+/* 1: a Crimson OS program; 2: (Ed9 V3) a Windows program (.exe), by its
+   name, the type the site gives, or (for a plain "file" type) its first
+   bytes; 0: neither. */
 static int is_program(const char *url, const char *type) {
     char u[1100];
     snprintf(u, sizeof u, "%s", url);
     char *q = strchr(u, '?');
     if (q) *q = 0;
-    return ends_with(u, ".crimson") || starts_ci(type, "application/x-crimson-program");
+    if (ends_with(u, ".crimson") || starts_ci(type, "application/x-crimson-program")) return 1;
+    if (ends_with(u, ".exe") || ends_with(u, ".EXE") || starts_ci(type, "application/vnd.microsoft.portable-executable") ||
+        starts_ci(type, "application/x-msdownload") || starts_ci(type, "application/x-dosexec") ||
+        starts_ci(type, "application/x-msdos-program")) return 2;
+    return 0;
+}
+static int is_program_body(const char *url, const char *type, const char *body, long len) {
+    int k = is_program(url, type);
+    if (!k && starts_ci(type, "application/octet-stream") && len >= 2 && body[0] == 'M' && body[1] == 'Z') k = 2;
+    return k;
 }
 
 static void file_name_of(const char *url, char *out, int max, int program) {
@@ -972,7 +984,8 @@ static void file_name_of(const char *url, char *out, int max, int program) {
         else if (n && out[n - 1] != '-') out[n++] = '-';
     }
     out[n] = 0;
-    if (!n || out[0] == '.') snprintf(out, (size_t)max, "%s", program ? "program.crimson" : "download");
+    if (!n || out[0] == '.') snprintf(out, (size_t)max, "%s", program == 2 ? "program.exe" : program ? "program.crimson" : "download");
+    else if (program == 2 && !ends_with(out, ".exe") && !ends_with(out, ".EXE") && n < max - 5) snprintf(out + n, (size_t)(max - n), ".exe");
 }
 
 static void offer_download(int program) {
@@ -983,7 +996,15 @@ static void offer_download(int program) {
     file_name_of(T->url, name, sizeof name, program);
     ab_start();
     ab_add("<title>"); ab_esc(name); ab_add("</title>");
-    if (program) {
+    if (program == 2) {
+        ab_add("<h1>A Windows program</h1><p>");
+        ab_esc(name);
+        snprintf(m, sizeof m, " (%ld KB) is a Windows program.", (pg.body_len + 1023) / 1024);
+        ab_add(m);
+        ab_add("</p><p><a href=\"about:download\">Download it</a> to " DOWNLOADS ", and then you can install it. "
+               "Crimson OS runs Windows programs from elsewhere in a sandbox: it will ask you which one. "
+               "Simple terminal programs work; many others don't yet.</p>");
+    } else if (program) {
         ab_add("<h1>A Crimson OS program</h1><p>");
         ab_esc(name);
         snprintf(m, sizeof m, " (%ld KB) is a program you can install.", (pg.body_len + 1023) / 1024);
@@ -1002,7 +1023,7 @@ static void offer_download(int program) {
 
 static void download_offer(void) {
     if (!offer_url[0]) { show_problem("Nothing to download", "Open the file's link again."); return; }
-    int program = is_program(offer_url, offer_type);
+    int program = is_program_body(offer_url, offer_type, offer_seq == pg_seq ? pg.body : "", offer_seq == pg_seq ? pg.body_len : 0);
     if (offer_seq != pg_seq) {
         web_poll = 0;
         if (web_get(offer_url, &pg, loading_note)) { show_problem("Couldn't download it", pg.error); return; }
@@ -1045,8 +1066,12 @@ static void install_file(const char *file) {
     if (r == 0) {
         ab_add("<title>Installed</title><h1>Installed</h1><p>");
         ab_esc(file);
-        ab_add(" is installed. To run it, type its name in a terminal; if it opens a window, it's also under apps in the sidebar.</p>"
-               "<p><a href=\"about:programs\">Your programs</a></p>");
+        if (ends_with(file, ".exe") || ends_with(file, ".EXE"))        /* (Ed9 V3) */
+            ab_add(" is installed. To run it, type its name in a terminal, without \".exe\" (in small letters; "
+                   "<a href=\"about:programs\">your programs</a> shows the exact name).</p>");
+        else
+            ab_add(" is installed. To run it, type its name in a terminal; if it opens a window, it's also under apps in the sidebar.</p>"
+                   "<p><a href=\"about:programs\">Your programs</a></p>");
     } else {
         ab_add("<title>Not installed</title><h1>Not installed</h1><p>");
         ab_esc(error_text(r));
@@ -1139,7 +1164,7 @@ static void open_page(const char *where, const char *post, int remember) {
             T->bad = 1;
         } else {
             snprintf(T->url, sizeof T->url, "%s", pg.url);
-            int program = is_program(T->url, pg.type);
+            int program = is_program_body(T->url, pg.type, pg.body, pg.body_len);
             int html = !program && (starts_ci(pg.type, "text/html") || starts_ci(pg.type, "application/xhtml") || !pg.type[0]);
             if (html) build_page(pg.body, pg.body_len, 0);         /* (fetches its stylesheets too) */
             else if (!program && starts_ci(pg.type, "text/")) show_text(pg.body, pg.body_len);

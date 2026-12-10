@@ -29,8 +29,12 @@ static struct mutex lock = MUTEX_INIT;
 static const char *const trust_names[] = { "signed", "full", "mild", "net", "strict" };
 const char *programs_trust_name(int t) { return t >= 0 && t <= TRUST_STRICT ? trust_names[t] : "?"; }
 
+static char windows_reason[100];       /* (Ed9 V3) why the last .exe can't run */
+static struct installed last_installed;  /* (Ed9 V3) the one just installed, for the shell's message */
+
 const char *programs_error(int code) {
     switch (code) {
+    case PROG_WINDOWS_CANT: return windows_reason[0] ? windows_reason : "it's a Windows program Crimson can't run";
     case PROG_CANCELLED:   return "not installed: you said no";
     case PROG_NOT_PACKAGE: return "that isn't a Crimson OS program (or it's damaged)";
     case PROG_BROKEN_SIG:  return "its signature doesn't match: it was changed after it was signed";
@@ -171,7 +175,7 @@ static int pkg_read(const char *path, struct pkg *k) {
     memset(k, 0, sizeof *k);
     uint64_t size;
     if (fs_size(path, &size) != FS_OK) return PROG_NOT_FOUND;
-    if (size < PACKAGE_HEADER + 4 || size > PACKAGE_MAX) return PROG_NOT_PACKAGE;
+    if (size < 64 || size > PACKAGE_MAX) return PROG_NOT_PACKAGE;     /* (a bare .exe may be small) */
     k->npages = (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
     k->pages = pmm_alloc_pages(k->npages);
     if (!k->pages) return PROG_NO_ROOM;
@@ -183,7 +187,64 @@ static int pkg_read(const char *path, struct pkg *k) {
         if (fs_read(path, off, k->data + off, want, &got) != FS_OK || got == 0) { pkg_free(k); return PROG_NOT_PACKAGE; }
         off += (uint32_t)got;
     }
-    memcpy(&k->h, k->data, sizeof k->h);
+    if (k->size >= sizeof k->h) memcpy(&k->h, k->data, sizeof k->h);   /* (else h stays zero: not a package) */
+    return 0;
+}
+
+/* ---------- (Ed9 V3) A Windows program, as it came ----------
+   A plain .exe has no package header: it gets one here, in memory, made
+   by Crimson (so unsigned): its name from the file's name, and a note
+   that nobody vouches for it. The installed copy keeps that header. */
+static bool is_exe(const struct pkg *k) { return k->size >= 2 && k->data[0] == 'M' && k->data[1] == 'Z'; }
+
+/* "My App+ 2.exe" -> "my-app--2" (a-z, 0-9, '-', '_'; at most 30). */
+static void name_from_path(const char *path, char *out) {
+    const char *base = path;
+    for (const char *c = path; *c; c++) if (*c == '/') base = c + 1;
+    size_t len = strlen(base);
+    for (size_t i = len; i > 0; i--) if (base[i - 1] == '.') { len = i - 1; break; }   /* drop ".exe" */
+    size_t n = 0;
+    for (size_t i = 0; i < len && n < 26; i++) {
+        char c = base[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        out[n++] = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ? c : '-';
+    }
+    out[n] = '\0';
+    if (!n) memcpy(out, "windows-program", 16);
+}
+
+static int wrap_exe(struct pkg *k, const char *path) {
+    const char *why = process_windows_check(k->data, k->size);
+    if (why) {
+        size_t i = 0;
+        for (; why[i] && i < sizeof windows_reason - 1; i++) windows_reason[i] = why[i];
+        windows_reason[i] = '\0';
+        return PROG_WINDOWS_CANT;
+    }
+    if (k->size > PACKAGE_MAX - PACKAGE_HEADER) return PROG_NOT_PACKAGE;
+    uint32_t size = k->size + PACKAGE_HEADER;
+    uint32_t npages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint32_t pages = pmm_alloc_pages(npages);
+    if (!pages) return PROG_NO_ROOM;
+    uint8_t *data = (uint8_t *)(uintptr_t)pages;
+    struct package h;
+    memset(&h, 0, sizeof h);
+    memcpy(h.magic, PACKAGE_MAGIC, 8);
+    h.header_size = PACKAGE_HEADER;
+    h.program_size = k->size;
+    name_from_path(path, h.name);
+    /* Not one of Crimson's names: add "-win". */
+    if (apps_builtin(h.name) || shell_is_command(h.name)) memcpy(h.name + strlen(h.name), "-win", 5);
+    memcpy(h.publisher, "unknown", 8);
+    struct text t = { h.about, 0, sizeof h.about };
+    const char *base = path;
+    for (const char *c = path; *c; c++) if (*c == '/') base = c + 1;
+    put(&t, "A Windows program, from "); put(&t, base);
+    h.format = PKG_WINDOWS;
+    memcpy(data, &h, sizeof h);
+    memcpy(data + PACKAGE_HEADER, k->data, k->size);
+    pkg_free(k);
+    k->pages = pages; k->npages = npages; k->data = data; k->size = size; k->h = h;
     return 0;
 }
 
@@ -203,7 +264,10 @@ static int pkg_check(struct pkg *k) {
     if (memcmp(h->magic, PACKAGE_MAGIC, 8) || h->header_size != PACKAGE_HEADER ||
         h->program_size != k->size - PACKAGE_HEADER) return P_BAD;
     const uint8_t *elf = k->data + PACKAGE_HEADER;
-    if (elf[0] != 0x7F || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F') return P_BAD;
+    if (h->format == PKG_WINDOWS) {                  /* (Ed9 V3) a Windows .exe inside */
+        if (process_windows_check(elf, h->program_size)) return P_BAD;
+    } else if (h->format != PKG_ELF || h->program_size < 4 ||
+               elf[0] != 0x7F || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F') return P_BAD;
     char name[32];
     clean(name, h->name, sizeof name);
     if (!valid_name(name)) return P_BAD;
@@ -230,6 +294,16 @@ int programs_install(const char *path, const char *asked_by) {
     struct pkg k;
     int r = pkg_read(path, &k);
     if (r) return r;
+    if (is_exe(&k) && (r = wrap_exe(&k, path)) != 0) {      /* (Ed9 V3) a bare .exe */
+        pkg_free(&k);
+        if (r == PROG_WINDOWS_CANT) {
+            char what[140] = "install a Windows program Crimson can't run: ";
+            struct text w = { what, strlen(what), sizeof what };
+            put(&w, windows_reason);
+            security_log(asked_by, what, false);
+        }
+        return r;
+    }
     int kind = pkg_check(&k);
     if (kind == P_BAD) { pkg_free(&k); return PROG_NOT_PACKAGE; }
     if (kind == P_BROKEN) {
@@ -264,6 +338,8 @@ int programs_install(const char *path, const char *asked_by) {
     put(&t, signed_ok ? "From: " : "It says it's from: "); put(&t, publisher[0] ? publisher : "(nobody named)");
     put(&t, "   Size: "); put_num(&t, (k.size + 1023) / 1024); put(&t, " KB\n");
     if (replacing) put(&t, "It replaces the one you have now.\n");
+    bool windows = k.h.format == PKG_WINDOWS;
+    if (windows) put(&t, "It's a Windows program: Crimson runs it with its own versions of\nthe Windows functions (winrun). Type its name to run it.\n");
     put(&t, "\n");
     int trust;
     if (signed_ok) {
@@ -272,6 +348,21 @@ int programs_install(const char *path, const char *asked_by) {
         int a = wm_ask("Install a program?", text, b, 2, 0);
         if (a != 0) { pkg_free(&k); return PROG_CANCELLED; }
         trust = TRUST_SIGNED;
+    } else if (windows) {
+        /* (Ed9 V3) Unsigned Windows programs get a sandbox: no "Trust it"
+           (yet). Strict is the default. */
+        put(&t, kind == P_OTHER_KEY ? "It's signed, but with a key Crimson OS doesn't know."
+                                    : "Nobody has signed it, so nobody vouches for it.");
+        put(&t, " Windows programs\nfrom elsewhere always run in a sandbox. Which one?\n\n"
+                "  Mild sandbox:   its own folder; asks you before anything else,\n"
+                "                  and before using the internet\n"
+                "  Internet only:  its own folder and the internet, nothing more\n"
+                "  Strict sandbox: its own folder and nothing else, ever\n"
+                "  Don't install:  leave it as a file");
+        static const char *const b[] = { "Mild sandbox", "Internet only", "Strict sandbox", "Don't install" };
+        int a = wm_ask("Install a Windows program?", text, b, 4, 2);
+        if (a < 0 || a >= 3) { pkg_free(&k); return PROG_CANCELLED; }
+        trust = a == 0 ? TRUST_MILD : a == 1 ? TRUST_NET : TRUST_STRICT;
     } else {
         put(&t, kind == P_OTHER_KEY ? "It's signed, but with a key Crimson OS doesn't know, so nobody\nyou trust vouches for it."
                                     : "Nobody has signed it, so nobody vouches for it.");
@@ -321,11 +412,13 @@ int programs_install(const char *path, const char *asked_by) {
     at = find(name);
     if (at < 0) at = count++;
     list[at] = e;
+    last_installed = e;
     bool ok = save_list();
     mutex_unlock(&lock);
     if (!ok) return PROG_NO_ROOM;
     char what[80] = "installed (";
     struct text w = { what, strlen(what), sizeof what };
+    if (windows) put(&w, "Windows, ");
     put(&w, trust == TRUST_SIGNED ? "signed" : trust == TRUST_FULL ? "unsigned, trusted" : trust == TRUST_MILD ? "unsigned, mild sandbox" :
             trust == TRUST_NET ? "unsigned, internet only" : "unsigned, strict sandbox");
     put(&w, ")");
@@ -359,6 +452,7 @@ int programs_uninstall(const char *name, bool ask) {
         save_list();
     }
     mutex_unlock(&lock);
+    security_forget(name);                    /* (Ed9 V3) a later program by this name starts afresh */
     security_log(name, "removed", true);
     return 0;
 }
@@ -394,20 +488,15 @@ static void say_result(const char *name, int r) {
 
 void cmd_install(const char *args) {
     while (*args == ' ') args++;
-    if (!*args) { kprint("usage: install <file.crimson>   (installs a downloaded program; you'll be asked)\n"); return; }
+    if (!*args) { kprint("usage: install <file.crimson or file.exe>   (installs a downloaded program; you'll be asked)\n"); return; }
     char abs[FS_PATH_MAX];
     if (!security_absolute(args, abs, sizeof abs) || security_protection(abs) == 2) { kprint("Can't use that file.\n"); return; }
     int r = programs_install(abs, "shell");
     if (r) { say_result(args, r); return; }
-    kprint("Installed. Type its name to run it");
-    struct pkg k;
-    if (!pkg_read(abs, &k)) {
-        char name[32];
-        clean(name, k.h.name, sizeof name);
-        kprint(" ("); kprint(name); kprint(")");
-        if (k.h.windowed == 1) kprint(", or find it under apps in the sidebar");
-        pkg_free(&k);
-    }
+    kprint("Installed. Type its name to run it (");
+    kprint(last_installed.name);                  /* (Ed9 V3: a bare .exe has no header to read it from) */
+    kprint(")");
+    if (last_installed.windowed) kprint(", or find it under apps in the sidebar");
     kprint(".\n");
 }
 
@@ -455,6 +544,18 @@ void cmd_trust(const char *args) {
     int at = find(name);
     if (at < 0) { mutex_unlock(&lock); kprint("No installed program has that name.\n"); return; }
     if (list[at].trust == TRUST_SIGNED) { mutex_unlock(&lock); kprint("It's signed by Crimson OS: it's already trusted.\n"); return; }
+    if (t == TRUST_FULL) {                         /* (Ed9 V3) Windows programs: a sandbox only, for now */
+        char path[FS_PATH_MAX];
+        path_of(name, path);
+        struct pkg k;
+        bool windows = !pkg_read(path, &k) && k.h.format == PKG_WINDOWS;
+        pkg_free(&k);
+        if (windows) {
+            mutex_unlock(&lock);
+            kprint("It's a Windows program nobody vouches for: Crimson keeps those in a sandbox (mild, net or strict).\n");
+            return;
+        }
+    }
     list[at].trust = (uint8_t)t;
     save_list();
     mutex_unlock(&lock);

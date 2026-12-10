@@ -19,6 +19,9 @@
 bool apps_run(const char *name, const char *args);
 void cmd_apps(const char *args);              /* lists them */
 bool apps_builtin(const char *name);          /* (Ed8 V7) a program on the CD has this name */
+/* (Ed9 V3) Is this a Windows program (.exe) Crimson can run? NULL if so,
+   else why not ("it's a 32-bit Windows program", ...). */
+const char *process_windows_check(const void *file, uint32_t size);
 
 /* Starts a program without a terminal waiting for it (the sidebar). */
 bool apps_spawn(const char *name, const char *args);
@@ -38,6 +41,8 @@ struct process_info {
     uint32_t conns;                   /* (Ed8 V3) connections it has made */
     int      open_conns;              /* open now */
     uint32_t net_in, net_out;         /* bytes, on the open ones */
+    bool     windows;                 /* (Ed9 V3) a Windows program (winrun runs it) */
+    uint8_t  level;                   /* (Ed9 V3) an installed program's sandbox: 0 none, 1 mild, 2 internet only, 3 strict */
 };
 size_t process_snapshot(struct process_info *out, size_t max);
 enum { PA_QUIT, PA_SANDBOX, PA_UNSANDBOX, PA_TRUST };

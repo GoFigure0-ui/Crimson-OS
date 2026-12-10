@@ -69,6 +69,7 @@ const char *error_text(long e) {
     if (e == -45) return "too many programs are installed";
     if (e == -46) return "it couldn't be saved";
     if (e == -47) return "no installed program has that name";
+    if (e == -48) return "it's a Windows program Crimson can't run ('security' says why)";
     if (e < 0 && -e < (long)(sizeof text / sizeof text[0])) return text[-e];
     return "unknown error";
 }

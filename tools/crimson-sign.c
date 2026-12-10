@@ -10,6 +10,7 @@
          Says what a package is and whether the Crimson OS key signed it.
 
    The signing itself is ed25519.c, the same code the kernel checks with. */
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,7 +94,8 @@ static int pack(int argc, char **argv) {
     long n;
     unsigned char *elf = slurp(argv[2], &n);
     if (!elf) return die("can't read the program");
-    if (n < 4 || memcmp(elf, "\x7f" "ELF", 4)) return die("that isn't a program (ELF file)");
+    bool windows = n >= 2 && elf[0] == 'M' && elf[1] == 'Z';     /* (Ed9 V3) a Windows .exe */
+    if (!windows && (n < 4 || memcmp(elf, "\x7f" "ELF", 4))) return die("that isn't a program (an ELF file or a Windows .exe)");
     if (n + PACKAGE_HEADER > (long)PACKAGE_MAX) return die("the program is too big (16 MB at most)");
     if (!valid_name(argv[3])) return die("names are 1-30 of a-z, 0-9, '-' and '_'");
     struct package h;
@@ -103,6 +105,7 @@ static int pack(int argc, char **argv) {
     h.program_size = (uint32_t)n;
     strncpy(h.name, argv[3], sizeof h.name - 1);
     h.windowed = argv[4][0] == '1';
+    h.format = windows ? PKG_WINDOWS : PKG_ELF;
     strncpy(h.publisher, argv[5], sizeof h.publisher - 1);
     strncpy(h.about, argv[6], sizeof h.about - 1);
     unsigned char *file = malloc((size_t)n + PACKAGE_HEADER);

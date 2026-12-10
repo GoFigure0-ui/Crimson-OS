@@ -196,6 +196,9 @@ static void draw_programs(void) {
     o = put(o, "  (ID "); o = num(o, (uint64_t)q->id); o = put(o, "), started by ");
     int pi = q->parent >= 0 ? find(q->parent) : -1;
     o = put(o, pi >= 0 ? progs[pi].name : q->parent >= 0 ? "a program that has ended" : "you");
+    if (q->windows) o = put(o, ". A Windows program");                   /* (Ed9 V3) */
+    if (q->level) o = put(o, q->level == 3 ? ", installed in the strict sandbox" : q->level == 2 ? ", installed with the internet only"
+                                                                                 : ", installed in the mild sandbox");
     text(12, y, t, C_WHITE, C_BG, (W - 24) / 8);
     o = put(t, "Opened "); o = num(o, q->opened); o = put(o, " files, wrote "); o = num(o, q->wrote);
     o = put(o, ", looked in "); o = num(o, q->listed); o = put(o, " folders, started "); o = num(o, q->launched);
