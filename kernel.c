@@ -23,6 +23,7 @@
 #include "hardening.h"
 #include "security.h"
 #include "monitor.h"
+#include "net.h"
 #include "keyboard.h"
 
 /* magic and info_addr come from the bootloader (MyOS's own or GRUB), via boot.s. */
@@ -59,6 +60,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     thread_init();    /* from here on, several threads can take turns */
     pci_init();       /* find the devices on the PCI bus */
     usb_init();       /* USB controllers, hubs and keyboards */
+    net_init();       /* (Edition 8) the network card, if there is one */
 
     if (usbkbd_count() > 0) {
         kprint("USB keyboard ready.\n\n");

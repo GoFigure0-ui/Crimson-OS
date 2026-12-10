@@ -22,6 +22,7 @@
 #include "editor.h"
 #include "security.h"
 #include "monitor.h"
+#include "net.h"
 #include "gfx.h"
 #include "mouse.h"
 #include "thread.h"
@@ -321,7 +322,7 @@ void shell_power_off(void) { cmd_shutdown("now"); }
 
 static void cmd_about(const char *args) {
     (void)args;
-    kprint("Crimson OS Edition 7: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
+    kprint("Crimson OS Edition 8: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
     if (security_safe_mode()) { console_set_color(0x0C); kprint("Running in SAFE MODE.\n"); console_set_color(0x0F); }
     kprint("Booted by ");
     kprint(memmap_loader_name());
@@ -339,6 +340,8 @@ static void cmd_about(const char *args) {
     kprint("          watchdog keep an eye on what programs do ('monitor'). Memory\n");
     kprint("          is hardened (no-execute data, read-only code, SMEP/SMAP,\n");
     kprint("          stack canaries, random placement), and there's a safe mode.\n");
+    kprint("          Networking (Edition 8): an Intel e1000 card, DHCP, ping, and a\n");
+    kprint("          firewall that lets in only answers to what Crimson OS asked.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
@@ -413,6 +416,11 @@ static const struct command commands[] = {
     { "sandbox", "sandbox [off] <id|name>: shut a program in its own folder; sandbox run <program>: start one that way", cmd_sandbox },
     { "permissions", "what programs may always do; permissions forget <name|all>", cmd_permissions },
     { "security", "what programs started, and what they were allowed or refused", cmd_security },
+    { "NETWORK COMMANDS", NULL, NULL},
+    { "net",     "the network: card, address, router, traffic", cmd_net },
+    { "ping",    "ping <address> [count]: is it there, and how long does an answer take?", cmd_ping },
+    { "dhcp",    "ask for a network address again", cmd_dhcp },
+    { "firewall", "what the firewall lets in, and what it has blocked", cmd_firewall },
     { "HARDWARE COMMANDS", NULL, NULL},
     { "pci",    "list the devices on the PCI bus",   cmd_pci_list },
     { "usb",    "list USB controllers and devices",  cmd_usb_list },
