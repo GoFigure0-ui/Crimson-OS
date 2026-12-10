@@ -37,6 +37,7 @@
 #include "fs.h"
 #include "process.h"
 #include "monitor.h"
+#include "security.h"
 
 #define C_BG    0x000000
 #define C_FG    0xC2C3C7
@@ -316,6 +317,8 @@ static void draw_taskbar(void) {
         if (active) gfx_fill(bx + 8, ty + FONT_H + 1, text_len(label) * FONT_W, 2, C_RED);
     }
     draw_clock();
+    if (security_safe_mode())                                 /* (Ed7 V10) so it's never forgotten */
+        gfx_text(sw - 16 - 5 * FONT_W - 13 * FONT_W, tb_y + (TB_H - FONT_H) / 2, "SAFE MODE", C_BG, C_RED, 0);
 }
 
 /* The outline shown while resizing, with the new size in characters. */
@@ -910,7 +913,7 @@ static bool set_canvas_size(int i, int x, int y, int cw, int ch) {
 #define SB_ROW    22
 #define SB_MAX    96
 #define SB_TOP    12
-#define SB_FOOT_N 3
+#define SB_FOOT_N 4
 enum { R_HEAD, R_ITEM };
 enum { A_NONE, A_TERMINAL, A_SPAWN, A_MONITOR };
 struct sb_row {
@@ -929,7 +932,7 @@ static int  sb_scroll = 0;       /* rows scrolled past at the top */
 static int  sb_last_mx = -1, sb_last_my = -1;
 static struct console *sb_keys;  /* keys typed while it's open come here */
 static const char *const sb_section_names[3] = { "APPS", "PROGRAMS", "SCRIPTS" };
-static const char *const sb_foot[SB_FOOT_N] = { "About Crimson OS", "Restart", "Shut down" };
+static const char *sb_foot[SB_FOOT_N] = { "About Crimson OS", "Restart", "Restart in safe mode", "Shut down" };
 
 static int sb_foot_y(void) { return tb_y - 10 - SB_FOOT_N * SB_ROW; }       /* first footer row */
 static int sb_fit(void)    { return (sb_foot_y() - 10 - SB_TOP) / SB_ROW; } /* list rows that fit */
@@ -979,6 +982,7 @@ static void sb_layout(void) {
 }
 
 static void sb_build(void) {
+    sb_foot[2] = security_safe_mode() ? "Restart normally" : "Restart in safe mode";
     sb_n = 0;
     char name[32], arg[64];
     bool windowed;
@@ -1118,6 +1122,7 @@ static void sb_activate(int v) {
         swallow_x = mx; swallow_y = my;
         if (k == 0) wm_new_terminal(80, 25, "about\n");
         else if (k == 1) shell_reboot();
+        else if (k == 2) { if (security_safe_mode()) shell_reboot(); else shell_reboot_safe(); }
         else shell_power_off();
         return;
     }

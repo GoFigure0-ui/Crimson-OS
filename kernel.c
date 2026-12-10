@@ -20,9 +20,14 @@
 #include "ps2mouse.h"
 #include "thread.h"
 #include "wm.h"
+#include "hardening.h"
+#include "security.h"
+#include "monitor.h"
+#include "keyboard.h"
 
 /* magic and info_addr come from the bootloader (MyOS's own or GRUB), via boot.s. */
 void kernel_main(uint32_t magic, uint32_t info_addr) {
+    hardening_init(); /* (Ed7 V10) the CPU's protections, and the stack canary */
     gfx_init(magic, info_addr);  /* the graphics screen the bootloader set up, if any */
     ui_init();        /* where everything goes on it */
     console_init();
@@ -68,8 +73,28 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     }
 
     fs_init();        /* the disk and its files */
+
+    /* (Ed7 V10) Safe mode: asked for by the last 'reboot safe', or by S
+       held during the boot screen. Decided before anything can start. */
+    bool safe = security_safe_requested();
+    ui_boot_wait();
+    while (kbd_key_waiting()) {                  /* S keys typed meanwhile (others are left for the shell) */
+        char k = console_peek_key();
+        if (k != 's' && k != 'S') break;
+        kbd_getkey();
+        safe = true;
+    }
+    if (safe) {
+        security_set_safe_mode(true);
+        console_set_color(0x0C);
+        kprint("\nSAFE MODE: only programs signed by Crimson OS run, nothing starts by itself,\n"
+               "and every permission is asked. Look around ('monitor', 'security', 'permissions'),\n"
+               "tidy up, then restart normally with 'reboot'.\n");
+        console_set_color(0x0F);
+    }
     kprint("\nType 'help' to see the available commands.\n\n");
     ui_boot_finish(); /* graphics: from the boot screen to the desktop */
+    if (safe && wm_running()) monitor_open();   /* straight to the Monitor */
 
     if (wm_running()) wm_run();   /* this thread becomes the desktop; shells run in the windows */
     shell_run();

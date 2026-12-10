@@ -231,11 +231,30 @@ static uint32_t *remembered_for(const char *name, bool make) {
     return &remembered[nremembered++].perms;
 }
 
+static bool safe_mode;
+bool security_safe_mode(void) { return safe_mode; }
+void security_set_safe_mode(bool on) { safe_mode = on; }
+
+#define SAFE_FILE "/system/safe-next"
+bool security_safe_requested(void) {
+    struct fs_stat st;
+    if (fs_stat(SAFE_FILE, &st) != FS_OK) return false;
+    fs_delete(SAFE_FILE);                       /* just once */
+    if (fs_has_changes()) fs_sync();
+    return true;
+}
+void security_request_safe(void) {
+    struct fs_stat st;
+    if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
+    fs_write(SAFE_FILE, "1\n", 2);
+    if (fs_has_changes()) fs_sync();
+}
+
 bool security_ask(const char *name, uint32_t perm, const char *what, const char *why) {
     mutex_lock(&perm_lock);
     load_remembered();
     uint32_t *r = remembered_for(name, false);
-    bool always = r && (*r & perm);
+    bool always = r && (*r & perm) && !safe_mode;      /* (safe mode: always ask) */
     mutex_unlock(&perm_lock);
     if (always) { security_log(name, what, true); return true; }
 
@@ -312,6 +331,7 @@ void cmd_permissions(const char *args) {
         }
     }
     mutex_unlock(&perm_lock);
+    if (safe_mode) kprint("(Safe mode: these aren't used right now; Crimson OS asks every time.)\n");
     if (!shown) kprint("No program has \"Always allow\" for anything. (Crimson OS asks first.)\n");
     else kprint("'permissions forget <program>' (or 'all') takes that back.\n");
 }

@@ -8,7 +8,9 @@ GRUB_MKRESCUE = i686-elf-grub-mkrescue
 #   pointer without reserving them; an interrupt would overwrite them.
 # -mgeneral-regs-only: no SSE/floating point, whose registers the interrupt
 #   handlers don't save (and which we never switched on).
-CFLAGS        = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mno-red-zone -mgeneral-regs-only
+# -fstack-protector-strong (Ed7 V10): a canary below return addresses
+#   catches stack overflows (hardening.c sets it and handles a failure).
+CFLAGS        = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mno-red-zone -mgeneral-regs-only -fstack-protector-strong
 # 64-bit linkers align sections to 2 MiB by default, which would push the
 # Multiboot header past the first 8 KiB of the file, where GRUB looks for it.
 LDFLAGS       = -T linker.ld -ffreestanding -O2 -nostdlib -Wl,-z,max-page-size=0x1000
@@ -23,6 +25,9 @@ all: myos.iso
 
 %.o: %.c $(HEADERS)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+# These run while the canary's value is being set, so they can't check it.
+kernel.o hardening.o: CFLAGS += -fno-stack-protector
 
 # The AI's maths (llm.c) is the one file that uses floating point (SSE).
 # thread.c saves the SSE registers when it switches threads; interrupt
@@ -44,7 +49,7 @@ myos.bin: $(OBJS) linker.ld
 # (apps/app.ld), and all of them are bundled into apps.bin for the CD.
 # -fpie: code that finds its data relative to itself (needed so far above
 # the first 2 GiB). Programs may use floating point (MyOS saves it).
-APP_CFLAGS  = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fpie -fno-stack-protector
+APP_CFLAGS  = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fpie -fstack-protector-strong
 APP_SOURCES = $(filter-out apps/libmyos.c apps/libui.c,$(wildcard apps/*.c))
 APP_BINS    = $(APP_SOURCES:apps/%.c=apps/build/%)
 WINDOW_APPS = calendar,editor,files,paint                 # these open a window: "apps" in the sidebar (comma-separated)
@@ -56,6 +61,12 @@ apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/
 
 apps.bin: $(APP_BINS) tools/mkapps.py
 	python3 -I tools/mkapps.py $@ --window "$(strip $(WINDOW_APPS))" $(APP_BINS)
+
+# (Ed7 V10) Every program's fingerprint, compiled into the kernel (signing.c):
+# programs the kernel didn't come with, or that changed, are spotted.
+apps/build/signed_apps.h: $(APP_BINS) tools/mksigned.py
+	python3 -I tools/mksigned.py $@ $(APP_BINS)
+signing.o: apps/build/signed_apps.h
 
 # The built-in AI's model, made by tools/export.py and tools/mkmodel.c (see
 # tools/README-ai.md). If it's missing, the ISO is built without it and

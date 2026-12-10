@@ -1,6 +1,7 @@
 /* isr.c — every interrupt lands in isr_handler(). Exceptions print a
    crash report and halt; hardware IRQs go to whichever driver registered. */
 
+#include "hardening.h"
 #include "isr.h"
 #include "pic.h"
 #include "console.h"
@@ -27,10 +28,15 @@ void irq_install_handler(uint8_t irq, irq_handler_t handler) {
 }
 
 struct registers *isr_handler(struct registers *r) {
+    /* (Ed7 V10) A program can set RFLAGS.AC itself, and coming into the
+       kernel doesn't clear it: close the door to user memory first. */
+    user_access_close();
     /* Something a program did (its code runs in ring 3): stop just it. */
     if (r->int_no < 32 && (r->cs & 3) == 3) process_fault(r);
     if (r->int_no == SYSCALL_VECTOR) {
+        user_access_open();       /* the kernel may touch the program's memory now (SMAP)... */
         syscall_handler(r);
+        user_access_close();      /* ...and only now */
         return thread_schedule(r, false);
     }
 

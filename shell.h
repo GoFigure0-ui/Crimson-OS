@@ -13,6 +13,7 @@ void shell_execute(const char *line);
 
 /* Save everything, then restart / switch off (for the desktop's menu). */
 void shell_reboot(void);
+void shell_reboot_safe(void);     /* (Ed7 V10) restart into safe mode */
 void shell_power_off(void);
 
 /* Calls fn for each rerun preset, with the name and command (not

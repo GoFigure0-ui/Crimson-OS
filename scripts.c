@@ -20,6 +20,7 @@
    /scripts/startup, if it exists, runs by itself at boot, in the first
    terminal. */
 
+#include "security.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include "scripts.h"
@@ -149,6 +150,7 @@ static void run_script(const char *path, const struct words *w) {
 }
 
 void cmd_run(const char *args) {
+    if (security_safe_mode()) { kprint("Safe mode: scripts don't run. (You can still read, edit or delete them.)\n"); return; }
     if (!*args) {
         kprint("usage: run <script> [words...]   runs a text file of commands, one per line\n"
                "Scripts are looked for here, then in " SCRIPTS_FOLDER ". Make one with e.g. 'edit /scripts/hello'.\n"
@@ -188,6 +190,7 @@ void cmd_run(const char *args) {
 void scripts_startup(void) {
     struct fs_stat st;
     if (fs_stat(STARTUP_SCRIPT, &st) != FS_OK || st.is_dir) return;
+    if (security_safe_mode()) { kprint("Safe mode: " STARTUP_SCRIPT " wasn't run.\n"); return; }
     kprint("Running " STARTUP_SCRIPT "...\n");
     struct words w = { .count = 0, .text = { "startup" }, .len = { 7 }, .all = "" };
     run_script(STARTUP_SCRIPT, &w);

@@ -38,12 +38,15 @@
 #include "gfx.h"
 #include "heap.h"
 #include "security.h"
+#include "hardening.h"
+#include "signing.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
 
 #define PTE_PRESENT 0x1
 #define PTE_WRITE   0x2
 #define PTE_USER    0x4
+#define PTE_NX      (1ull << 63)         /* Ed7 V10: not runnable (if the CPU has NX) */
 #define PTE_ADDR    0x000FFFFFFFFFF000ull
 
 #define MAX_PROCS   16
@@ -59,6 +62,8 @@ struct process {
     uint64_t entry, rsp, argc, argv;
     uint64_t image_lo, image_hi;     /* where its code and data are */
     uint64_t heap_lo, brk;           /* its heap: [heap_lo, brk), grown with SYS_SBRK */
+    uint64_t stack_top;              /* Ed7 V10: the stack's top, placed at random */
+    uint64_t code_lo, code_hi;       /* its code (read-only, runnable) */
     int      exit_code;
     bool     crashed;
     uint8_t  colour;                 /* the text colour when it started */
@@ -115,9 +120,22 @@ static uint64_t map_page(uint64_t cr3, uint64_t va) {
     if (!(*pte & PTE_PRESENT)) {
         uint64_t p = zeroed_page();
         if (!p) return 0;
-        *pte = p | PTE_PRESENT | PTE_WRITE | PTE_USER;
+        /* (Ed7 V10) Writable but not runnable: data, heap and stack. Code
+           pages are changed by load_elf() once they're filled. */
+        *pte = p | PTE_PRESENT | PTE_WRITE | PTE_USER | (cpu_has_nx() ? PTE_NX : 0);
     }
     return *pte & PTE_ADDR;
+}
+
+/* The page-table entry for va (NULL if it isn't mapped). */
+static uint64_t *pte_of(uint64_t cr3, uint64_t va) {
+    uint64_t *t = table(cr3);
+    for (int shift = 39; shift >= 21; shift -= 9) {
+        uint64_t e = t[(va >> shift) & 511];
+        if (!(e & PTE_PRESENT)) return NULL;
+        t = table(e);
+    }
+    return &t[(va >> 12) & 511];
 }
 
 /* Copies into the program's memory (already mapped) through the kernel's
@@ -272,7 +290,7 @@ static const char *load_elf(struct process *p, const uint8_t *file, uint32_t siz
         return "it isn't a 64-bit x86 program";
     if (h->phentsize != sizeof(struct elf_segment) || h->phoff + (uint64_t)h->phnum * h->phentsize > size)
         return "the file is damaged";
-    uint64_t limit = USER_TOP - USER_STACK_SIZE - PAGE_SIZE;   /* a gap below the stack */
+    uint64_t limit = USER_TOP - (64ull << 20) - USER_STACK_SIZE - PAGE_SIZE;   /* below the lowest the stack may go */
     p->image_lo = ~0ull;
     p->image_hi = 0;
     for (int i = 0; i < h->phnum; i++) {
@@ -287,8 +305,29 @@ static const char *load_elf(struct process *p, const uint8_t *file, uint32_t siz
         if (s->vaddr < p->image_lo) p->image_lo = s->vaddr;
         if (s->vaddr + s->memsz > p->image_hi) p->image_hi = s->vaddr + s->memsz;
     }
+    /* (Ed7 V10) Each page gets what its segment says (ELF flags: 1 run,
+       2 write): code is read-only and runnable, data writable and not.
+       A page two segments share gets both. */
+    p->code_lo = ~0ull; p->code_hi = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < h->phnum; i++) {
+            const struct elf_segment *s = (const struct elf_segment *)(file + h->phoff + i * sizeof *s);
+            if (s->type != PT_LOAD || s->memsz == 0) continue;
+            bool exec = s->flags & 1, write = s->flags & 2;
+            if (exec && s->vaddr < p->code_lo) p->code_lo = s->vaddr;
+            if (exec && s->vaddr + s->memsz > p->code_hi) p->code_hi = s->vaddr + s->memsz;
+            for (uint64_t va = s->vaddr & ~(uint64_t)(PAGE_SIZE - 1); va < s->vaddr + s->memsz; va += PAGE_SIZE) {
+                uint64_t *pte = pte_of(p->cr3, va);
+                if (!pte) continue;
+                if (pass == 0) { *pte &= ~(uint64_t)PTE_WRITE; if (cpu_has_nx()) *pte |= PTE_NX; }   /* start strict */
+                else { if (write) *pte |= PTE_WRITE; if (exec) *pte &= ~PTE_NX; }                       /* then allow */
+            }
+        }
     if (p->image_hi == 0) return "the file has nothing to load";
-    p->heap_lo = p->brk = (p->image_hi + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    /* (Ed7 V10) The heap starts somewhere random in the 256 MB after the
+       program, so its addresses can't be guessed. */
+    p->heap_lo = p->brk = ((p->image_hi + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1))
+                          + (random64() % 65536) * PAGE_SIZE;
     if (h->entry < p->image_lo || h->entry >= p->image_hi) return "its starting point is outside it";
     p->entry = h->entry;
     return NULL;
@@ -297,13 +336,15 @@ static const char *load_elf(struct process *p, const uint8_t *file, uint32_t siz
 /* The stack, with the program's name and arguments at the top, as
    argv[] strings (argc and argv go to main()). */
 static const char *setup_stack(struct process *p, const char *name, const char *args) {
-    for (uint64_t va = USER_TOP - USER_STACK_SIZE; va < USER_TOP; va += PAGE_SIZE)
+    /* (Ed7 V10) The stack's top is somewhere random in the top 64 MB. */
+    p->stack_top = USER_TOP - (random64() % 16384) * PAGE_SIZE;
+    for (uint64_t va = p->stack_top - USER_STACK_SIZE; va < p->stack_top; va += PAGE_SIZE)
         if (!map_page(p->cr3, va)) return "not enough memory";
     char words[ARGS_BYTES];
     uint64_t ptr[MAX_ARGS + 1];
     int argc = 0;
     size_t used = 0;
-    uint64_t sp = USER_TOP;
+    uint64_t sp = p->stack_top;
     /* Name first, then each word of the arguments. */
     const char *src[MAX_ARGS];
     size_t len[MAX_ARGS];
@@ -356,6 +397,18 @@ static void make_sandbox_folder(const char *name);
    saying why not. */
 static struct process *start_program(const char *name, const char *args, const void *file, uint32_t size) {
     process_reap();
+    /* (Ed7 V10) Is this the program Crimson OS was built with? */
+    enum sign_result sig = signing_check(name, file, size);
+    if (sig == CHANGED) {
+        kprint("Won't run "); kprint(name); kprint(": it has been changed since Crimson OS was built.\n");
+        security_log(name, "start (refused: changed since Crimson OS was built)", false);
+        return NULL;
+    }
+    if (sig == NOT_SIGNED && security_safe_mode()) {
+        kprint("Safe mode: "); kprint(name); kprint(" isn't signed by Crimson OS, so it doesn't run.\n");
+        security_log(name, "start (refused in safe mode: not signed)", false);
+        return NULL;
+    }
 
     mutex_lock(&proc_lock);
     struct process *p = NULL;
@@ -447,7 +500,12 @@ bool apps_run(const char *name, const char *args) {
 }
 
 /* A program's exception: stop it and say what happened. */
-static const char *fault_name(uint64_t n) {
+static const char *fault_name(uint64_t n, uint64_t err, uint64_t addr, const struct process *p) {
+    /* (Ed7 V10) Page faults, told apart by the error code: bit 0 = the page
+       was there (so it was a protection), bit 1 = a write, bit 4 = running code. */
+    if (n == 14 && (err & 0x10) && (err & 1)) return "it tried to run data as code (Crimson OS doesn't allow that)";
+    if (n == 14 && (err & 0x3) == 0x3 && p && addr >= p->code_lo && addr < p->code_hi)
+        return "it tried to change its own code (code is read-only)";
     switch (n) {
         case 0:  return "it divided by zero";
         case 6:  return "it ran an instruction that doesn't exist";
@@ -465,12 +523,10 @@ void process_fault(struct registers *r) {
     kprint("\n[");
     kprint(p ? p->name : "program");
     kprint(" crashed: ");
-    kprint(fault_name(r->int_no));
-    if (r->int_no == 14) {
-        uint64_t cr2;
-        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
-        kprint(" (address "); kprint_hex64(cr2); kputc(')');
-    }
+    uint64_t cr2 = 0;
+    if (r->int_no == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+    kprint(fault_name(r->int_no, r->err_code, cr2, p));
+    if (r->int_no == 14) { kprint(" (address "); kprint_hex64(cr2); kputc(')'); }
     kprint(". Crimson OS is fine.]\n");
     console_set_color(colour);
     if (p) { p->crashed = true; p->exit_code = 255; }
@@ -491,7 +547,7 @@ enum {
     SYS_CLIP_SET, SYS_CLIP_GET,                      /* V6: the clipboard */
 };
 
-#define HEAP_LIMIT (USER_TOP - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
+#define HEAP_LIMIT(p) ((p)->stack_top - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
 #define BAD ((uint64_t)-1)
 
 /* Is [va, va+len) memory the program owns? Never trust a program's pointers:
@@ -501,7 +557,7 @@ static bool user_range(const struct process *p, uint64_t va, uint64_t len) {
     if (va + len < va) return false;
     if (va >= p->image_lo && va + len <= p->image_hi) return true;
     if (va >= p->heap_lo && va + len <= p->brk) return true;
-    return va >= USER_TOP - USER_STACK_SIZE && va + len <= USER_TOP;
+    return va >= p->stack_top - USER_STACK_SIZE && va + len <= p->stack_top;
 }
 
 /* Copies a path (a '\0'-ended string in the program's memory) into `out`. */
@@ -534,7 +590,7 @@ static uint32_t reserve_pages(void) {
 
 static uint64_t sys_sbrk(struct process *p, int64_t change) {
     uint64_t old = p->brk, new = old + (uint64_t)change;
-    if (new < p->heap_lo || new > HEAP_LIMIT) return BAD;
+    if (new < p->heap_lo || new > HEAP_LIMIT(p)) return BAD;
     if (new > old) {
         uint64_t pages = (new - old + PAGE_SIZE - 1) / PAGE_SIZE;
         if (pmm_free_page_count() < pages + reserve_pages()) {

@@ -134,6 +134,25 @@ unsigned random_number(void) {
     return seed >> 8;
 }
 
+/* ---------- The stack canary (Ed7 V10) ----------
+   Programs are built with -fstack-protector-strong: gcc checks this value
+   below each return address. It's made fresh (from the CPU's time
+   counter) before main() runs; this function itself has no canary. */
+unsigned long __stack_chk_guard = 0x2F8A6C1D5E3B4907ul;
+__attribute__((no_stack_protector)) void __crimson_start(void) {
+    unsigned lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    unsigned long v = ((unsigned long)hi << 32 | lo) * 0x9E3779B97F4A7C15ul;
+    v ^= v >> 29;
+    __stack_chk_guard = v & ~0xFFul;           /* a zero byte stops string overflows copying past it */
+}
+void __stack_chk_fail(void) __attribute__((noreturn));
+void __stack_chk_fail(void) {
+    print("\n[Stack overflow caught: this program wrote past the end of something on its\n"
+          " stack. It was stopped before the damage could be used.]\n");
+    exit(134);
+}
+
 /* gcc may turn loops into calls to these. */
 void *memset(void *d, int c, unsigned long n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
 void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; const unsigned char *q = s; while (n--) *p++ = *q++; return d; }

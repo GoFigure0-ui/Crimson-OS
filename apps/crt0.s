@@ -4,6 +4,7 @@
 .section .text.start
 .global _start
 _start:
+    call __crimson_start    /* (Ed7 V10) a fresh stack canary first */
     call main
     mov %eax, %edi          /* exit(main's result) */
     xor %eax, %eax          /* system call 0: exit */

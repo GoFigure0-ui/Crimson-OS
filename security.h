@@ -54,6 +54,16 @@ struct security_entry { uint32_t tick; int kind; char name[32]; char what[88]; }
 bool security_entry(int k, struct security_entry *out);
 uint32_t security_log_count(void);         /* goes up by one with every entry */
 
+/* ---------- Safe mode (Ed7 V10) ----------
+   Started by holding S on the boot screen, or 'reboot safe' (which leaves
+   /system/safe-next for the next start). In safe mode only programs
+   signed by Crimson OS run, nothing starts by itself (no startup script,
+   no run/rerun), and "Always allow" isn't used: everything is asked. */
+bool security_safe_mode(void);
+void security_set_safe_mode(bool on);
+bool security_safe_requested(void);       /* reads (and removes) /system/safe-next */
+void security_request_safe(void);         /* the next start is in safe mode */
+
 /* Shell commands */
 void cmd_security(const char *args);      /* the log */
 void cmd_permissions(const char *args);   /* "always allow" decisions; forget <name|all> */

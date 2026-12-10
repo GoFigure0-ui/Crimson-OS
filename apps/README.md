@@ -132,3 +132,34 @@ Two harmless test programs let you try all of this yourself:
 - `hog memory`, `hog disk` and `hog programs` test the limits.
 - `snoop files`, `snoop folders`, `snoop secrets` and `snoop pushy` play a
   spy for the watchdog.
+
+## Hardened memory and safe mode (Edition 7 V10)
+
+- A program's code is read-only, and its data, heap and stack can't be run
+  as code. Self-modifying code, and code built in a buffer and jumped to,
+  don't work.
+- The stack and heap start at random addresses on every run.
+- Programs are built with `-fstack-protector-strong`. libmyos sets a fresh
+  canary before `main()` runs and stops the program if a stack overflow
+  changes it.
+- Every program's SHA-256 fingerprint is compiled into the kernel
+  (`tools/mksigned.py`, checked by `signing.c`). A program that has changed
+  since the build won't run. In safe mode, only these signed programs run.
+
+Safe mode: hold S on the boot screen, use `reboot safe`, or choose
+"Restart in safe mode" in the sidebar. In safe mode:
+- the startup script doesn't run;
+- `run` and `rerun` are off;
+- "Always allow" is ignored, so everything is asked;
+- the Monitor opens by itself.
+
+Restart normally to leave it.
+
+The test program `attack` tries classic attacks on itself so you can watch
+them fail:
+- `attack data` and `attack stack` run code they wrote into memory;
+- `attack code` rewrites its own code;
+- `attack overflow` overflows a stack buffer;
+- `attack kernel` reads kernel memory;
+- `attack where` shows where its stack and heap landed.
+

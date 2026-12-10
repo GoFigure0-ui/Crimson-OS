@@ -10,6 +10,7 @@ void ui_init(void);
 /* Once the timer runs: the logo slides up and settles. Boot messages then
    show quietly at the bottom until ui_boot_finish() brings up the desktop. */
 void ui_boot_start(void);
+void ui_boot_wait(void);          /* (Ed7 V10) until the boot screen has had its time */
 void ui_boot_finish(void);
 
 /* The window's title and its name in the taskbar, e.g. "EDITOR: NOTES"

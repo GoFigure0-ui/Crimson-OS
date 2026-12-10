@@ -125,14 +125,24 @@ void ui_boot_start(void) {
         gfx_char(x, tagline_y, (uint8_t)*p, C_FG, C_BG);
         x += FONT_W + TAG_SPACING;
     }
+    /* (Ed7 V10) How to get safe mode, small and dim at the bottom. */
+    static const char hint[] = "Hold S for safe mode";
+    gfx_text((sw - (int)(sizeof hint - 1) * FONT_W) / 2, sh - 2 * FONT_H, hint, 0x5F5E5A, C_BG, 0);
+}
+
+/* Keep the boot screen up for at least 7.2 seconds in all, so it can be
+   enjoyed (and S held for safe mode). */
+void ui_boot_wait(void) {
+    if (!on) return;
+    uint32_t shown = timer_ticks() - boot_start;
+    if (shown < 720) timer_sleep_ms((720 - shown) * 10);   /* sleeps: the CPU rests */
 }
 
 void ui_boot_finish(void) {
     if (!on) return;
-    /* Keep the boot screen up for at least 7.2 seconds in all, so it can be enjoyed. */
-    uint32_t shown = timer_ticks() - boot_start;
-    if (shown < 720) timer_sleep_ms((720 - shown) * 10);   /* sleeps: the CPU rests */
+    ui_boot_wait();
 
+    gfx_fill(0, sh - 2 * FONT_H, sw, FONT_H, C_BG);    /* (the safe-mode hint) */
     /* Fade the logo and tagline out. */
     for (int k = 240; k >= 0; k -= 24) {
         draw_logo(logo_top, logo_top, dim(C_LOGO, k));

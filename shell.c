@@ -166,7 +166,9 @@ static void cmd_shutdown(const char *args) {
 }
 
 static void cmd_reboot(const char *args) {
-    (void)args;
+    while (*args == ' ') args++;
+    if (strcmp(args, "safe") == 0) { security_request_safe(); kprint("The next start will be in safe mode.\n"); }
+    else if (*args) { kprint("usage: reboot   or   reboot safe\n"); return; }
     save_files();
     kprint("Rebooting...\n");
     __asm__ volatile ("cli");
@@ -314,11 +316,13 @@ static void cmd_exit(const char *args) {
 }
 
 void shell_reboot(void)    { cmd_reboot(""); }
+void shell_reboot_safe(void) { cmd_reboot("safe"); }
 void shell_power_off(void) { cmd_shutdown("now"); }
 
 static void cmd_about(const char *args) {
     (void)args;
     kprint("Crimson OS Edition 7: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
+    if (security_safe_mode()) { console_set_color(0x0C); kprint("Running in SAFE MODE.\n"); console_set_color(0x0F); }
     kprint("Booted by ");
     kprint(memmap_loader_name());
     kprint(".\n");
@@ -332,7 +336,9 @@ static void cmd_about(const char *args) {
     kprint("          of its own (GRUB works too). Programs are watched: protected\n");
     kprint("          places, terminals and big appetites need your OK, and any\n");
     kprint("          program can be sandboxed. The Monitor (built in) and the\n");
-    kprint("          watchdog keep an eye on what programs do ('monitor').\n");
+    kprint("          watchdog keep an eye on what programs do ('monitor'). Memory\n");
+    kprint("          is hardened (no-execute data, read-only code, SMEP/SMAP,\n");
+    kprint("          stack canaries, random placement), and there's a safe mode.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");
@@ -364,7 +370,7 @@ static const struct command commands[] = {
     { "color",  "color <1-f>: change text color",    cmd_color  },
     { "about",  "about this OS",                     cmd_about  },
     { "panic",  "trigger a crash to test the exception handler", cmd_panic },
-    { "reboot", "save files and restart the machine", cmd_reboot },
+    { "reboot", "save files and restart; reboot safe: restart in safe mode", cmd_reboot },
     { "shutdown", "shutdown now: save files and switch off", cmd_shutdown },
     { "Tuff?", "states whether the OS is tuff", cmd_teller},
     { "DATA COMMANDS", NULL, NULL,},
@@ -649,6 +655,7 @@ static void rerun_usage(void) {
 }
 
 static void cmd_rerun(const char *args) {
+    if (security_safe_mode()) { kprint("Safe mode: rerun is off (a preset could run anything).\n"); return; }
     char word[LINE_MAX];
     const char *rest = take_word(args, word, sizeof(word));
 
