@@ -72,35 +72,70 @@ const char *error_text(long e) {
 }
 
 /* ---------- Memory ----------
-   A simple allocator: blocks with a small header, reused first-fit when
-   freed, and more memory from MyOS (SYS_SBRK) when none fits. */
-struct block { long size; struct block *next; int free; int pad; };
-static struct block *blocks;
+   (Ed8 V8) Blocks come in sizes that double (16, 32, 64 ... 1 MB bytes):
+   a freed block goes on the list for its size, and the next request of
+   that size takes it straight back. New blocks are cut from 1 MB pieces
+   asked of MyOS (SYS_SBRK) a piece at a time. So malloc() and free() take
+   the same short time however many blocks a program has (the first
+   allocator searched them all, which made big web pages very slow).
+   Bigger blocks are asked of MyOS each, and kept for reuse when freed. */
+struct block { long size; struct block *next; };          /* 16 bytes, before each block */
+#define SMALL_CLASSES 17                                   /* 16 << 16 = 1 MB */
+static struct block *free_small[SMALL_CLASSES], *free_large;
+static char *piece;
+static long piece_left;
+
+static void *more(long n) {                               /* fresh memory from MyOS */
+    long got = syscall3(SYS_SBRK, n, 0, 0);
+    return got == -1 ? 0 : (void *)got;
+}
 
 void *malloc(long size) {
-    if (size <= 0) return 0;
-    size = (size + 15) & ~15L;
-    for (struct block *b = blocks; b; b = b->next) {
-        if (!b->free || b->size < size) continue;
-        if (b->size >= size + (long)sizeof(struct block) + 256) {   /* much bigger: split off the rest */
-            struct block *rest = (struct block *)((char *)(b + 1) + size);
-            rest->size = b->size - size - (long)sizeof(struct block);
-            rest->free = 1;
-            rest->next = b->next;
-            b->next = rest;
-            b->size = size;
+    if (size <= 0) size = 1;
+    if (size <= (16L << (SMALL_CLASSES - 1))) {
+        int c = 0;
+        long cs = 16;
+        while (cs < size) { cs <<= 1; c++; }
+        struct block *b = free_small[c];
+        if (b) { free_small[c] = b->next; return b + 1; }
+        long need = cs + (long)sizeof(struct block);
+        if (piece_left < need) {
+            long chunk = need > (1L << 20) ? need : (1L << 20);
+            char *m = more(chunk);
+            if (!m) return 0;
+            piece = m;
+            piece_left = chunk;
         }
-        b->free = 0;
+        b = (struct block *)piece;
+        piece += need;
+        piece_left -= need;
+        b->size = cs;
         return b + 1;
     }
-    long got = syscall3(SYS_SBRK, (long)sizeof(struct block) + size, 0, 0);
-    if (got == -1) return 0;
-    struct block *b = (struct block *)got;
-    b->size = size; b->free = 0; b->next = blocks; blocks = b;
+    size = (size + 4095) & ~4095L;
+    for (struct block **at = &free_large; *at; at = &(*at)->next) {
+        struct block *b = *at;
+        if (b->size >= size && b->size <= size * 2) { *at = b->next; return b + 1; }
+    }
+    struct block *b = more((long)sizeof(struct block) + size);
+    if (!b) return 0;
+    b->size = size;
     return b + 1;
 }
 
-void free(void *ptr) { if (ptr) ((struct block *)ptr - 1)->free = 1; }
+void free(void *ptr) {
+    if (!ptr) return;
+    struct block *b = (struct block *)ptr - 1;
+    if (b->size <= (16L << (SMALL_CLASSES - 1))) {
+        int c = 0;
+        while ((16L << c) < b->size) c++;
+        b->next = free_small[c];
+        free_small[c] = b;
+    } else {
+        b->next = free_large;
+        free_large = b;
+    }
+}
 long malloc_size(void *ptr) { return ptr ? ((struct block *)ptr - 1)->size : 0; }   /* (Ed8 V4: for realloc) */
 
 int  str_len(const char *s)    { int n = 0; while (s[n]) n++; return n; }

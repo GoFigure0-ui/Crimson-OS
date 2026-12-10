@@ -128,16 +128,32 @@ int web_resolve(const char *base, const char *href, char *out, int max) {
     return 1;
 }
 
-/* ---------- One connection, plain or encrypted ---------- */
-static int sock = -1;
+/* ---------- Connections, plain or encrypted ----------
+   (Ed8 V8) A connection is a struct of its own, so a page's pictures and
+   stylesheets can share a few kept-open ones (HTTP/1.1 "keep-alive")
+   instead of making a new encrypted connection for every one. */
+struct conn {
+    int sock, enc, open;
+    char host[256];
+    int port, https;
+    long last;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    char spare[16384];          /* what came in past the end of the last answer */
+    long spare_n;
+};
+
 int (*web_poll)(void);
 static int stopping;
 
+void (*web_cookie_out)(const struct web_url *u, int first_party, char *hdr, int max);
+void (*web_cookie_in)(const struct web_url *u, const char *value);
+
 /* Waits for data in short steps (up to 20 s), asking web_poll() in between
    whether to stop. -31 = nothing came; -1000 = stopped. */
-static long recv_some(void *buf, long len) {
+static long recv_some(struct conn *c, void *buf, long len) {
     for (long waited = 0; ; waited += 100) {
-        long n = net_recv(sock, buf, len, 100);
+        long n = net_recv(c->sock, buf, len, 100);
         if (n != -31) return n;
         if (web_poll && web_poll()) { stopping = 1; return -1000; }
         if (waited >= 20000) return -31;
@@ -145,20 +161,17 @@ static long recv_some(void *buf, long len) {
 }
 
 static int bio_send(void *ctx, const unsigned char *buf, size_t len) {
-    (void)ctx;
-    long n = net_send(sock, buf, (long)len);
+    struct conn *c = ctx;
+    long n = net_send(c->sock, buf, (long)len);
     return n < 0 ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : (int)n;
 }
 static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
-    (void)ctx;
-    long n = recv_some(buf, (long)len);
+    long n = recv_some(ctx, buf, (long)len);
     if (n == -31) return MBEDTLS_ERR_SSL_TIMEOUT;
     if (n < 0) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return (int)n;                                  /* 0: the other side closed */
 }
 
-static mbedtls_ssl_context ssl;
-static mbedtls_ssl_config conf;
 static mbedtls_ctr_drbg_context drbg;
 static mbedtls_entropy_context entropy;
 static mbedtls_x509_crt roots;
@@ -188,30 +201,44 @@ static int tls_setup(struct web_page *pg) {
     return 0;
 }
 
+static void close_conn(struct conn *c) {
+    if (!c->open) return;
+    if (c->enc) { mbedtls_ssl_close_notify(&c->ssl); mbedtls_ssl_free(&c->ssl); mbedtls_ssl_config_free(&c->conf); }
+    net_close(c->sock);
+    c->open = 0;
+    c->spare_n = 0;
+}
+
 /* Opens the connection (and the encryption, for https). 0 = ready. */
-static int open_conn(const struct web_url *u, int *encrypted, struct web_page *pg) {
-    *encrypted = 0;
-    sock = net_connect(u->host, u->port);
-    if (sock < 0) { snprintf(pg->error, sizeof pg->error, "Couldn't connect to %s: %s.", u->host, error_text(sock)); return -1; }
+static int open_conn(struct conn *c, const struct web_url *u, struct web_page *pg) {
+    c->enc = 0;
+    c->open = 0;
+    c->spare_n = 0;
+    snprintf(c->host, sizeof c->host, "%s", u->host);
+    c->port = u->port;
+    c->https = u->https;
+    c->sock = net_connect(u->host, u->port);
+    if (c->sock < 0) { snprintf(pg->error, sizeof pg->error, "Couldn't connect to %s: %s.", u->host, error_text(c->sock)); return -1; }
+    c->open = 1;
     if (!u->https) return 0;
-    if (tls_setup(pg)) { net_close(sock); return -1; }
-    mbedtls_ssl_init(&ssl);
-    mbedtls_ssl_config_init(&conf);
-    int r = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
-    if (r) { tls_error(pg, "Encryption settings", r); net_close(sock); return -1; }
-    mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);   /* no proof, no page */
-    mbedtls_ssl_conf_ca_chain(&conf, &roots, NULL);
-    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
-    if ((r = mbedtls_ssl_setup(&ssl, &conf)) || (r = mbedtls_ssl_set_hostname(&ssl, u->host))) {
+    if (tls_setup(pg)) { net_close(c->sock); c->open = 0; return -1; }
+    mbedtls_ssl_init(&c->ssl);
+    mbedtls_ssl_config_init(&c->conf);
+    int r = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+    if (r) { tls_error(pg, "Encryption settings", r); net_close(c->sock); c->open = 0; return -1; }
+    mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_REQUIRED);   /* no proof, no page */
+    mbedtls_ssl_conf_ca_chain(&c->conf, &roots, NULL);
+    mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &drbg);
+    if ((r = mbedtls_ssl_setup(&c->ssl, &c->conf)) || (r = mbedtls_ssl_set_hostname(&c->ssl, u->host))) {
         tls_error(pg, "Encryption set-up", r);
-        mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
-        net_close(sock);
+        mbedtls_ssl_free(&c->ssl); mbedtls_ssl_config_free(&c->conf);
+        net_close(c->sock); c->open = 0;
         return -1;
     }
-    mbedtls_ssl_set_bio(&ssl, NULL, bio_send, bio_recv, NULL);
-    while ((r = mbedtls_ssl_handshake(&ssl)) != 0) {
+    mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
+    while ((r = mbedtls_ssl_handshake(&c->ssl)) != 0) {
         if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
-        uint32_t flags = mbedtls_ssl_get_verify_result(&ssl);
+        uint32_t flags = mbedtls_ssl_get_verify_result(&c->ssl);
         if (flags && flags != (uint32_t)-1) {
             char why[512];
             mbedtls_x509_crt_verify_info(why, sizeof why, "    ", flags);
@@ -219,98 +246,59 @@ static int open_conn(const struct web_url *u, int *encrypted, struct web_page *p
                      "(This is what a fake or broken site looks like, so Crimson OS won't show it.)", u->host, why);
             pg->refused = 1;
         } else tls_error(pg, "The secure connection failed", r);
-        mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf);
-        net_close(sock);
+        mbedtls_ssl_free(&c->ssl); mbedtls_ssl_config_free(&c->conf);
+        net_close(c->sock); c->open = 0;
         return -1;
     }
-    *encrypted = 1;
+    c->enc = 1;
     /* Who we're talking to, and how. */
-    const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&ssl);
+    const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&c->ssl);
     char subject[160] = "?", issuer[160] = "?";
     if (peer) {
         mbedtls_x509_dn_gets(subject, sizeof subject, &peer->subject);
         mbedtls_x509_dn_gets(issuer, sizeof issuer, &peer->issuer);
     }
     snprintf(pg->secure, sizeof pg->secure, "%s, %s\n  certificate for %s\n  issued by %s",
-             mbedtls_ssl_get_version(&ssl), mbedtls_ssl_get_ciphersuite(&ssl), subject, issuer);
+             mbedtls_ssl_get_version(&c->ssl), mbedtls_ssl_get_ciphersuite(&c->ssl), subject, issuer);
     return 0;
 }
 
-static long conn_write(int enc, const char *buf, long len) {
+static long conn_write(struct conn *c, const char *buf, long len) {
     long done = 0;
     while (done < len) {
-        int r = enc ? mbedtls_ssl_write(&ssl, (const unsigned char *)buf + done, (size_t)(len - done))
-                    : (int)net_send(sock, buf + done, len - done);
-        if (enc && (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)) continue;
+        int r = c->enc ? mbedtls_ssl_write(&c->ssl, (const unsigned char *)buf + done, (size_t)(len - done))
+                       : (int)net_send(c->sock, buf + done, len - done);
+        if (c->enc && (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)) continue;
         if (r <= 0) return -1;
         done += r;
     }
     return done;
 }
 
-static long conn_read(int enc, char *buf, long max) {
+static long conn_read(struct conn *c, char *buf, long max) {
+    if (c->spare_n) {                                 /* left over from before */
+        long n = c->spare_n < max ? c->spare_n : max;
+        memcpy(buf, c->spare, (size_t)n);
+        memmove(c->spare, c->spare + n, (size_t)(c->spare_n - n));
+        c->spare_n -= n;
+        return n;
+    }
     if (max > 65536) max = 65536;                   /* (the kernel takes up to 1 MB at a time) */
     for (;;) {
-        int r = enc ? mbedtls_ssl_read(&ssl, (unsigned char *)buf, (size_t)max) : (int)recv_some(buf, max);
-        if (enc && (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)) continue;
-        if (enc && r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
-        if (enc && r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+        int r = c->enc ? mbedtls_ssl_read(&c->ssl, (unsigned char *)buf, (size_t)max) : (int)recv_some(c, buf, max);
+        if (c->enc && (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)) continue;
+        if (c->enc && r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
+        if (c->enc && r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
         return r;
     }
 }
 
-static void close_conn(int enc) {
-    if (enc) { mbedtls_ssl_close_notify(&ssl); mbedtls_ssl_free(&ssl); mbedtls_ssl_config_free(&conf); }
-    net_close(sock);
-    sock = -1;
-}
-
-/* ---------- Pages ---------- */
+/* ---------- Headers ---------- */
 static void say(void (*note)(const char *), const char *fmt, const char *a) {
     if (!note) return;
     char m[1200];
     snprintf(m, sizeof m, fmt, a);
     note(m);
-}
-
-static long get_once(const struct web_url *u, const char *post, struct web_page *pg, void (*note)(const char *)) {
-    int enc;
-    say(note, u->https ? "Connecting securely to %s...  (Esc stops)" : "Connecting to %s...  (Esc stops)", u->host);
-    if (web_poll && web_poll()) { stopping = 1; return -1; }
-    if (open_conn(u, &enc, pg)) return -1;
-    char req[1800];
-    int plen = post ? (int)strlen(post) : 0;
-    int n = snprintf(req, sizeof req, "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: CrimsonOS/8 (Browser)\r\n"
-                     "Accept: text/html, text/plain, */*\r\nAccept-Language: en\r\nConnection: close\r\n",
-                     post ? "POST" : "GET", u->path, u->host);
-    if (post) n += snprintf(req + n, sizeof req - (size_t)n, "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n", plen);
-    n += snprintf(req + n, sizeof req - (size_t)n, "\r\n");
-    if (conn_write(enc, req, n) < 0 || (plen && conn_write(enc, post, plen) < 0)) {
-        snprintf(pg->error, sizeof pg->error, "Couldn't send the request."); close_conn(enc); return -1;
-    }
-    say(note, "Waiting for %s...  (Esc stops)", u->host);
-    long total = 0, told = 0, told_at = uptime_ms();
-    for (;;) {
-        if (total >= WEB_PAGE_MAX - 1) break;                       /* only the first 4 MB is kept */
-        if (web_poll && web_poll()) { stopping = 1; close_conn(enc); return -1; }
-        if (note && total - told >= 32768 && uptime_ms() - told_at >= 300) {
-            char m[300];
-            snprintf(m, sizeof m, "Getting %s: %ld KB so far...  (Esc stops)", u->host, total / 1024);
-            note(m);
-            told = total; told_at = uptime_ms();
-        }
-        long r = conn_read(enc, pg->data + total, WEB_PAGE_MAX - 1 - total);
-        if (r == 0) break;
-        if (r < 0) {
-            if (stopping) { close_conn(enc); return -1; }
-            if (!total) { snprintf(pg->error, sizeof pg->error, "No answer came from %s.", u->host); close_conn(enc); return -1; }
-            break;
-        }
-        total += r;
-    }
-    close_conn(enc);
-    pg->data[total] = 0;
-    return total;
 }
 
 static int header(const char *h, const char *end, const char *name, char *out, int max) {
@@ -331,6 +319,36 @@ static int header(const char *h, const char *end, const char *name, char *out, i
     return 0;
 }
 
+/* Every Set-Cookie: line, to whoever keeps cookies. */
+static void take_cookies(const struct web_url *u, const char *h, const char *end) {
+    if (!web_cookie_in) return;
+    for (const char *p = h; p < end; ) {
+        const char *e = p;
+        while (e < end && *e != '\n') e++;
+        if (e - p > 11 && starts_ci(p, "set-cookie:")) {
+            char v[2048];
+            const char *s = p + 11;
+            while (s < e && *s == ' ') s++;
+            int n = 0;
+            while (s < e && *s != '\r' && n < (int)sizeof v - 1) v[n++] = *s++;
+            v[n] = 0;
+            web_cookie_in(u, v);
+        }
+        p = e + 1;
+    }
+}
+
+static int request(char *req, int max, const struct web_url *u, const char *post, int keep, int first_party, const char *accept) {
+    char cookie[4096] = "";
+    if (web_cookie_out) web_cookie_out(u, first_party, cookie, sizeof cookie);
+    int n = snprintf(req, (size_t)max, "%s %s HTTP/1.%d\r\nHost: %s\r\nUser-Agent: CrimsonOS/8 (Browser)\r\n"
+                     "Accept: %s\r\nAccept-Language: en\r\nConnection: %s\r\n%s",
+                     post ? "POST" : "GET", u->path, keep ? 1 : 0, u->host, accept, keep ? "keep-alive" : "close", cookie);
+    if (post) n += snprintf(req + n, (size_t)(max - n), "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n", (int)strlen(post));
+    n += snprintf(req + n, (size_t)(max - n), "\r\n");
+    return n;
+}
+
 /* "Transfer-Encoding: chunked": the pieces joined up, in place. */
 static long unchunk(char *b, long len) {
     long in = 0, out = 0;
@@ -347,6 +365,45 @@ static long unchunk(char *b, long len) {
     }
     b[out] = 0;
     return out;
+}
+
+/* ---------- Pages (one connection each, closed after) ---------- */
+static struct conn main_conn;
+
+static long get_once(const struct web_url *u, const char *post, struct web_page *pg, void (*note)(const char *)) {
+    struct conn *c = &main_conn;
+    say(note, u->https ? "Connecting securely to %s...  (Esc stops)" : "Connecting to %s...  (Esc stops)", u->host);
+    if (web_poll && web_poll()) { stopping = 1; return -1; }
+    if (open_conn(c, u, pg)) return -1;
+    static char req[8192];
+    int n = request(req, sizeof req, u, post, 0, 1, "text/html, text/plain, */*");
+    int plen = post ? (int)strlen(post) : 0;
+    if (conn_write(c, req, n) < 0 || (plen && conn_write(c, post, plen) < 0)) {
+        snprintf(pg->error, sizeof pg->error, "Couldn't send the request."); close_conn(c); return -1;
+    }
+    say(note, "Waiting for %s...  (Esc stops)", u->host);
+    long total = 0, told = 0, told_at = uptime_ms();
+    for (;;) {
+        if (total >= WEB_PAGE_MAX - 1) break;                       /* only the first 4 MB is kept */
+        if (web_poll && web_poll()) { stopping = 1; close_conn(c); return -1; }
+        if (note && total - told >= 32768 && uptime_ms() - told_at >= 300) {
+            char m[300];
+            snprintf(m, sizeof m, "Getting %s: %ld KB so far...  (Esc stops)", u->host, total / 1024);
+            note(m);
+            told = total; told_at = uptime_ms();
+        }
+        long r = conn_read(c, pg->data + total, WEB_PAGE_MAX - 1 - total);
+        if (r == 0) break;
+        if (r < 0) {
+            if (stopping) { close_conn(c); return -1; }
+            if (!total) { snprintf(pg->error, sizeof pg->error, "No answer came from %s.", u->host); close_conn(c); return -1; }
+            break;
+        }
+        total += r;
+    }
+    close_conn(c);
+    pg->data[total] = 0;
+    return total;
 }
 
 int web_get(const char *address, struct web_page *pg, void (*note)(const char *)) { return web_send(address, 0, pg, note); }
@@ -375,6 +432,7 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
         const char *sp = strchr(pg->data, ' ');
         pg->status = sp ? atoi(sp + 1) : 0;
         header(pg->data, hdr_end, "Content-Type", pg->type, sizeof pg->type);
+        take_cookies(&u, pg->data, hdr_end);
         char loc[1100] = "", next[1100];
         if (pg->status >= 300 && pg->status < 400 && header(pg->data, hdr_end, "Location", loc, sizeof loc)) {
             if (hop == 5) break;
@@ -395,5 +453,137 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
         return 0;
     }
     snprintf(pg->error, sizeof pg->error, "The page kept moving; gave up.");
+    return -1;
+}
+
+/* ---------- A page's pictures and stylesheets (kept-open connections) ---------- */
+#define POOL 4
+static struct conn pool[POOL];
+
+static struct conn *pool_conn(const struct web_url *u, struct web_page *pg, int *reused) {
+    struct conn *free_one = 0, *oldest = 0;
+    for (int i = 0; i < POOL; i++) {
+        struct conn *c = &pool[i];
+        if (c->open && c->https == u->https && c->port == u->port && !strcmp(c->host, u->host)) { *reused = 1; c->last = uptime_ms(); return c; }
+        if (!c->open && !free_one) free_one = c;
+        if (c->open && (!oldest || c->last < oldest->last)) oldest = c;
+    }
+    struct conn *c = free_one ? free_one : oldest;
+    close_conn(c);
+    *reused = 0;
+    if (open_conn(c, u, pg)) return 0;
+    c->last = uptime_ms();
+    return c;
+}
+
+void web_close_all(void) { for (int i = 0; i < POOL; i++) close_conn(&pool[i]); }
+
+/* Reads one HTTP/1.1 answer from c: headers, then exactly its body. -1 = failed. */
+static long read_answer(struct conn *c, struct web_page *pg, long max, int *keep) {
+    long total = 0, header_end = -1, want = -1;
+    int chunked = 0;
+    *keep = 1;
+    for (;;) {
+        if (header_end < 0) {
+            char *e = total ? strstr(pg->data, "\r\n\r\n") : 0;
+            if (e) {
+                header_end = e - pg->data + 4;
+                char v[64];
+                if (header(pg->data, e, "Content-Length", v, sizeof v)) {
+                    long cl = strtol(v, 0, 10);
+                    if (cl < 0 || cl > max) { *keep = 0; cl = max; }      /* (nonsense, or too big: read what fits, then close) */
+                    want = header_end + cl;
+                }
+                if (header(pg->data, e, "Transfer-Encoding", v, sizeof v) && starts_ci(v, "chunked")) chunked = 1;
+                if (header(pg->data, e, "Connection", v, sizeof v) && starts_ci(v, "close")) *keep = 0;
+                const char *sp = strchr(pg->data, ' ');
+                int st = sp ? atoi(sp + 1) : 0;
+                if (st == 204 || st == 304 || (st >= 100 && st < 200)) want = header_end;
+                if (want < 0 && !chunked) *keep = 0;           /* ends when they close */
+            }
+        }
+        if (header_end >= 0 && want >= 0 && total >= want) break;
+        if (header_end >= 0 && chunked && total >= 5 && !memcmp(pg->data + total - 5, "0\r\n\r\n", 5)) { *keep = 0; break; }   /* (not reused: the guess could be wrong) */
+        if (total >= max - 1) { *keep = 0; break; }
+        if (web_poll && web_poll()) { stopping = 1; close_conn(c); return -1; }
+        long room = max - 1 - total;
+        long ask = want >= 0 && want - total < room ? want - total : room;
+        if (ask <= 0) { *keep = 0; break; }
+        long r = conn_read(c, pg->data + total, ask);
+        if (r == 0) { *keep = 0; break; }
+        if (r < 0) { if (total && header_end >= 0 && want < 0 && !chunked) { *keep = 0; break; } return -1; }
+        total += r;
+        pg->data[total] = 0;
+    }
+    if (want >= 0 && total > want) {                             /* (more than this answer: keep it for the next) */
+        long extra = total - want;
+        if (extra <= (long)sizeof c->spare) { memcpy(c->spare, pg->data + want, (size_t)extra); c->spare_n = extra; }
+        else *keep = 0;
+        total = want;
+    }
+    pg->data[total] = 0;
+    return header_end < 0 ? -1 : total;
+}
+
+int web_resource(const char *address, const char *page_url, struct web_page *pg, const char *accept, long max) {
+    pg->error[0] = pg->type[0] = 0;
+    pg->status = 0; pg->body = 0; pg->body_len = pg->len = 0; pg->stopped = 0;
+    stopping = 0;
+    if (max > WEB_PAGE_MAX) max = WEB_PAGE_MAX;
+    if (!pg->data && !(pg->data = malloc(WEB_PAGE_MAX))) { snprintf(pg->error, sizeof pg->error, "Not enough memory."); return -1; }
+    struct web_url u, page;
+    if (!web_parse_url(address, &u)) { snprintf(pg->error, sizeof pg->error, "Not an address."); return -1; }
+    int first_party = 0;
+    if (page_url && web_parse_url(page_url, &page)) {              /* the same site (or a part of it)? */
+        size_t a = strlen(u.host), b = strlen(page.host);
+        const char *dot = strchr(page.host, '.');
+        const char *site = dot && strchr(dot + 1, '.') ? dot + 1 : page.host;   /* www.cnn.com -> cnn.com */
+        size_t sl = strlen(site);
+        first_party = !strcmp(u.host, page.host) || (a >= sl && !strcmp(u.host + a - sl, site) && (a == sl || u.host[a - sl - 1] == '.'));
+        (void)b;
+    }
+    for (int hop = 0; hop < 4; hop++) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            int reused;
+            struct conn *c = pool_conn(&u, pg, &reused);
+            if (!c) return -1;
+            static char req[8192];
+            int n = request(req, sizeof req, &u, 0, 1, first_party, accept);
+            int keep;
+            long len = -1;
+            if (conn_write(c, req, n) >= 0) len = read_answer(c, pg, max, &keep);
+            if (len < 0) {
+                close_conn(c);
+                if (stopping) { pg->stopped = 1; snprintf(pg->error, sizeof pg->error, "Stopped."); return -1; }
+                if (reused) continue;                              /* an old connection the site had closed: once more */
+                snprintf(pg->error, sizeof pg->error, "No answer.");
+                return -1;
+            }
+            if (!keep) close_conn(c);
+            pg->len = len;
+            char *body = strstr(pg->data, "\r\n\r\n");
+            if (!body) return -1;
+            char *hdr_end = body;
+            body += 4;
+            const char *sp = strchr(pg->data, ' ');
+            pg->status = sp ? atoi(sp + 1) : 0;
+            header(pg->data, hdr_end, "Content-Type", pg->type, sizeof pg->type);
+            if (first_party) take_cookies(&u, pg->data, hdr_end);
+            pg->body = body;
+            pg->body_len = len - (body - pg->data);
+            char te[40] = "";
+            if (header(pg->data, hdr_end, "Transfer-Encoding", te, sizeof te) && starts_ci(te, "chunked"))
+                pg->body_len = unchunk(pg->body, pg->body_len);
+            char loc[1100];
+            if (pg->status >= 300 && pg->status < 400 && header(pg->data, hdr_end, "Location", loc, sizeof loc)) {
+                char cur[1100], next[1100];
+                web_url_text(&u, cur, sizeof cur);
+                if (!web_resolve(cur, loc, next, sizeof next) || !web_parse_url(next, &u)) return -1;
+                break;                                             /* the next hop */
+            }
+            web_url_text(&u, pg->url, sizeof pg->url);
+            return pg->status >= 200 && pg->status < 300 ? 0 : -1;
+        }
+    }
     return -1;
 }

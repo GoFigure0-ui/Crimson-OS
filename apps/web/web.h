@@ -37,6 +37,19 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
 /* (Ed8 V6) Called often while waiting for a page; return 1 to stop loading. */
 extern int (*web_poll)(void);
 
+/* (Ed8 V8) A page's pictures and stylesheets: fetched over a few connections
+   kept open between them (HTTP/1.1), with what the page_url's site sends as
+   cookies (only to the same site). accept: e.g. "image/png,image/jpeg,image/gif".
+   0 = got it (status 2xx); max = the most bytes kept. */
+int  web_resource(const char *address, const char *page_url, struct web_page *pg, const char *accept, long max);
+void web_close_all(void);
+
+/* (Ed8 V8) Cookies: web.c asks for the Cookie: header to send (fill hdr with
+   "Cookie: ...\r\n", or leave it empty), and hands over each Set-Cookie:
+   that comes back. first_party = the page's own site. Unset = no cookies. */
+extern void (*web_cookie_out)(const struct web_url *u, int first_party, char *hdr, int max);
+extern void (*web_cookie_in)(const struct web_url *u, const char *value);
+
 /* ---------- Reading HTML (html.c) ----------
    The page as text: one byte per character (code page 437), '\n' ends a
    line, WEB_RULE alone on a line is a horizontal line. For every character,
@@ -81,5 +94,15 @@ long web_wrap(const struct web_doc *d, int cols, struct web_line **lines);
 
 /* A character (Unicode) in code page 437, or 0 if there isn't one. */
 unsigned char web_cp437(unsigned cp);
+
+/* (Ed8 V8) Characters, for the page tree: the next character of a page as
+   Unicode (UTF-8, or else Windows' Western European); an &entity; at s (0 if
+   it isn't one; *ps moves past it); and how a character is written in code
+   page 437 ("" = not at all; one[] is used for single characters). */
+unsigned web_next_char(const unsigned char **ps, const unsigned char *end);
+unsigned web_entity(const char **ps, const char *end);
+const char *web_spell(unsigned cp, char one[2]);
+/* (Ed8 V8) class="..." plus id="..." (space-separated) that plainly mean an advert. */
+int web_looks_like_ad(const char *classid);
 
 #endif

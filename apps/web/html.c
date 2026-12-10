@@ -51,6 +51,7 @@ static const unsigned short win1252[32] = {
 static const char *spell(unsigned cp, char *one) {
     unsigned char b = web_cp437(cp);
     one[1] = 0;
+    if (cp == 0xA0) { one[0] = (char)0xFF; return one; }       /* (Ed8 V8) &nbsp;: a blank that doesn't break */
     if (b) { one[0] = (char)b; return one; }
     if ((cp >= 0x300 && cp < 0x370) || (cp >= 0x200B && cp <= 0x200F) || cp == 0x00AD || cp == 0x2060 ||
         cp == 0xFEFF || (cp >= 0xFE00 && cp <= 0xFE0F) || cp >= 0x1F000 || (cp >= 0x80 && cp < 0xA0)) return "";
@@ -762,3 +763,9 @@ long web_wrap(const struct web_doc *d, int cols, struct web_line **lines) {
     *lines = l;
     return n;
 }
+
+/* (Ed8 V8) The character helpers, for the page tree (dom.c). */
+unsigned web_next_char(const unsigned char **ps, const unsigned char *end) { return next_char(ps, end); }
+unsigned web_entity(const char **ps, const char *end) { return entity(ps, end); }
+const char *web_spell(unsigned cp, char one[2]) { return spell(cp, one); }
+int web_looks_like_ad(const char *classid) { return looks_like_ad(classid); }

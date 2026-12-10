@@ -1,8 +1,10 @@
 # Code and data from outside Crimson OS
 
 Everything else in Crimson OS was written for it. These pieces weren't.
-They were added in Edition 8 V4 for HTTPS, because good encryption needs
-years of outside review that home-made code can't have.
+Mbed TLS and the certificates were added in Edition 8 V4 for HTTPS,
+because good encryption needs years of outside review that home-made code
+can't have. stb_image was added in Edition 8 V8 for JPEG pictures (PNG
+and GIF are decoded by Crimson OS's own code).
 
 ## mbedtls/ — Mbed TLS 3.6.8 (LTS)
 
@@ -27,5 +29,18 @@ years of outside review that home-made code can't have.
 - It's built into the `fetch` program. Crimson OS's program signing then
   covers it too, so the list can't be changed without being noticed.
 
-To update either one: download the new version, check its published
+## stb/stb_image.h — stb_image v2.34
+
+- From: https://github.com/nothings/stb (`stb_image.h` from the `master`
+  branch, downloaded 9 December 2026; the project publishes no checksums).
+- SHA-256 of the file: `dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020`
+- Licence: public domain (Unlicense) *or* MIT, the author's choice of
+  either; see the end of the file.
+- Used only for JPEG, in the Browser (`apps/web/image.c`), unchanged.
+- Its author warns that it isn't hardened against deliberately malicious
+  files. Crimson OS limits the size of pictures it will decode, and keeps
+  JPEG behind one function so it can later be swapped for a hardened
+  decoder (the author suggests Google's Wuffs).
+
+To update any of them: download the new version, check its published
 checksum, replace the files here, and update this page.

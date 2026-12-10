@@ -1,0 +1,232 @@
+/* paint.c — drawing a laid-out page (Edition 8 V8); see paint.h. */
+#include <string.h>
+#include <stdlib.h>
+#include "web.h"
+#include "dom.h"
+#include "css.h"
+#include "image.h"
+#include "layout.h"
+#include "paint.h"
+
+static struct paint_target *T;
+static const struct paint_view *V;
+
+static void fill(int x, int y, int w, int h, unsigned c) {
+    int x0 = x < V->x ? V->x : x, y0 = y < V->y ? V->y : y;
+    int x1 = x + w > V->x + V->w ? V->x + V->w : x + w, y1 = y + h > V->y + V->h ? V->y + V->h : y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > T->width) x1 = T->width;
+    if (y1 > T->height) y1 = T->height;
+    for (int yy = y0; yy < y1; yy++) {
+        unsigned *row = T->pixels + (long)yy * T->width;
+        for (int xx = x0; xx < x1; xx++) row[xx] = c;
+    }
+}
+
+static void dot(int x, int y, unsigned c) {
+    if (x < V->x || y < V->y || x >= V->x + V->w || y >= V->y + V->h || x < 0 || y < 0 || x >= T->width || y >= T->height) return;
+    T->pixels[(long)y * T->width + x] = c;
+}
+
+static void frame(int x, int y, int w, int h, unsigned c) {
+    fill(x, y, w, 1, c); fill(x, y + h - 1, w, 1, c); fill(x, y, 1, h, c); fill(x + w - 1, y, 1, h, c);
+}
+
+static void glyph(int x, int y, unsigned char ch, unsigned c, int s, int flags) {
+    const unsigned char *g = V->font + ch * 16;
+    for (int r = 0; r < 16; r++) {
+        unsigned bits = g[r];
+        if (flags & LF_BOLD) bits |= bits >> 1;
+        if (!bits) continue;
+        int slant = (flags & LF_ITALIC) ? (15 - r) / 5 : 0;
+        for (int i = 0; i < 9; i++) {                     /* (bold spills one pixel to the right) */
+            int on = i < 8 ? (int)((bits >> (7 - i)) & 1) : ((flags & LF_BOLD) && (g[r] & 1));
+            if (!on) continue;
+            if (s == 1) dot(x + i + slant, y + r, c);
+            else fill(x + (i + slant) * s, y + r * s, s, s, c);
+        }
+    }
+}
+
+static void text(int x, int y, const unsigned char *s, int len, unsigned c, int scale, int flags) {
+    int w = 8 * scale;
+    for (int i = 0; i < len; i++) if (s[i] != ' ') glyph(x + i * w, y + scale, s[i], c, scale, flags);
+    if (flags & LF_UNDERLINE) fill(x, y + 16 * scale, len * w, scale, c);
+    if (flags & LF_STRIKE) fill(x, y + 9 * scale, len * w, scale, c);
+}
+
+static unsigned blend(unsigned under, unsigned over) {
+    unsigned a = over >> 24;
+    if (a == 255) return over & 0xFFFFFF;
+    if (a == 0) return under;
+    unsigned r = ((over >> 16 & 255) * a + (under >> 16 & 255) * (255 - a)) / 255;
+    unsigned g = ((over >> 8 & 255) * a + (under >> 8 & 255) * (255 - a)) / 255;
+    unsigned b = ((over & 255) * a + (under & 255) * (255 - a)) / 255;
+    return r << 16 | g << 8 | b;
+}
+
+/* A picture, scaled to w x h (an average of the pixels it covers, when shrinking a lot). */
+static void picture(const struct web_image *im, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    int y0 = y < V->y ? V->y : y, y1 = y + h > V->y + V->h ? V->y + V->h : y + h;
+    int x0 = x < V->x ? V->x : x, x1 = x + w > V->x + V->w ? V->x + V->w : x + w;
+    if (y0 < 0) y0 = 0;
+    if (x0 < 0) x0 = 0;
+    if (y1 > T->height) y1 = T->height;
+    if (x1 > T->width) x1 = T->width;
+    int fx = im->width / w, fy = im->height / h;
+    int sx2 = fx >= 2 ? 2 : 1, sy2 = fy >= 2 ? 2 : 1;
+    for (int yy = y0; yy < y1; yy++) {
+        long sy = (long)(yy - y) * im->height / h;
+        unsigned *row = T->pixels + (long)yy * T->width;
+        for (int xx = x0; xx < x1; xx++) {
+            long sx = (long)(xx - x) * im->width / w;
+            unsigned p;
+            if (sx2 * sy2 == 1) p = im->pixels[sy * im->width + sx];
+            else {
+                unsigned a = 0, r = 0, g = 0, b = 0, n = 0;
+                for (int dy = 0; dy < sy2; dy++)
+                    for (int dx = 0; dx < sx2; dx++) {
+                        long px = sx + dx * fx / 2, py = sy + dy * fy / 2;
+                        if (px >= im->width) px = im->width - 1;
+                        if (py >= im->height) py = im->height - 1;
+                        unsigned q = im->pixels[py * im->width + px];
+                        a += q >> 24; r += q >> 16 & 255; g += q >> 8 & 255; b += q & 255; n++;
+                    }
+                p = (a / n) << 24 | (r / n) << 16 | (g / n) << 8 | (b / n);
+            }
+            row[xx] = blend(row[xx], p);
+        }
+    }
+}
+
+static int is_type(struct dom_node *n, const char *t) { const char *ty = dom_attr(n, "type"); return ty && !strcmp(ty, t); }
+
+static void control(const struct layout_item *it, int x, int y) {
+    struct dom_node *n = it->node;
+    int dark = V->dark, w = it->w, h = it->h;
+    unsigned bg = dark ? 0x101010 : 0xFFFFFF, fg = dark ? 0xE0E0E0 : 0x000000, line = dark ? 0x666666 : 0x767676;
+    unsigned char buf[240];
+    int focused = V->focus == n, chosen = V->chosen == n;
+    if (!strcmp(n->tag, "input") && (is_type(n, "checkbox") || is_type(n, "radio"))) {
+        fill(x, y, w, h, bg);
+        frame(x, y, w, h, chosen ? 0xFF5577 : line);
+        int on = n->checked >= 0 ? n->checked : dom_attr(n, "checked") != 0;
+        if (on) fill(x + 4, y + 4, w - 8, h - 8, dark ? 0xFF5577 : 0x0060DF);
+        return;
+    }
+    int button = !strcmp(n->tag, "button") || (!strcmp(n->tag, "input") && (is_type(n, "submit") || is_type(n, "button") || is_type(n, "reset") || is_type(n, "image")));
+    if (button) {
+        int hot = V->hover == n || chosen;
+        fill(x, y, w, h, hot ? (dark ? 0xC2C3C7 : 0xD0D0D7) : (dark ? 0x333333 : 0xE9E9ED));
+        frame(x, y, w, h, line);
+        const char *l = dom_attr(n, "value");
+        char tmp[80];
+        if (!strcmp(n->tag, "button")) {
+            char *t = dom_text_content(n);
+            int k = 0;
+            if (t) { for (char *c = t; *c && k < 79; c++) tmp[k++] = (*c == '\n' || *c == '\t' || *c == '\r') ? ' ' : *c; free(t); }
+            while (k && tmp[k - 1] == ' ') k--;
+            int st = 0;
+            while (st < k && tmp[st] == ' ') st++;
+            tmp[k] = 0;
+            l = tmp + st;
+        }
+        if (!l || !*l) l = is_type(n, "reset") ? "Reset" : !strcmp(n->tag, "button") ? "Button" : "Submit";
+        int len = 0;
+        const unsigned char *p = (const unsigned char *)l, *e = p + strlen(l);
+        while (p < e && len < 70) { char one[2]; const char *s = web_spell(web_next_char(&p, e), one); while (*s && len < 70) buf[len++] = (unsigned char)*s++; }
+        int s = h >= 40 ? 2 : 1;
+        text(x + (w - len * 8 * s) / 2, y + (h - 18 * s) / 2, buf, len, hot && dark ? 0x000000 : fg, s, 0);
+        return;
+    }
+    fill(x, y, w, h, bg);
+    frame(x, y, w, h, focused ? (dark ? 0xFFFFFF : 0x0060DF) : chosen ? 0xFF5577 : line);
+    const char *val;
+    char opt[160];
+    if (!strcmp(n->tag, "select")) {
+        struct dom_node *pick = 0, *firsto = 0;
+        for (struct dom_node *o = n->first; o; o = o->next) {
+            if (o->type != DOM_ELEMENT || strcmp(o->tag, "option")) continue;
+            if (!firsto) firsto = o;
+            if ((o->checked > 0) || (o->checked < 0 && dom_attr(o, "selected"))) pick = o;
+        }
+        if (!pick) pick = firsto;
+        opt[0] = 0;
+        if (pick) { char *t = dom_text_content(pick); if (t) { int k = 0; for (char *c = t; *c && k < 159; c++) opt[k++] = *c == '\n' ? ' ' : *c; opt[k] = 0; free(t); } }
+        val = opt;
+        unsigned char arrow = 0x1F;
+        text(x + w - 14, y + (h - 18) / 2, &arrow, 1, fg, 1, 0);
+    } else if (!strcmp(n->tag, "textarea")) {
+        val = n->value ? n->value : "";
+        if (!n->value && n->first && n->first->type == DOM_TEXT) val = n->first->text;
+    } else val = n->value ? n->value : (dom_attr(n, "value") ? dom_attr(n, "value") : "");
+    int len = 0, hint = 0;
+    const char *show = val;
+    if (!*val && !focused && dom_attr(n, "placeholder")) { show = dom_attr(n, "placeholder"); hint = 1; }
+    const unsigned char *p = (const unsigned char *)show, *e = p + strlen(show);
+    while (p < e && len < 230) {
+        char one[2];
+        const char *s = web_spell(web_next_char(&p, e), one);
+        while (*s && len < 230) buf[len++] = is_type(n, "password") && !hint ? '*' : (unsigned char)*s, s++;
+    }
+    int room = (w - 8) / 8;
+    if (room < 1) room = 1;
+    int from = len > room - 1 && focused ? len - room + 1 : 0;
+    int shown = len - from > room ? room : len - from;
+    text(x + 4, y + (h > 30 ? 2 : (h - 18) / 2), buf + from, shown, hint ? 0x888888 : fg, 1, 0);
+    if (focused) fill(x + 4 + shown * 8, y + 3, 2, h - 6 > 16 ? 16 : h - 6, dark ? 0xFF5577 : 0x000000);
+}
+
+void paint_page(struct paint_target *t, const struct layout *L, const struct paint_view *v) {
+    T = t; V = v;
+    fill(v->x, v->y, v->w, v->h, L->background);
+    int top = v->scroll, bottom = v->scroll + v->h;
+    int m = 0;
+    for (int i = 0; i < L->n; i++) {
+        const struct layout_item *it = &L->items[i];
+        if (it->y > bottom || it->y + it->h < top) { while (m < v->nmarks && v->marks[m].item < i) m++; continue; }
+        int x = v->x + it->x, y = v->y + it->y - v->scroll;
+        switch (it->kind) {
+        case LI_RECT: fill(x, y, it->w, it->h, it->color); break;
+        case LI_TEXT: case LI_MARKER: {
+            int cwid = 8 * (it->scale ? it->scale : 1);
+            while (m < v->nmarks && v->marks[m].item < i) m++;
+            for (int k = m; k < v->nmarks && v->marks[k].item == i; k++)
+                fill(x + v->marks[k].from * cwid, y, v->marks[k].len * cwid, it->h, v->marks[k].colour);
+            unsigned c = it->color;
+            int flags = it->flags;
+            struct dom_node *a = it->kind == LI_TEXT ? dom_ancestor(it->node, "a") : 0;
+            if (a && (a == v->hover || a == v->chosen)) {
+                if (a == v->chosen) { fill(x, y, it->w, it->h, v->dark ? 0xFF5577 : 0x0060DF); c = v->dark ? 0x000000 : 0xFFFFFF; }
+                else { c = v->dark ? 0xFFFFFF : 0xD00020; flags |= LF_UNDERLINE; }
+            }
+            text(x, y, it->text, it->len, c, it->scale ? it->scale : 1, flags);
+            break;
+        }
+        case LI_IMAGE: {
+            struct dom_node *n = it->node;
+            if (n->image) picture(n->image, x, y, it->w, it->h);
+            else {
+                fill(x, y, it->w, it->h, v->dark ? 0x1A1A1A : 0xEEEEEE);
+                frame(x, y, it->w, it->h, v->dark ? 0x444444 : 0xBBBBBB);
+                const char *alt = dom_attr(n, "alt");
+                if (alt && *alt && it->w > 24 && it->h >= 18) {
+                    unsigned char b[120];
+                    int len = 0;
+                    const unsigned char *p = (const unsigned char *)alt, *e = p + strlen(alt);
+                    while (p < e && len < 110) { char one[2]; const char *s = web_spell(web_next_char(&p, e), one); while (*s && len < 110) b[len++] = (unsigned char)*s++; }
+                    int fit = (it->w - 8) / 8;
+                    if (len > fit) len = fit;
+                    text(x + 4, y + 2, b, len, v->dark ? 0x888888 : 0x666666, 1, 0);
+                }
+            }
+            struct dom_node *a = dom_ancestor(n, "a");
+            if (a && (a == v->hover || a == v->chosen)) frame(x, y, it->w, it->h, v->dark ? 0xFF5577 : 0xD00020);
+            break;
+        }
+        case LI_CONTROL: control(it, x, y); break;
+        }
+    }
+}

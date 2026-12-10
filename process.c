@@ -832,9 +832,38 @@ static uint64_t refuse(struct process *p) {      /* counts it, and the watchdog 
     return DENIED;
 }
 
+/* (Ed8 V8) /private/<name> belongs to the program called <name> alone (the
+   Browser keeps cookies there): no other program may look inside, or even
+   list /private. Its own folder is made the first time it's used. */
+static bool private_ok(struct process *p, const char *path) {
+    char abs[FS_PATH_MAX];
+    if (!security_absolute(path[0] ? path : ".", abs, sizeof abs)) return true;
+    if (strncmp(abs, "/private", 8) != 0 || (abs[8] != '/' && abs[8] != '\0')) return true;
+    const char *owner = abs[8] ? abs + 9 : "";
+    size_t n = 0;
+    while (owner[n] && owner[n] != '/') n++;
+    if (n == 0 || n != strlen(p->name) || strncmp(owner, p->name, n) != 0) {
+        security_log(p->name, "look in another program's private folder", false);
+        return false;
+    }
+    struct fs_stat st;
+    char dir[FS_PATH_MAX];
+    if (fs_stat("/private", &st) != FS_OK) fs_mkdir("/private");
+    memcpy(dir, abs, 9 + n);
+    dir[9 + n] = '\0';
+    if (fs_stat(dir, &st) != FS_OK) fs_mkdir(dir);
+    return true;
+}
+
 static uint64_t sys_files_inner(struct process *p, struct registers *r) {
     char path[FS_PATH_MAX], path2[FS_PATH_MAX];
     if (!get_path(p, r->rdi, path)) return BAD;
+    if (!private_ok(p, path)) { p->refused++; return DENIED; }
+    if (r->rax == SYS_RENAME) {
+        char other[FS_PATH_MAX];
+        if (!get_path(p, r->rsi, other)) return BAD;
+        if (!private_ok(p, other)) { p->refused++; return DENIED; }
+    }
     {
         char abs[FS_PATH_MAX];
         if (security_absolute(path[0] ? path : ".", abs, sizeof abs) && security_protection(abs) == 2) {
