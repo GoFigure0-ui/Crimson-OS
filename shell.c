@@ -340,10 +340,11 @@ static void cmd_about(const char *args) {
     kprint("          watchdog keep an eye on what programs do ('monitor'). Memory\n");
     kprint("          is hardened (no-execute data, read-only code, SMEP/SMAP,\n");
     kprint("          stack canaries, random placement), and there's a safe mode.\n");
-    kprint("          Networking (Edition 8): an Intel e1000 card, DHCP, DNS, ping, TCP\n");
-    kprint("          and web pages ('fetch', with https), a firewall that lets in only\n");
-    kprint("          answers to what Crimson OS asked, and internet permission for\n");
-    kprint("          programs. HTTPS uses Mbed TLS (Apache-2.0); see third_party/.\n");
+    kprint("          Networking (Edition 8): an Intel e1000 card, DHCP, DNS, ping,\n");
+    kprint("          TCP, and web pages (the Browser and 'fetch', with https); a\n");
+    kprint("          firewall that lets in only answers to what Crimson OS asked,\n");
+    kprint("          and internet permission for programs. HTTPS uses Mbed TLS\n");
+    kprint("          (Apache-2.0); see third_party/.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");

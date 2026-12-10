@@ -59,11 +59,12 @@ void text_box_click(struct text_box *t, int x) {
 void text_box_draw(struct picture *p, struct text_box *t, int x, int y, int w, int focused) {
     int fit = (w - 8) / 8;
     if (fit < 1) fit = 1;
+    if (fit > 255) fit = 255;
     if (t->cursor < t->scroll) t->scroll = t->cursor;
     if (t->cursor > t->scroll + fit - 1) t->scroll = t->cursor - fit + 1;
     fill_rect(p, x, y, w, 22, UI_BG);
     draw_rect(p, x, y, w, 22, focused ? UI_FG : UI_DIM);
-    char shown[160];
+    char shown[256];
     int n = 0;
     for (int i = t->scroll; i < t->len && n < fit; i++) shown[n++] = t->text[i];
     shown[n] = 0;

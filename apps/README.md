@@ -204,3 +204,42 @@ The test program `chatty` tries all of this:
 It's built on libmyos, so ordinary C code (like Mbed TLS) builds for
 Crimson OS unchanged.
 
+## The Browser (Edition 8 V5)
+
+`browser` (also under "apps" in the sidebar) shows web pages in a window,
+as text, with links you can click. `browser <address>` opens a page
+straight away.
+
+- **What it shows:** the page's text, its headings and its links. Pictures
+  appear as their description, like `[a cat]`. Scripts don't run.
+- **Adverts:** parts that are plainly marked as adverts (class or id `ad`,
+  `ad-...`, `advert...` or `sponsor...`) are left out. The bottom line
+  says how many were removed.
+- **Safety:** the bottom line says whether a page is encrypted and who
+  vouches for its certificate. Sites that can't prove who they are get
+  refused, the same way `fetch` refuses them.
+- **Mouse:** click a link to follow it. Pointing at a link shows where it
+  goes. The wheel scrolls.
+- **Keys:**
+  - Arrows, Page Up, Page Down, Space, Home and End scroll.
+  - Tab picks the next link, and Enter follows it.
+  - Backspace goes back.
+  - Ctrl+L types a new address, and Ctrl+R reloads the page.
+- `file:/path/page.html` opens a page saved on the disk, for example one
+  saved with `fetch <address> <file>`.
+
+Getting pages and reading HTML live in `apps/web`, which `fetch` uses too:
+
+- `web.c` gets pages over http or https and follows moves.
+- `html.c` turns HTML into text with links.
+
+**Accented letters:** pages arrive as UTF-8, or as Windows' Western
+European encoding on older sites. They're shown in code page 437, the
+PC's own character set that Crimson OS's font draws. "ñ", "é", "ü" and
+"£" therefore appear as themselves. A letter the font lacks loses its
+accent ("ã" becomes "a"), and anything else becomes "?".
+
+The window manager now tells the focused window when the pointer moves
+over it with no button held (`EVENT_MOUSE_MOVE` with `key` 0). That's how
+the Browser lights up links.
+

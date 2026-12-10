@@ -872,7 +872,7 @@ int main(int argc, char **argv) {
         if (!wait_event(&e, 1000)) continue;
         switch (e.type) {
         case EVENT_MOUSE_DOWN: press(e.x, e.y); break;
-        case EVENT_MOUSE_MOVE: drag(e.x, e.y); break;
+        case EVENT_MOUSE_MOVE: if (!e.key) continue; drag(e.x, e.y); break;   /* (no button: just passing) */
         case EVENT_MOUSE_UP:   selecting = 0; scrolling = 0; break;
         case EVENT_WHEEL:      top += e.key * 3; keep_in_range(); break;
         case EVENT_KEY:        key(e.key); break;

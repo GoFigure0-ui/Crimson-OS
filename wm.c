@@ -145,6 +145,7 @@ static int  swallow_x, swallow_y;
    mouse until the button is let go). */
 static int  capture = -1;
 static int  cap_x, cap_y;         /* where its program last heard the pointer was */
+static int  hov_x = -1, hov_y = -1, hov_in;   /* (Ed8 V5) the pointer over the focused window, no button held */
 
 static int  last_minute = -1;
 
@@ -1512,6 +1513,17 @@ static void handle_mouse(void) {
         struct window *w = &wins[capture];
         cap_x = mx; cap_y = my;
         push_event(w, WM_EV_MOVE, mx - w->x - CV_SIDE, my - w->y - CV_TOP, b);
+    }
+    /* (Ed8 V5) The focused program also hears the pointer pass over its
+       picture with no button held (the Browser shows where a link goes),
+       and once more when it leaves. Programs tell these from drags by the
+       buttons, which are 0. */
+    if (capture < 0 && !(b & MOUSE_LEFT) && rs < 0 && drag < 0 && focused >= 0 && (mx != hov_x || my != hov_y)) {
+        struct window *w = &wins[focused];
+        hov_x = mx; hov_y = my;
+        bool in = w->canvas && !w->minimized && inside(mx, my, w->x + CV_SIDE, w->y + CV_TOP, w->cw, w->ch);
+        if (in || hov_in) push_event(w, WM_EV_MOVE, mx - w->x - CV_SIDE, my - w->y - CV_TOP, 0);
+        hov_in = in;
     }
     if (sb_open && (mx != sb_last_mx || my != sb_last_my)) {   /* highlight the row under the pointer */
         sb_last_mx = mx; sb_last_my = my;

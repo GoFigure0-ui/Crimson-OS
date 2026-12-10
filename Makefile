@@ -53,7 +53,7 @@ myos.bin: $(OBJS) linker.ld
 APP_CFLAGS  = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fpie -fstack-protector-strong
 APP_SOURCES = $(filter-out apps/libmyos.c apps/libui.c,$(wildcard apps/*.c))
 APP_BINS    = $(APP_SOURCES:apps/%.c=apps/build/%)
-WINDOW_APPS = calendar,editor,files,paint                 # these open a window: "apps" in the sidebar (comma-separated)
+WINDOW_APPS = browser,calendar,editor,files,paint                 # these open a window: "apps" in the sidebar (comma-separated)
 
 apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
 	mkdir -p apps/build
@@ -64,8 +64,10 @@ apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/
 # Mbed TLS (third_party/mbedtls, Apache-2.0) with Crimson OS's settings
 # (apps/tls), the small C library it needs (apps/libc), and the trusted root
 # certificates (third_party/certs), all in apps/build/libtls.a. Only the
-# programs in TLS_APPS link it.
-TLS_APPS    = fetch
+# programs in TLS_APPS link it, with apps/web (Ed8 V5): getting pages and
+# reading HTML, shared by fetch and the Browser.
+TLS_APPS    = fetch browser
+WEB_SRC     = apps/web/web.c apps/web/html.c
 TLS_INC     = -Iapps/libc/include -Iapps/tls -Ithird_party/mbedtls/include -Iapps/build \
               '-DMBEDTLS_USER_CONFIG_FILE="crimson_tls_config.h"'
 TLS_SRC     = $(wildcard third_party/mbedtls/library/*.c) apps/tls/tls_platform.c apps/libc/libc.c
@@ -80,9 +82,9 @@ apps/build/libtls.a: $(TLS_OBJ)
 apps/build/cacerts.h: third_party/certs/cacert.pem tools/mkcerts.py
 	mkdir -p apps/build
 	python3 -I tools/mkcerts.py $< $@
-$(TLS_APPS:%=apps/build/%): apps/build/libtls.a apps/build/cacerts.h
-$(TLS_APPS:%=apps/build/%): APP_EXTRA = $(TLS_INC) -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--no-relax
-$(TLS_APPS:%=apps/build/%): APP_LIBS = apps/build/libtls.a
+$(TLS_APPS:%=apps/build/%): apps/build/libtls.a apps/build/cacerts.h $(WEB_SRC) apps/web/web.h
+$(TLS_APPS:%=apps/build/%): APP_EXTRA = $(TLS_INC) -Iapps -Iapps/web -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--no-relax
+$(TLS_APPS:%=apps/build/%): APP_LIBS = $(WEB_SRC) apps/build/libtls.a
 
 apps.bin: $(APP_BINS) tools/mkapps.py
 	python3 -I tools/mkapps.py $@ --window "$(strip $(WINDOW_APPS))" $(APP_BINS)
