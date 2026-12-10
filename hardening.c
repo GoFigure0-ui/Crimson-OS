@@ -78,6 +78,14 @@ void hardening_init(void) {
         lo |= EFER_NXE;
         __asm__ volatile ("wrmsr" :: "a"(lo), "d"(hi), "c"(EFER));
     }
+    /* (Ed9 V1) CR0.WP: read-only pages are read-only for the kernel too.
+       Without it, a program could ask the kernel (say, to read a file)
+       into its own code and so change it. process.c also checks first. */
+    uint64_t cr0;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= 1ull << 16;
+    __asm__ volatile ("mov %0, %%cr0" :: "r"(cr0) : "memory");
+
     uint64_t cr4;
     __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
     if (has_smep) cr4 |= CR4_SMEP;

@@ -5,6 +5,8 @@
      attack data       put machine code in its data (the heap) and run it
      attack stack      the same, on its stack
      attack code       overwrite its own code
+     attack kernelwrite  ask Crimson OS to overwrite its code for it (Ed9
+                       V1: refused; before, the kernel did it)
      attack overflow   write past the end of a buffer on its stack
      attack kernel     read the kernel's memory
      attack where      show where its stack and heap are (run it twice:
@@ -38,6 +40,7 @@ static void usage(void) {
           "  attack code       overwrite its own code\n"
           "  attack overflow   write past the end of a buffer on its stack\n"
           "  attack kernel     read the kernel's memory\n"
+          "  attack kernelwrite  ask Crimson OS to write into its code for it\n"
           "  attack where      show where its stack and heap are (they move each time)\n");
 }
 
@@ -64,6 +67,17 @@ int main(int argc, char **argv) {
         volatile unsigned char *p = (volatile unsigned char *)(void *)main;
         print("Overwriting its own code...\n");
         p[0] = 0xC3;
+        print("The code changed (it shouldn't have!)\n");
+        return 1;
+    }
+    if (str_eq(a, "kernelwrite")) {
+        /* The system call that fills a buffer with random bytes, pointed at
+           this program's own code. Before Ed9 the kernel did it. */
+        unsigned char *p = (unsigned char *)(void *)main;
+        unsigned char before = p[0];
+        print("Asking Crimson OS to write random bytes into its own code...\n");
+        int r = random_bytes(p, 16);
+        if (r < 0 && p[0] == before) { print("Refused: the code is unchanged. Good.\n"); return 0; }
         print("The code changed (it shouldn't have!)\n");
         return 1;
     }

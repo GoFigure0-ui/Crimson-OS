@@ -9,7 +9,7 @@ lines = ["/* Made by tools/mksigned.py when Crimson OS was built: don't edit. */
          "static const struct { const char *name; uint8_t sha256[32]; } signed_apps[] = {"]
 for f in sorted(files):
     digest = hashlib.sha256(open(f, "rb").read()).digest()
-    name = os.path.basename(f)
+    name = os.path.splitext(os.path.basename(f))[0]   # (Ed9) the same name mkapps.py gives it
     lines.append('    { "%s", { %s } },' % (name, ", ".join("0x%02x" % b for b in digest)))
 if not files:
     lines.append('    { "", { 0 } },')

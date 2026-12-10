@@ -1,0 +1,229 @@
+/* winrun — (Ed9 V1) runs a Windows program (a 64-bit .exe) on Crimson OS.
+
+   You don't start winrun yourself: when you run a .exe, Crimson starts
+   winrun under the .exe's own name and trust, with the .exe's bytes
+   (read-only) and empty room for its image. winrun then
+     1. copies the headers and each section to where they belong,
+     2. fixes the addresses inside it (the image never sits where the
+        .exe expected: Crimson picks a random place),
+     3. points each Windows function it uses at Crimson's own version
+        (win_exports), or at a stub that names it if Crimson has none,
+     4. asks Crimson once to lock each part (code read-only and runnable,
+        data writable, nothing both), and
+     5. starts it.
+   The .exe is untrusted: every number in it is checked before use. */
+#include "win.h"
+
+const char *win_program = "program";
+
+static const BYTE *raw;           /* the .exe file */
+static u64 raw_size;
+static BYTE *image;               /* its laid-out image */
+static u64 image_size;
+
+/* ---------- Small helpers ---------- */
+static WORD  rd16(const BYTE *b) { return (WORD)(b[0] | b[1] << 8); }
+static DWORD rd32(const BYTE *b) { return b[0] | (DWORD)b[1] << 8 | (DWORD)b[2] << 16 | (DWORD)b[3] << 24; }
+static void copy(void *d, const void *s, u64 n) { BYTE *a = d; const BYTE *b = s; while (n--) *a++ = *b++; }
+
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int same_nocase(const char *a, const char *b) {
+    while (*a && lower(*a) == lower(*b)) { a++; b++; }
+    return lower(*a) == lower(*b);
+}
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Is [rva, rva+len) inside the image? */
+static int in_image(u64 rva, u64 len) { return rva <= image_size && len <= image_size - rva; }
+
+/* A '\0'-ended string at rva inside the image, or NULL if it runs off the end. */
+static const char *image_string(u64 rva) {
+    if (rva >= image_size) return 0;
+    for (u64 i = rva; i < image_size; i++) if (!image[i]) return (const char *)image + rva;
+    return 0;
+}
+
+static int fail(const char *why) {
+    print("Can't run "); print(win_program); print(": "); print(why); print(".\n");
+    return 1;
+}
+
+/* ---------- Functions Crimson doesn't have ---------- */
+#define MISSING_MAX 256
+extern const BYTE win_missing_stubs[];
+static char missing[MISSING_MAX][80];    /* "KERNEL32.dll!Name", for messages (long ones cut short) */
+static const char *missing_dll[MISSING_MAX], *missing_name[MISSING_MAX];   /* the whole names, in the image */
+static int nmissing;
+
+void win_missing(int index) {
+    print("\n["); print(win_program); print(" stopped: it called ");
+    print(index >= 0 && index < nmissing ? missing[index] : "?");
+    print(", which Crimson doesn't have yet.]\n");
+    exit(255);
+}
+
+static void add_text(char *out, int *n, int room, const char *s) {
+    while (*s && *n < room - 1) out[(*n)++] = *s++;
+    out[*n] = '\0';
+}
+
+/* Where import `name` of `dll` comes from: Crimson's version, or a stub. */
+static void *resolve(const char *dll, const char *name, int ordinal) {
+    if (name)
+        for (int i = 0; i < win_export_count; i++)
+            if (same_nocase(win_exports[i].dll, dll) && same(win_exports[i].name, name)) return win_exports[i].fn;
+    if (name)                                      /* already listed (whole names compared) */
+        for (int i = 0; i < nmissing; i++)
+            if (missing_name[i] && same(missing_name[i], name) && same_nocase(missing_dll[i], dll))
+                return (void *)(win_missing_stubs + 16 * i);
+    if (nmissing == MISSING_MAX) return 0;
+    missing_dll[nmissing] = dll;
+    missing_name[nmissing] = name;
+    char *m = missing[nmissing];
+    int n = 0;
+    add_text(m, &n, 80, dll); add_text(m, &n, 80, "!");
+    if (name) add_text(m, &n, 80, name);
+    else {                                         /* by number: "#12" */
+        char num[12]; int k = 0;
+        do { num[k++] = (char)('0' + ordinal % 10); ordinal /= 10; } while (ordinal && k < 11);
+        add_text(m, &n, 80, "#");
+        while (k) { char c[2] = { num[--k], 0 }; add_text(m, &n, 80, c); }
+    }
+    return (void *)(win_missing_stubs + 16 * nmissing++);
+}
+
+/* ---------- Laying it out ---------- */
+#define SCN_EXECUTE 0x20000000u
+#define SCN_READ    0x40000000u
+#define SCN_WRITE   0x80000000u
+#define SEAL_MAX    96
+
+int main(int argc, char **argv) {
+    (void)argc;
+    struct win_info wi;
+    if (win_info(&wi) < 0) {
+        print("winrun runs Windows programs (.exe files) on Crimson OS.\n"
+              "You don't need to start it: run the Windows program itself, by its name.\n");
+        return 1;
+    }
+    if (argv && argv[0]) win_program = argv[0];
+    raw = (const BYTE *)wi.raw; raw_size = wi.raw_size;
+    image = (BYTE *)wi.image;   image_size = wi.image_size;
+
+    /* Headers (the kernel checked the fixed parts; check again anyway). */
+    if (raw_size < 0x40) return fail("the file is damaged");
+    DWORD nt = rd32(raw + 0x3C);
+    if (nt > raw_size || raw_size - nt < 24) return fail("the file is damaged");
+    const BYTE *coff = raw + nt + 4;
+    WORD nsec = rd16(coff + 2), opt_size = rd16(coff + 16);
+    if (opt_size < 112 || (u64)nt + 24 + opt_size > raw_size) return fail("the file is damaged");
+    const BYTE *opt = coff + 20;
+    DWORD entry = rd32(opt + 16), headers = rd32(opt + 60);
+    u64 base = (u64)rd32(opt + 24) | (u64)rd32(opt + 28) << 32;
+    DWORD ndirs = rd32(opt + 108);
+    if (ndirs > 16) ndirs = 16;
+    if (112 + ndirs * 8 > opt_size) ndirs = (DWORD)(opt_size - 112) / 8;
+    const BYTE *dirs = opt + 112;
+    const BYTE *sec = opt + opt_size;
+    if (nsec == 0 || nsec >= SEAL_MAX || (u64)(sec - raw) + (u64)nsec * 40 > raw_size) return fail("the file is damaged");
+    if (headers > raw_size || headers > image_size || entry >= image_size) return fail("the file is damaged");
+
+    /* 1. Headers, then each section (the rest of the image stays zero). */
+    copy(image, raw, headers);
+    for (int i = 0; i < nsec; i++) {
+        const BYTE *s = sec + i * 40;
+        DWORD vsize = rd32(s + 8), va = rd32(s + 12), rsize = rd32(s + 16), rptr = rd32(s + 20);
+        u64 size = vsize ? vsize : rsize;
+        if (!in_image(va, size)) return fail("a part of it lies outside it (the file is damaged)");
+        u64 n = rsize < size ? rsize : size;
+        if (n && (rptr > raw_size || n > raw_size - rptr)) return fail("the file is damaged");
+        if (n) copy(image + va, raw + rptr, n);
+    }
+
+    /* 2. Its addresses: everything is moved by `delta`. Each block covers
+       one page: type 0 entries are padding, type 10 (DIR64) a 64-bit
+       address; Windows x64 programs use nothing else. */
+    u64 delta = (u64)image - base;
+    if (ndirs > 5 && rd32(dirs + 5 * 8 + 4)) {
+        DWORD at = rd32(dirs + 5 * 8), len = rd32(dirs + 5 * 8 + 4);
+        if (!in_image(at, len)) return fail("its address list is damaged");
+        DWORD end = at + len;
+        while (at + 8 <= end) {
+            DWORD page = rd32(image + at), block = rd32(image + at + 4);
+            if (block < 8 || block > end - at) return fail("its address list is damaged");
+            for (DWORD k = 8; k + 2 <= block; k += 2) {
+                WORD e = rd16(image + at + k);
+                int type = e >> 12;
+                u64 where = (u64)page + (e & 0xFFF);
+                if (type == 0) continue;
+                if (type != 10) return fail("it uses a kind of address fix-up Crimson doesn't know");
+                if (!in_image(where, 8)) return fail("its address list is damaged");
+                u64 *a = (u64 *)(image + where);
+                *a += delta;
+            }
+            at += block;
+        }
+    } else if (delta) {
+        /* No list: fine only if it never uses its own addresses directly.
+           (The kernel already refused files marked "can't be moved".) */
+    }
+
+    /* 3. Its Windows functions. */
+    if (ndirs > 1 && rd32(dirs + 8 + 4)) {
+        DWORD at = rd32(dirs + 8);
+        for (;; at += 20) {
+            if (!in_image(at, 20)) return fail("its list of Windows functions is damaged");
+            const BYTE *d = image + at;
+            DWORD lookup = rd32(d), name_rva = rd32(d + 12), iat = rd32(d + 16);
+            if (!lookup && !name_rva && !iat) break;
+            const char *dll = image_string(name_rva);
+            if (!dll || !iat) return fail("its list of Windows functions is damaged");
+            if (!lookup) lookup = iat;                 /* (old linkers) */
+            for (u64 k = 0;; k++) {
+                if (!in_image(lookup + 8 * k, 8) || !in_image(iat + 8 * k, 8)) return fail("its list of Windows functions is damaged");
+                u64 t = *(const u64 *)(image + lookup + 8 * k);
+                if (!t) break;
+                void *fn;
+                if (t >> 63) fn = resolve(dll, 0, (int)(t & 0xFFFF));            /* by number */
+                else {
+                    const char *name = image_string((t & 0x7FFFFFFF) + 2);       /* (after a 2-byte hint) */
+                    if (!name) return fail("its list of Windows functions is damaged");
+                    fn = resolve(dll, name, 0);
+                }
+                if (!fn) return fail("it uses too many Windows functions Crimson doesn't have");
+                *(u64 *)(image + iat + 8 * k) = (u64)fn;
+            }
+        }
+    }
+    if (nmissing) {
+        print(win_program); print(" uses Windows functions Crimson doesn't have yet:\n");
+        for (int i = 0; i < nmissing; i++) { print("  "); print(missing[i]); print("\n"); }
+        print("It runs anyway, and stops if it calls one of them.\n");
+    }
+
+    /* 4. Lock each part: the headers read-only, sections as they say. */
+    struct win_seal parts[SEAL_MAX];
+    int n = 0;
+    parts[n].rva = 0; parts[n].len = headers ? headers : 1; parts[n].prot = 1; n++;
+    for (int i = 0; i < nsec; i++) {
+        const BYTE *s = sec + i * 40;
+        DWORD vsize = rd32(s + 8), va = rd32(s + 12), rsize = rd32(s + 16), ch = rd32(s + 36);
+        DWORD size = vsize ? vsize : rsize;
+        if (!size) continue;
+        if ((ch & SCN_WRITE) && (ch & SCN_EXECUTE))
+            return fail("part of it is both writable and runnable, which Crimson doesn't allow");
+        parts[n].rva = va; parts[n].len = size;
+        parts[n].prot = (ch & SCN_READ ? 1 : 0) | (ch & SCN_WRITE ? 2 : 0) | (ch & SCN_EXECUTE ? 4 : 0);
+        n++;
+    }
+    if (win_seal(parts, n) < 0) return fail("Crimson wouldn't lock its memory safely (code and data share a page?)");
+
+    /* 5. Start it. A Windows program's starting point takes nothing and
+       usually ends with ExitProcess; if it returns, that's its exit code. */
+    typedef DWORD (WINAPI *start_fn)(void);
+    start_fn start = (start_fn)(void *)(image + entry);
+    return (int)start();
+}

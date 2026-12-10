@@ -349,6 +349,9 @@ static void cmd_about(const char *args) {
     kprint("          checked for the Crimson OS signature, and you choose how far to\n");
     kprint("          trust any that aren't signed. HTTPS uses Mbed TLS\n");
     kprint("          (Apache-2.0); see third_party/.\n");
+    kprint("          Windows programs (Edition 9, just begun): simple 64-bit\n");
+    kprint("          terminal .exe files run, with Crimson's own Windows\n");
+    kprint("          functions (winrun); try 'winhello'.\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");

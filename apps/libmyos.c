@@ -11,6 +11,7 @@ enum {
     SYS_NET_CONNECT, SYS_NET_SEND, SYS_NET_RECV, SYS_NET_CLOSE,
     SYS_RANDOM,
     SYS_INSTALL, SYS_UNINSTALL, SYS_PROGRAM_INFO,
+    SYS_WIN_INFO, SYS_WIN_SEAL,                    /* Ed9 V1: for winrun only */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -141,6 +142,18 @@ long malloc_size(void *ptr) { return ptr ? ((struct block *)ptr - 1)->size : 0; 
 int  str_len(const char *s)    { int n = 0; while (s[n]) n++; return n; }
 void print(const char *s)      { syscall3(SYS_WRITE, (long)s, str_len(s), 0); }
 void print_char(char c)        { syscall3(SYS_WRITE, (long)&c, 1, 0); }
+void print_text(const char *s, long len) {          /* (Ed9 V1) any length, no '\0' needed */
+    while (len > 0) {
+        long n = len > 65536 ? 65536 : len;
+        syscall3(SYS_WRITE, (long)s, n, 0);
+        s += n; len -= n;
+    }
+}
+
+/* (Ed9 V1) Only for winrun, which runs Windows programs: the kernel says
+   no to any other program. */
+int win_info(struct win_info *out)                 { return (int)syscall3(SYS_WIN_INFO, (long)out, 0, 0); }
+int win_seal(const struct win_seal *parts, long n) { return (int)syscall3(SYS_WIN_SEAL, (long)parts, n, 0); }
 void clear_screen(void)        { syscall3(SYS_CLEAR, 0, 0, 0); }
 void set_color(int colour)     { syscall3(SYS_COLOR, colour, 0, 0); }
 int  getkey(void)              { return (int)syscall3(SYS_GETKEY, 0, 0, 0); }

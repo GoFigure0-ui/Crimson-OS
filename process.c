@@ -89,6 +89,13 @@ struct process {
     uint8_t  level;                   /* (Ed8 V7) an unsigned installed program's sandbox: L_NONE.. */
     uint32_t conns, w_conns;         /* (Ed8 V3) connections made: all, and in the watchdog's window */
     char     last[72];               /* the last thing it did */
+    /* (Ed9 V1) A Windows program: winrun runs, under the .exe's name, with
+       the .exe's bytes (read-only) and room for its image. */
+    bool     pe;
+    bool     sealed;                 /* winrun has set the image's protections (once) */
+    uint64_t raw_lo, raw_hi;         /* the .exe file as it came */
+    uint64_t pe_lo, pe_hi;           /* its image, laid out by winrun */
+    uint64_t pe_code_lo, pe_code_hi; /* its code, once sealed */
 };
 
 /* (Ed8 V7) How a sandboxed program from the internet is kept in (programs.h):
@@ -356,6 +363,18 @@ static const char *load_elf(struct process *p, const uint8_t *file, uint32_t siz
                 else { if (write) *pte |= PTE_WRITE; if (exec) *pte &= ~PTE_NX; }                       /* then allow */
             }
         }
+    /* (Ed9 V1) A page that ended up both writable and runnable (code and
+       data sharing it) would let the program write code and run it: refuse.
+       Crimson's own programs keep them apart (apps/app.ld). */
+    if (cpu_has_nx())
+        for (int i = 0; i < h->phnum; i++) {
+            const struct elf_segment *s = (const struct elf_segment *)(file + h->phoff + i * sizeof *s);
+            if (s->type != PT_LOAD || s->memsz == 0) continue;
+            for (uint64_t va = s->vaddr & ~(uint64_t)(PAGE_SIZE - 1); va < s->vaddr + s->memsz; va += PAGE_SIZE) {
+                uint64_t *pte = pte_of(p->cr3, va);
+                if (pte && (*pte & PTE_WRITE) && !(*pte & PTE_NX)) return "its code and data share a page";
+            }
+        }
     if (p->image_hi == 0) return "the file has nothing to load";
     /* (Ed7 V10) The heap starts somewhere random in the 256 MB after the
        program, so its addresses can't be guessed. */
@@ -363,6 +382,100 @@ static const char *load_elf(struct process *p, const uint8_t *file, uint32_t siz
                           + (random64() % 65536) * PAGE_SIZE;
     if (h->entry < p->image_lo || h->entry >= p->image_hi) return "its starting point is outside it";
     p->entry = h->entry;
+    return NULL;
+}
+
+/* ---------- Windows programs (Ed9 V1) ----------
+   A Windows .exe (PE32+) isn't loaded by the kernel. The kernel checks
+   only the fixed parts of its headers, then starts winrun (a signed
+   Crimson program, apps/winrun) under the .exe's own name and trust, with
+   the .exe's bytes mapped read-only and empty room for its image. winrun
+   lays the image out, fixes its addresses and connects it to Crimson's
+   own versions of the Windows functions, then asks the kernel once
+   (SYS_WIN_SEAL) to lock each part: code read-only, nothing both
+   writable and runnable. The complicated parsing of a downloaded file so
+   never happens inside the kernel. */
+#define PE_IMAGE_MAX (128u << 20)          /* its laid-out size */
+#define PE_FILE_MAX  (64u << 20)
+#define PE_SEAL_MAX  96
+
+struct pe_facts { uint32_t image_size; };
+static uint32_t reserve_pages(void);
+
+static uint16_t rd16(const uint8_t *b) { return (uint16_t)(b[0] | b[1] << 8); }
+static uint32_t rd32(const uint8_t *b) { return b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24; }
+
+static bool is_windows_program(const void *file, uint32_t size) {
+    const uint8_t *f = file;
+    return size >= 2 && f[0] == 'M' && f[1] == 'Z';
+}
+
+/* Is this a Windows program Crimson can run? NULL if so, else why not. */
+static const char *pe_check(const void *file, uint32_t size, struct pe_facts *out) {
+    static const char damaged[] = "the file is damaged";
+    const uint8_t *f = file;
+    if (size < 0x40 || !is_windows_program(file, size)) return "it isn't a Windows program";
+    if (size > PE_FILE_MAX) return "it's too big";
+    uint32_t nt = rd32(f + 0x3C);
+    if (nt < 0x40 || nt > size || size - nt < 24) return damaged;
+    if (f[nt] != 'P' || f[nt + 1] != 'E' || f[nt + 2] || f[nt + 3]) return "it's an old DOS program, which Crimson can't run";
+    const uint8_t *coff = f + nt + 4;
+    uint16_t machine = rd16(coff), nsec = rd16(coff + 2), opt_size = rd16(coff + 16), chars = rd16(coff + 18);
+    if (machine == 0x14C) return "it's a 32-bit Windows program (Crimson runs only 64-bit ones)";
+    if (machine == 0xAA64) return "it's a Windows program for ARM chips, not for this computer's";
+    if (machine != 0x8664) return "it's a Windows program for another kind of computer";
+    if (chars & 0x2000) return "it's a Windows library (a DLL), not a program";
+    if (!(chars & 0x0002)) return damaged;
+    if (chars & 0x0001) return "it can only run at one fixed address, which Crimson doesn't allow";
+    if (opt_size < 112 || (uint64_t)nt + 24 + opt_size > size) return damaged;
+    const uint8_t *opt = coff + 20;
+    if (rd16(opt) == 0x10B) return "it's a 32-bit Windows program (Crimson runs only 64-bit ones)";
+    if (rd16(opt) != 0x20B) return damaged;
+    uint32_t entry = rd32(opt + 16), section_align = rd32(opt + 32);
+    uint32_t image = rd32(opt + 56), headers = rd32(opt + 60);
+    uint16_t subsystem = rd16(opt + 68);
+    uint32_t dirs = rd32(opt + 108);
+    if (dirs > 16) dirs = 16;
+    if (112 + dirs * 8 > opt_size) dirs = (uint32_t)(opt_size - 112) / 8;
+    if (dirs > 14 && rd32(opt + 112 + 14 * 8 + 4) != 0) return "it's a .NET program, which Crimson can't run";
+    if (nsec == 0 || nsec > PE_SEAL_MAX - 1 || (uint64_t)nt + 24 + opt_size + (uint64_t)nsec * 40 > size) return damaged;
+    if (section_align != 0x1000) return "its memory layout isn't one Crimson supports yet";
+    if (image == 0 || image > PE_IMAGE_MAX) return "it's too big";
+    if (headers == 0 || headers > image || headers > size) return damaged;
+    if (entry == 0 || entry >= image) return "its starting point is outside it";
+    if (subsystem == 2) return "it's a Windows program with windows; Crimson runs only terminal (console) ones so far";
+    if (subsystem != 3) return "it isn't a kind of Windows program Crimson can run (a driver or a service?)";
+    out->image_size = image;
+    return NULL;
+}
+
+/* Sets a page's protection: writable or not, runnable or not. */
+static void set_prot(uint64_t cr3, uint64_t va, bool write, bool exec) {
+    uint64_t *pte = pte_of(cr3, va);
+    if (!pte) return;
+    *pte &= ~(uint64_t)PTE_WRITE;
+    if (write) *pte |= PTE_WRITE;
+    if (cpu_has_nx()) { if (exec) *pte &= ~PTE_NX; else *pte |= PTE_NX; }
+}
+
+/* After winrun's own program is loaded: the .exe's bytes, read-only and
+   not runnable, then its image's room (zeroed, writable, not runnable)
+   further on, both at random places; the heap goes after them. */
+static const char *pe_place(struct process *p, const uint8_t *file, uint32_t size, const struct pe_facts *f) {
+    uint64_t raw_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE, img_pages = (f->image_size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (pmm_free_page_count() < raw_pages + img_pages + reserve_pages()) return "not enough memory";
+    uint64_t after = (p->image_hi + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    p->raw_lo = after + (1 + random64() % 1024) * PAGE_SIZE;            /* within 4 MB, a gap first */
+    p->raw_hi = p->raw_lo + size;
+    if (!copy_in(p->cr3, p->raw_lo, file, size)) return "not enough memory";
+    for (uint64_t va = p->raw_lo; va < p->raw_lo + raw_pages * PAGE_SIZE; va += PAGE_SIZE) set_prot(p->cr3, va, false, false);
+    uint64_t raw_end = p->raw_lo + raw_pages * PAGE_SIZE;
+    p->pe_lo = ((raw_end + 0xFFFF) & ~(uint64_t)0xFFFF) + (1 + random64() % 1024) * 0x10000;   /* within 64 MB, 64 KiB-aligned */
+    p->pe_hi = p->pe_lo + img_pages * PAGE_SIZE;
+    for (uint64_t va = p->pe_lo; va < p->pe_hi; va += PAGE_SIZE)
+        if (!map_page(p->cr3, va)) return "not enough memory";
+    p->heap_lo = p->brk = p->pe_hi + PAGE_SIZE + (random64() % 65536) * PAGE_SIZE;
+    p->pe = true;
     return NULL;
 }
 
@@ -445,6 +558,30 @@ static struct process *start_program(const char *name, const char *args, const v
         return NULL;
     }
 
+    /* (Ed9 V1) A Windows program: check it, then run winrun with it. */
+    const void *exe = file;
+    uint32_t exe_size = size;
+    bool windows = is_windows_program(file, size);
+    struct pe_facts pf;
+    if (windows) {
+        const char *why = pe_check(file, size, &pf);
+        if (why) {
+            kprint("Can't run "); kprint(name); kprint(": "); kprint(why); kprint(".\n");
+            security_log(name, "start (refused: a Windows program Crimson can't run)", false);
+            return NULL;
+        }
+        const void *w;
+        uint32_t wsize;
+        if (!apps_find("winrun", &w, &wsize) || signing_check("winrun", w, wsize) != SIGNED) {
+            kprint("Can't run "); kprint(name);
+            kprint(": it's a Windows program, and winrun (which runs them) is missing or has been changed.\n");
+            security_log(name, "start (refused: winrun is missing or changed)", false);
+            return NULL;
+        }
+        file = w;
+        size = wsize;
+    }
+
     mutex_lock(&proc_lock);
     struct process *p = NULL;
     for (int i = 0; i < MAX_PROCS; i++) if (!procs[i].used) { p = &procs[i]; break; }
@@ -480,6 +617,7 @@ static struct process *start_program(const char *name, const char *args, const v
     p->cr3 = new_address_space();
     if (!p->cr3) err = "not enough memory";
     if (!err) err = load_elf(p, file, size);
+    if (!err && windows) err = pe_place(p, exe, exe_size, &pf);
     if (!err) err = setup_stack(p, name, args);
     int tid = -1;
     if (!err) {
@@ -569,7 +707,8 @@ static const char *fault_name(uint64_t n, uint64_t err, uint64_t addr, const str
     /* (Ed7 V10) Page faults, told apart by the error code: bit 0 = the page
        was there (so it was a protection), bit 1 = a write, bit 4 = running code. */
     if (n == 14 && (err & 0x10) && (err & 1)) return "it tried to run data as code (Crimson OS doesn't allow that)";
-    if (n == 14 && (err & 0x3) == 0x3 && p && addr >= p->code_lo && addr < p->code_hi)
+    if (n == 14 && (err & 0x3) == 0x3 && p && ((addr >= p->code_lo && addr < p->code_hi) ||
+                                               (p->pe && addr >= p->pe_code_lo && addr < p->pe_code_hi)))
         return "it tried to change its own code (code is read-only)";
     switch (n) {
         case 0:  return "it divided by zero";
@@ -613,6 +752,7 @@ enum {
     SYS_NET_CONNECT, SYS_NET_SEND, SYS_NET_RECV, SYS_NET_CLOSE,   /* Ed8 V3: the internet */
     SYS_RANDOM,                                      /* Ed8 V4: random numbers for encryption */
     SYS_INSTALL, SYS_UNINSTALL, SYS_PROGRAM_INFO,    /* Ed8 V7: downloaded programs */
+    SYS_WIN_INFO, SYS_WIN_SEAL,                      /* Ed9 V1: Windows programs (winrun only) */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -624,11 +764,36 @@ struct user_program_info { char name[32], publisher[64], about[128]; int32_t win
 /* Is [va, va+len) memory the program owns? Never trust a program's pointers:
    one pointing into the kernel would otherwise make MyOS read or write
    kernel memory on the program's behalf. */
-static bool user_range(const struct process *p, uint64_t va, uint64_t len) {
+static bool in_area(const struct process *p, uint64_t va, uint64_t len) {
     if (va + len < va) return false;
     if (va >= p->image_lo && va + len <= p->image_hi) return true;
     if (va >= p->heap_lo && va + len <= p->brk) return true;
+    if (p->pe && va >= p->raw_lo && va + len <= p->raw_hi) return true;      /* (Ed9 V1) a Windows program */
+    if (p->pe && va >= p->pe_lo && va + len <= p->pe_hi) return true;
     return va >= p->stack_top - USER_STACK_SIZE && va + len <= p->stack_top;
+}
+
+/* (Ed9 V1) Every page of [va, va+len) is really there for the program,
+   and writable if `write`: the kernel would otherwise fault touching a
+   gap, or (CR0.WP is now on) a read-only page. Before Ed9, the kernel
+   could be asked to write into a program's own code, which got around
+   "code is read-only". */
+static bool pages_ok(const struct process *p, uint64_t va, uint64_t len, bool write) {
+    if (!len) return true;
+    for (uint64_t pg = va & ~(uint64_t)(PAGE_SIZE - 1); pg < va + len; pg += PAGE_SIZE) {
+        const uint64_t *pte = pte_of(p->cr3, pg);
+        if (!pte || !(*pte & PTE_PRESENT) || !(*pte & PTE_USER)) return false;
+        if (write && !(*pte & PTE_WRITE)) return false;
+    }
+    return true;
+}
+
+/* Memory the kernel may read for the program, or write for it. */
+static bool user_range(const struct process *p, uint64_t va, uint64_t len) {
+    return in_area(p, va, len) && pages_ok(p, va, len, false);
+}
+static bool user_writable(const struct process *p, uint64_t va, uint64_t len) {
+    return in_area(p, va, len) && pages_ok(p, va, len, true);
 }
 
 /* Copies a path (a '\0'-ended string in the program's memory) into `out`. */
@@ -882,7 +1047,7 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
             note(p, what);
             if (++p->w_opened == W_OPENED && !watchdog(p, "is opening a great many files quickly")) return DENIED;
         }
-        if (r->rax == SYS_DIR_LIST && user_range(p, r->rsi, 8) && *(uint64_t *)(uintptr_t)r->rsi == 0) {
+        if (r->rax == SYS_DIR_LIST && user_writable(p, r->rsi, 8) && *(uint64_t *)(uintptr_t)r->rsi == 0) {
             p->listed++;
             if (++p->w_listed == W_LISTED && !watchdog(p, "is looking through a great many folders quickly")) return DENIED;
         }
@@ -927,7 +1092,7 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
     }
     switch (r->rax) {
         case SYS_FILE_READ: {                      /* (path, buf, len, offset) -> bytes read */
-            if (r->rdx > (16u << 20) || !user_range(p, r->rsi, r->rdx)) return BAD;
+            if (r->rdx > (16u << 20) || !user_writable(p, r->rsi, r->rdx)) return BAD;
             size_t got = 0;
             enum fs_result e = fs_read(path, r->r10, (void *)(uintptr_t)r->rsi, r->rdx, &got);
             return e == FS_OK ? got : fs_status(e);
@@ -937,7 +1102,7 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
             return fs_status(r->r10 ? fs_append(path, (const void *)(uintptr_t)r->rsi, r->rdx)
                                     : fs_write(path, (const void *)(uintptr_t)r->rsi, r->rdx));
         case SYS_FILE_INFO: {                      /* (path, struct user_info *) */
-            if (!user_range(p, r->rsi, sizeof(struct user_info))) return BAD;
+            if (!user_writable(p, r->rsi, sizeof(struct user_info))) return BAD;
             struct fs_stat st;
             enum fs_result e = fs_stat(path, &st);
             if (e != FS_OK) return fs_status(e);
@@ -953,7 +1118,7 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
             return fs_status(st.is_dir ? fs_rmdir(path) : fs_delete(path));
         }
         case SYS_DIR_LIST: {                       /* (path, uint64_t *cursor, struct user_entry *) -> 1, or 0 at the end */
-            if (!user_range(p, r->rsi, 8) || !user_range(p, r->rdx, sizeof(struct user_entry))) return BAD;
+            if (!user_writable(p, r->rsi, 8) || !user_writable(p, r->rdx, sizeof(struct user_entry))) return BAD;
             struct fs_stat st;
             enum fs_result e = fs_stat(path[0] ? path : ".", &st);
             if (path[0] && e != FS_OK) return fs_status(e);
@@ -1048,7 +1213,7 @@ static uint64_t sys_launch(struct process *p, struct registers *r) {
 
 /* (struct user_event *, wait in ms): 1 = got one, 0 = none came in time. */
 static uint64_t sys_event(struct process *p, struct registers *r) {
-    if (!user_range(p, r->rdi, sizeof(struct user_event))) return BAD;
+    if (!user_writable(p, r->rdi, sizeof(struct user_event))) return BAD;
     uint64_t ms = r->rsi > 600000 ? 600000 : r->rsi;
     uint32_t end = timer_ticks() + (uint32_t)((ms * TIMER_HZ + 999) / 1000);
     struct wm_event e;
@@ -1072,7 +1237,7 @@ static uint64_t sys_event(struct process *p, struct registers *r) {
 }
 
 static uint64_t sys_date_time(struct process *p, struct registers *r) {
-    if (!user_range(p, r->rdi, sizeof(struct user_time))) return BAD;
+    if (!user_writable(p, r->rdi, sizeof(struct user_time))) return BAD;
     struct rtc_time t;
     struct rtc_date d;
     if (!rtc_read(&t) || !rtc_read_date(&d)) return BAD;
@@ -1109,7 +1274,7 @@ static uint64_t sys_clip_set(struct process *p, struct registers *r) {   /* (tex
 
 static uint64_t sys_clip_get(struct process *p, struct registers *r) {   /* (buffer, room) -> its whole length */
     if (p->sandboxed) { if (r->rsi) security_log(p->name, "read the clipboard (sandboxed)", false); return 0; }   /* looks empty */
-    if (r->rsi > CLIP_MAX || (r->rsi && !user_range(p, r->rdi, r->rsi))) return BAD;   /* (room 0: just the length) */
+    if (r->rsi > CLIP_MAX || (r->rsi && !user_writable(p, r->rdi, r->rsi))) return BAD;   /* (room 0: just the length) */
     mutex_lock(&clip_lock);
     size_t n = clip_len < r->rsi ? clip_len : r->rsi;
     if (n) memcpy((void *)(uintptr_t)r->rdi, clip, n);
@@ -1157,6 +1322,58 @@ static uint64_t sys_net_connect(struct process *p, struct registers *r) {
     const char *why = "";
     if (!net_resolve(host, &ip, &why)) return (uint64_t)-34;
     return (uint64_t)(int64_t)net_connect(ip, (uint16_t)r->rsi, p->thread);
+}
+
+/* (Ed9 V1) What winrun learns about the .exe it runs (apps/winrun/win.h). */
+struct user_win_info { uint64_t raw, raw_size, image, image_size; };
+struct user_seal { uint32_t rva, len, prot; };       /* prot: 1 read, 2 write, 4 run */
+
+static uint64_t sys_win_info(struct process *p, struct registers *r) {
+    if (!p->pe || !user_writable(p, r->rdi, sizeof(struct user_win_info))) return BAD;
+    struct user_win_info *u = (struct user_win_info *)(uintptr_t)r->rdi;
+    u->raw = p->raw_lo; u->raw_size = p->raw_hi - p->raw_lo;
+    u->image = p->pe_lo; u->image_size = p->pe_hi - p->pe_lo;
+    return 0;
+}
+
+/* (table, count): once only. Everything in the image starts read-only and
+   not runnable; then each part gets what it asked for, except that
+   nothing may be both writable and runnable. Afterwards nothing in the
+   image can be changed again. */
+static uint64_t sys_win_seal(struct process *p, struct registers *r) {
+    if (!p->pe || p->sealed) return BAD;
+    uint64_t n = r->rsi;
+    if (n == 0 || n > PE_SEAL_MAX || !user_range(p, r->rdi, n * sizeof(struct user_seal))) return BAD;
+    struct user_seal t[PE_SEAL_MAX];
+    memcpy(t, (const void *)(uintptr_t)r->rdi, n * sizeof *t);
+    p->sealed = true;
+    uint64_t size = p->pe_hi - p->pe_lo;
+    bool bad = false;
+    for (uint64_t i = 0; i < n; i++)
+        if (t[i].len == 0 || t[i].rva > size || t[i].len > size - t[i].rva || (t[i].prot & 6) == 6) bad = true;
+    /* Writable and runnable parts may not share a page either. */
+    for (uint64_t i = 0; i < n && !bad; i++)
+        for (uint64_t j = 0; j < n && !bad; j++) {
+            if (!(t[i].prot & 2) || !(t[j].prot & 4)) continue;
+            uint64_t a0 = t[i].rva / PAGE_SIZE, a1 = (t[i].rva + t[i].len - 1) / PAGE_SIZE;
+            uint64_t b0 = t[j].rva / PAGE_SIZE, b1 = (t[j].rva + t[j].len - 1) / PAGE_SIZE;
+            if (a0 <= b1 && b0 <= a1) bad = true;
+        }
+    for (uint64_t va = p->pe_lo; va < p->pe_hi; va += PAGE_SIZE) set_prot(p->cr3, va, false, false);
+    if (!bad) {
+        p->pe_code_lo = ~0ull; p->pe_code_hi = 0;
+        for (uint64_t i = 0; i < n; i++) {
+            if (!(t[i].prot & 6)) continue;
+            uint64_t lo = p->pe_lo + (t[i].rva & ~(uint64_t)(PAGE_SIZE - 1)), hi = p->pe_lo + t[i].rva + t[i].len;
+            for (uint64_t va = lo; va < hi; va += PAGE_SIZE) set_prot(p->cr3, va, t[i].prot & 2, t[i].prot & 4);
+            if ((t[i].prot & 4) && lo < p->pe_code_lo) p->pe_code_lo = lo;
+            if ((t[i].prot & 4) && hi > p->pe_code_hi) p->pe_code_hi = hi;
+        }
+    }
+    uint64_t cr3;                                   /* forget the old protections */
+    __asm__ volatile ("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
+    if (bad) { security_log(p->name, "Windows program refused: it asked for memory both writable and runnable", false); return BAD; }
+    return 0;
 }
 
 void syscall_handler(struct registers *r) {
@@ -1216,7 +1433,7 @@ void syscall_handler(struct registers *r) {
             r->rax = (uint64_t)net_send((int)r->rdi, (const void *)(uintptr_t)r->rsi, r->rdx, p->thread);
             return;
         case SYS_NET_RECV:
-            if (r->rdx > (1u << 20) || !user_range(p, r->rsi, r->rdx)) { r->rax = BAD; return; }
+            if (r->rdx > (1u << 20) || !user_writable(p, r->rsi, r->rdx)) { r->rax = BAD; return; }
             r->rax = (uint64_t)net_recv((int)r->rdi, (void *)(uintptr_t)r->rsi, r->rdx, (uint32_t)(r->r10 > 600000 ? 600000 : r->r10), p->thread);
             return;
         case SYS_NET_CLOSE: net_close((int)r->rdi, p->thread); r->rax = 0; return;
@@ -1236,7 +1453,7 @@ void syscall_handler(struct registers *r) {
         }
         case SYS_PROGRAM_INFO: {                       /* (index, struct user_program_info *) -> 1, or 0 past the end */
             struct installed e;
-            if (!user_range(p, r->rsi, sizeof(struct user_program_info))) { r->rax = BAD; return; }
+            if (!user_writable(p, r->rsi, sizeof(struct user_program_info))) { r->rax = BAD; return; }
             if (!programs_get((int)r->rdi, &e)) { r->rax = 0; return; }
             struct user_program_info *u = (struct user_program_info *)(uintptr_t)r->rsi;
             memcpy(u->name, e.name, 32); memcpy(u->publisher, e.publisher, 64); memcpy(u->about, e.about, 128);
@@ -1245,7 +1462,7 @@ void syscall_handler(struct registers *r) {
             return;
         }
         case SYS_RANDOM:                               /* (buffer, length up to 4096) */
-            if (r->rsi > 4096 || !user_range(p, r->rdi, r->rsi)) { r->rax = BAD; return; }
+            if (r->rsi > 4096 || !user_writable(p, r->rdi, r->rsi)) { r->rax = BAD; return; }
             r->rax = random_strong((void *)(uintptr_t)r->rdi, r->rsi) ? 0 : (uint64_t)-37;
             return;
         case SYS_WIN_TITLE: {                          /* (title, taskbar name) */
@@ -1255,9 +1472,11 @@ void syscall_handler(struct registers *r) {
             r->rax = 0; return;
         }
         case SYS_FONT:                                 /* (buffer of 4096 bytes): the 8x16 font */
-            if (!user_range(p, r->rdi, sizeof font8x16)) { r->rax = BAD; return; }
+            if (!user_writable(p, r->rdi, sizeof font8x16)) { r->rax = BAD; return; }
             memcpy((void *)(uintptr_t)r->rdi, font8x16, sizeof font8x16);
             r->rax = 0; return;
+        case SYS_WIN_INFO: r->rax = sys_win_info(p, r); return;
+        case SYS_WIN_SEAL: r->rax = sys_win_seal(p, r); return;
         default:         r->rax = BAD; return;
     }
 }
@@ -1379,6 +1598,7 @@ size_t process_snapshot(struct process_info *out, size_t max) {
         o->parent = q->parent;
         memcpy(o->name, q->name, NAME_MAX);
         o->memory_kb = (q->image_hi - q->image_lo + (q->brk - q->heap_lo) + USER_STACK_SIZE) / 1024;
+        if (q->pe) o->memory_kb += (((q->raw_hi - q->raw_lo + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)) + (q->pe_hi - q->pe_lo)) / 1024;
         for (size_t k = 0; k < nth; k++) if (th[k].id == q->thread) { o->cpu_ticks = th[k].cpu_ticks; o->started_tick = th[k].started; }
         o->opened = q->opened; o->wrote = q->wrote; o->listed = q->listed;
         o->launched = q->started; o->refused = q->refused;

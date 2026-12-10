@@ -7,6 +7,7 @@
 void print(const char *s);
 void print_char(char c);
 void print_num(long n);
+void print_text(const char *s, long len);   /* (Ed9 V1) exactly len characters */
 void clear_screen(void);
 void set_color(int colour);          /* 1-15, like the 'color' command; 0 = back to normal */
 
@@ -177,5 +178,13 @@ long str_to_num(const char *s);
 int  str_len(const char *s);
 int  str_eq(const char *a, const char *b);
 unsigned random_number(void);        /* not secure, just for games */
+
+/* (Ed9 V1) For winrun only (apps/winrun), which runs Windows programs:
+   where the .exe's bytes and its image's room are, and locking each part
+   of the image once (prot: 1 read, 2 write, 4 run). */
+struct win_info { unsigned long raw, raw_size, image, image_size; };
+struct win_seal { unsigned int rva, len, prot; };
+int win_info(struct win_info *out);
+int win_seal(const struct win_seal *parts, long n);
 
 #endif

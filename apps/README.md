@@ -398,3 +398,36 @@ The Browser now has a real page engine in `apps/web`. `fetch` keeps the simple t
 - YouTube: its page is built by an app that needs web components;
 - CNN's side-by-side story columns;
 - icons on buttons.
+
+## Windows programs, first steps (Edition 9 V1)
+
+Edition 9 is about running Windows programs (64-bit `.exe` files). The plan, version by version, is in `plans/windows-exe-plan.md`.
+
+**How a Windows program runs.**
+- You run it by its name, like any program. The kernel sees it's a Windows program and checks only the fixed parts of its headers: 64-bit, a program rather than a library, a terminal program, and movable.
+- The kernel then starts **winrun** (`apps/winrun`) under the `.exe`'s own name and trust. The Monitor, the sandbox, safe mode and the security log all see the `.exe`, never winrun.
+- winrun lays the program out at a random place and fixes its addresses. It connects each Windows function the program uses to Crimson's own version of it, written for Crimson with no Microsoft code.
+- winrun then asks the kernel, once, to lock the program's memory: code read-only and runnable, data writable, nothing both. After that nothing in it can be changed.
+- The `.exe` is untrusted, so the complicated parsing happens in winrun, outside the kernel.
+
+**Windows functions so far** (kernel32): `GetStdHandle`, `WriteFile`, `WriteConsoleA`, `ExitProcess`, `GetLastError` and `SetLastError`. When a program uses functions Crimson doesn't have yet, winrun lists them before starting it. The program stops with a clear message only if it actually calls one.
+
+**Test programs on the CD:**
+- `winhello` prints two lines and ends with code 3;
+- `winmissing` calls a function Crimson doesn't have.
+
+They're built on the Mac by the same x86_64-elf tools in Windows (PE) mode (`tests/win`).
+
+**Refused, each with a reason:**
+- 32-bit and ARM programs;
+- DLLs and .NET programs;
+- programs that can only run at one fixed address;
+- windowed Windows programs (they come in a later version);
+- damaged files;
+- any part that is both writable and runnable.
+
+**Security fixes for every program:**
+- **The kernel no longer writes into a program's code for it.** Before, a program could ask the kernel to fill a buffer (say, by reading a file) that was really its own code, and so change it; `attack kernelwrite` shows this is now refused. The CPU's write protection for the kernel (CR0.WP) is on too, and system calls check that every page of a buffer is really there, and writable if they write to it.
+- **No page is both writable and runnable.** A program whose code and data share a page isn't started. Crimson's own programs keep them apart.
+
+**Not yet:** Windows programs from the internet or Files (V3), files (V4), windows (V5), threads, and the C runtime that ordinary Windows programs use (V2).

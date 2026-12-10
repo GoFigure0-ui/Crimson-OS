@@ -109,13 +109,48 @@ $(JS_APPS:%=apps/build/%): APP_EXTRA = $(TLS_INC) -Iapps -Iapps/web -Ithird_part
 	-ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--no-relax
 $(JS_APPS:%=apps/build/%): APP_LIBS = $(WEB_SRC) apps/web/js.c apps/build/libjs.a apps/build/libtls.a
 
-apps.bin: $(APP_BINS) tools/mkapps.py
-	python3 -I tools/mkapps.py $@ --window "$(strip $(WINDOW_APPS))" $(APP_BINS)
+# ---------- Windows programs (Edition 9) ----------
+# winrun runs Windows programs (.exe, PE32+) with Crimson's own versions of
+# the Windows functions (apps/winrun); it is several files, so it has its
+# own rule. The test .exe files in tests/win are made by the same x86_64-elf
+# tools in PE mode (ld -m i386pep), linked against a stand-in kernel32.dll
+# that only tells the linker the names; on the CD they have no extension,
+# like every program.
+WINRUN_SRC = apps/winrun/main.c apps/winrun/kernel32.c apps/winrun/missing.s
+apps/build/winrun: $(WINRUN_SRC) apps/winrun/win.h apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
+	mkdir -p $(dir $@)
+	$(CC) $(APP_CFLAGS) -Iapps -Iapps/winrun -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
+		-o $@ apps/crt0.s $(WINRUN_SRC) apps/libmyos.c apps/libui.c -lgcc
+
+PE_LD     = x86_64-elf-ld -m i386pep
+PE_CFLAGS = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fno-asynchronous-unwind-tables -fno-ident -mno-red-zone -mcmodel=large
+WIN_TESTS = winhello winmissing
+WIN_TEST_BINS = $(WIN_TESTS:%=apps/build/%)
+apps/build/win/kernel32.dll: tests/win/kernel32_stub.c
+	mkdir -p $(dir $@)
+	$(CC) $(PE_CFLAGS) -c $< -o apps/build/win/kernel32_stub.o
+	$(PE_LD) --shared --export-all-symbols -o $@ apps/build/win/kernel32_stub.o
+$(WIN_TEST_BINS): apps/build/%: tests/win/%.c apps/build/win/kernel32.dll
+	$(CC) $(PE_CFLAGS) -c $< -o apps/build/win/$*.o
+	$(PE_LD) --subsystem console --dynamicbase --entry start -o $@ apps/build/win/$*.o apps/build/win/kernel32.dll
+
+CD_BINS = $(APP_BINS) apps/build/winrun $(WIN_TEST_BINS) $(EXTRA_CD_BINS)   # (EXTRA_CD_BINS: test-only builds)
+
+# Which programs are on the CD, written down only when the list changes, so
+# leaving out EXTRA_CD_BINS after a test build rebuilds the CD's list too.
+apps/build/cd_bins.list: FORCE
+	@mkdir -p apps/build
+	@echo '$(CD_BINS)' | cmp -s - $@ || echo '$(CD_BINS)' > $@
+FORCE:
+.PHONY: FORCE
+
+apps.bin: $(CD_BINS) tools/mkapps.py apps/build/cd_bins.list
+	python3 -I tools/mkapps.py $@ --window "$(strip $(WINDOW_APPS))" $(CD_BINS)
 
 # (Ed7 V10) Every program's fingerprint, compiled into the kernel (signing.c):
 # programs the kernel didn't come with, or that changed, are spotted.
-apps/build/signed_apps.h: $(APP_BINS) tools/mksigned.py
-	python3 -I tools/mksigned.py $@ $(APP_BINS)
+apps/build/signed_apps.h: $(CD_BINS) tools/mksigned.py apps/build/cd_bins.list
+	python3 -I tools/mksigned.py $@ $(CD_BINS)
 signing.o: apps/build/signed_apps.h
 
 # ---------- Downloadable programs (Edition 8 V7) ----------
