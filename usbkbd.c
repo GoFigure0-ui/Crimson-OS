@@ -58,6 +58,11 @@ struct keyboard {
 };
 
 static struct keyboard keyboards[MAX_KEYBOARDS];
+
+bool usbkbd_ctrl_held(void) {
+    for (int i = 0; i < MAX_KEYBOARDS; i++) if (keyboards[i].dev && (keyboards[i].mods & MOD_CTRL)) return true;
+    return false;
+}
 static volatile size_t keyboard_count = 0;
 static bool polling = false;
 

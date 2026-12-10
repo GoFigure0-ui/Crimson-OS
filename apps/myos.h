@@ -77,6 +77,8 @@ void window_show_part(struct picture *pic, int x, int y, int w, int h);   /* fas
    box. wait_event() waits up to wait_ms; 1 = got one, 0 = nothing yet. */
 enum { EVENT_NONE, EVENT_KEY, EVENT_MOUSE_DOWN, EVENT_MOUSE_UP, EVENT_MOUSE_MOVE, EVENT_CLOSE,
        EVENT_RESIZE, EVENT_WHEEL };      /* WHEEL: key = how far, positive = down */
+/* MOUSE_DOWN: key = the buttons, plus EVENT_CTRL if Ctrl is held (Ed8 V6). */
+#define EVENT_CTRL 0x100
 /* MOUSE_MOVE: key = the buttons held. With none (Ed8 V5), the pointer is just
    passing over the window; with the left one, it's a drag. */
 struct event { int type, x, y, key; };
@@ -139,10 +141,12 @@ enum { UI_NORMAL, UI_ACTIVE, UI_OFF };
 void ui_button(struct picture *p, int x, int y, int w, int h, const char *label, int state);
 int  ui_inside(int px, int py, int x, int y, int w, int h);
 
-struct text_box { char text[1024]; int len, cursor, scroll; };   /* (Ed8 V5: room for web addresses) */
+struct text_box { char text[1024]; int len, cursor, scroll, anchor; };   /* (Ed8 V5: room for web addresses; V6: anchor = where the selection starts) */
 void text_box_set(struct text_box *t, const char *s);
 int  text_box_key(struct text_box *t, int key);       /* 1 = Enter, -1 = Esc, 0 = anything else */
 void text_box_click(struct text_box *t, int x);       /* x from the box's left edge */
+void text_box_drag(struct text_box *t, int x);        /* (Ed8 V6) the mouse dragged to x: selects */
+void text_box_select_all(struct text_box *t);         /* (Ed8 V6) also Ctrl+A; typing then replaces it all */
 void text_box_draw(struct picture *p, struct text_box *t, int x, int y, int w, int focused);
 
 /* A question with buttons: "Save|Don't save|Cancel". Returns the button's

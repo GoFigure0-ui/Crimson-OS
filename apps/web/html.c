@@ -237,8 +237,9 @@ static int is_name(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 
 
 struct tag {
     char name[16];
-    int closing, self_closing, hidden;
-    char href[1100], alt[200], classid[300], type[24];
+    int closing, self_closing, hidden, size, checked, selected, refresh;
+    char href[1100], alt[200], classid[300], type[24];   /* href: also a form's action */
+    char aname[64], value[256], hint[64], method[8];     /* name=, value= (or a meta's content=), placeholder= */
 };
 
 /* Reads one attribute value, entities decoded (as ASCII where they're ASCII). */
@@ -266,8 +267,9 @@ static void attr_value(const char **ps, const char *end, char *out, int max) {
 static int read_tag(const char **ps, const char *end, struct tag *t) {
     const char *s = *ps + 1;
     t->name[0] = 0;
-    t->closing = t->self_closing = t->hidden = 0;
+    t->closing = t->self_closing = t->hidden = t->size = t->checked = t->selected = t->refresh = 0;
     t->href[0] = t->alt[0] = t->classid[0] = t->type[0] = 0;
+    t->aname[0] = t->value[0] = t->hint[0] = t->method[0] = 0;
     if (s < end && *s == '/') { t->closing = 1; s++; }
     int n = 0;
     if (s >= end || !((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z'))) return 0;
@@ -289,18 +291,28 @@ static int read_tag(const char **ps, const char *end, struct tag *t) {
             while (s < end && (*s == ' ' || *s == '\n' || *s == '\r' || *s == '\t')) s++;
             attr_value(&s, end, val, sizeof val);
         }
-        if (!strcmp(an, "href")) strcpy(t->href, val);
+#define KEEP(f) do { strncpy(t->f, val, sizeof t->f - 1); t->f[sizeof t->f - 1] = 0; } while (0)
+        if (!strcmp(an, "href") || !strcmp(an, "action")) strcpy(t->href, val);
+        else if (!strcmp(an, "name")) KEEP(aname);
+        else if (!strcmp(an, "value") || !strcmp(an, "content")) KEEP(value);
+        else if (!strcmp(an, "placeholder")) KEEP(hint);
+        else if (!strcmp(an, "method")) KEEP(method);
+        else if (!strcmp(an, "size")) t->size = atoi(val);
+        else if (!strcmp(an, "checked")) t->checked = 1;
+        else if (!strcmp(an, "selected")) t->selected = 1;
+        else if (!strcmp(an, "http-equiv")) t->refresh = !strcmp(val, "refresh") || !strcmp(val, "Refresh");
         else if (!strcmp(an, "alt")) { strncpy(t->alt, val, sizeof t->alt - 1); t->alt[sizeof t->alt - 1] = 0; }
         else if (!strcmp(an, "type")) { strncpy(t->type, val, sizeof t->type - 1); t->type[sizeof t->type - 1] = 0; }
         else if (!strcmp(an, "hidden")) t->hidden = 1;
         else if (!strcmp(an, "aria-hidden") && !strcmp(val, "true")) t->hidden = 1;
         else if (!strcmp(an, "style")) {
             /* display:none */
+            char *ve = val + strlen(val);
             for (char *v = val; *v; v++)
-                if (starts_ci(v, v + strlen(v), "display")) {
+                if ((*v == 'd' || *v == 'D') && starts_ci(v, ve, "display")) {
                     char *w = v + 7;
                     while (*w == ' ' || *w == ':') w++;
-                    if (starts_ci(w, w + strlen(w), "none")) t->hidden = 1;
+                    if (starts_ci(w, ve, "none")) t->hidden = 1;
                 }
         } else if ((!strcmp(an, "class") || !strcmp(an, "id")) && cl < (int)sizeof t->classid - 2) {
             int l = (int)strlen(val);
@@ -382,7 +394,7 @@ static int skip_element(const char **ps, const char *end, const char *name) {
 }
 
 static int add_link(const char *href) {
-    if (D->nlinks >= 65000) return 0;
+    if (D->nlinks >= WEB_FIELD - 1) return 0;
     if (D->nlinks == D->links_room) {
         int room = D->links_room ? D->links_room * 2 : 256;
         char **l = realloc(D->links, (size_t)room * sizeof *l);
@@ -396,6 +408,106 @@ static int add_link(const char *href) {
     memcpy(c, href, n + 1);
     D->links[D->nlinks++] = c;
     return D->nlinks;
+}
+
+/* ---------- Forms ---------- */
+int web_hide_ads = 1;
+static int form_now = -1;
+
+static int add_form(const char *action, int post) {
+    if (D->nforms == D->forms_room) {
+        int room = D->forms_room ? D->forms_room * 2 : 8;
+        struct web_form *f = realloc(D->forms, (size_t)room * sizeof *f);
+        if (!f) return -1;
+        D->forms = f; D->forms_room = room;
+    }
+    struct web_form *f = &D->forms[D->nforms];
+    strncpy(f->action, action, sizeof f->action - 1);
+    f->action[sizeof f->action - 1] = 0;
+    f->post = post;
+    return D->nforms++;
+}
+
+static struct web_field *add_field(int type, const char *name, const char *value) {
+    if (form_now < 0 || D->nfields >= 0x7FFF) return 0;
+    if (D->nfields == D->fields_room) {
+        int room = D->fields_room ? D->fields_room * 2 : 16;
+        struct web_field *f = realloc(D->fields, (size_t)room * sizeof *f);
+        if (!f) return 0;
+        D->fields = f; D->fields_room = room;
+    }
+    struct web_field *f = &D->fields[D->nfields++];
+    memset(f, 0, sizeof *f);
+    f->form = form_now;
+    f->type = type;
+    f->start = -1;
+    strncpy(f->name, name, sizeof f->name - 1);
+    strncpy(f->value, value, sizeof f->value - 1);
+    return f;
+}
+
+/* A field's place in the text: a box of `size` blanks, or "[ label ]". */
+static void field_cells(struct web_field *f, const char *label, int size) {
+    if (space && newlines == 0) put(' ', style_now);
+    space = 0;
+    int keep = link_now;
+    link_now = WEB_FIELD + (int)(f - D->fields);
+    f->start = D->len;
+    if (label) {
+        put('[', 0); put(WEB_BLANK, 0);                  /* (blanks that aren't spaces: a button isn't split over lines) */
+        for (const char *c = label; *c; c++) put(*c == ' ' ? WEB_BLANK : (unsigned char)*c, 0);
+        put(WEB_BLANK, 0); put(']', 0);
+    } else {
+        if (size < 4) size = 4;
+        if (size > 40) size = 40;
+        f->size = size;
+        for (int i = 0; i < size; i++) put(WEB_BLANK, 0);
+    }
+    link_now = keep;
+    space = 1;
+}
+
+/* The text up to </name> (tags dropped, spaces squeezed): a button's
+   label or a text area's contents. */
+static void inner_text(const char *s, const char *end, const char *close, char *out, int max) {
+    int n = 0, sp = 0;
+    while (s < end && !starts_ci(s, end, close)) {
+        if (*s == '<') { while (s < end && *s != '>') s++; s++; continue; }
+        unsigned cp;
+        if (*s == '&') { const char *e = s; cp = entity(&e, end); if (cp) s = e; else { cp = '&'; s++; } }
+        else cp = next_char((const unsigned char **)&s, (const unsigned char *)end);
+        if (cp == ' ' || cp == '\n' || cp == '\r' || cp == '\t' || cp == 0xA0) { sp = n > 0; continue; }
+        char one[2];
+        const char *c = spell(cp, one);
+        if (*c && sp && n < max - 1) { out[n++] = ' '; sp = 0; }
+        for (; *c && n < max - 1; c++) out[n++] = *c;
+    }
+    out[n] = 0;
+}
+
+static const char *find_ci(const char *s, const char *end, const char *what) {
+    while (s < end && !starts_ci(s, end, what)) s++;
+    return s;
+}
+
+/* <select>: the chosen option (or the first) is sent, as if hidden. */
+static void read_select(const char *s, const char *end, const char *name) {
+    const char *stop = find_ci(s, end, "</select");
+    char first[256] = "", chosen[256] = "";
+    int have_first = 0, have_chosen = 0;
+    struct tag o;
+    while (s < stop) {
+        if (*s != '<') { s++; continue; }
+        const char *at = s;
+        if (!read_tag(&s, stop, &o)) { s = at + 1; continue; }
+        if (o.closing || strcmp(o.name, "option")) continue;
+        char v[256];
+        if (o.value[0]) strcpy(v, o.value);
+        else inner_text(s, stop, "<", v, sizeof v);
+        if (!have_first) { strcpy(first, v); have_first = 1; }
+        if (o.selected && !have_chosen) { strcpy(chosen, v); have_chosen = 1; }
+    }
+    if (name[0]) add_field(WF_HIDDEN, name, have_chosen ? chosen : first);
 }
 
 /* <title>: the text until </title>, squeezed. */
@@ -424,6 +536,7 @@ int web_read_html(const char *src, long len, int html, struct web_doc *d) {
     D = d;
     style_now = link_now = col = space = pre = oom = 0;
     item_start = -1;
+    form_now = -1;
     newlines = 2;
     const char *s = src, *end = src + len;
     if (!html) {
@@ -455,14 +568,74 @@ int web_read_html(const char *src, long len, int html, struct web_doc *d) {
                 else while (s < end && !starts_ci(s, end, "</title")) s++;
                 continue;
             }
+            /* Forms: text boxes and buttons; the rest is sent as it is. */
+            if (!strcmp(t.name, "form")) {
+                line_break();
+                form_now = t.closing ? -1 : add_form(t.href, !strcmp(t.method, "post") || !strcmp(t.method, "POST"));
+                continue;
+            }
+            if (!t.closing && form_now >= 0 && !t.hidden) {
+                const char *ty = t.type;
+                if (!strcmp(t.name, "input")) {
+                    struct web_field *f;
+                    if (!strcmp(ty, "hidden")) add_field(WF_HIDDEN, t.aname, t.value);
+                    else if (!strcmp(ty, "checkbox") || !strcmp(ty, "radio")) { if (t.checked && t.aname[0]) add_field(WF_HIDDEN, t.aname, t.value[0] ? t.value : "on"); }
+                    else if (!strcmp(ty, "submit") || !strcmp(ty, "image")) {
+                        if ((f = add_field(WF_SUBMIT, t.aname, t.value))) field_cells(f, t.value[0] ? t.value : "Submit", 0);
+                    } else if (!ty[0] || !strcmp(ty, "text") || !strcmp(ty, "search") || !strcmp(ty, "email") || !strcmp(ty, "url") ||
+                               !strcmp(ty, "tel") || !strcmp(ty, "number") || !strcmp(ty, "password")) {
+                        if ((f = add_field(strcmp(ty, "password") ? WF_TEXT : WF_PASSWORD, t.aname, t.value))) {
+                            strncpy(f->hint, t.hint, sizeof f->hint - 1);
+                            field_cells(f, 0, t.size ? t.size : 24);
+                        }
+                    }
+                    continue;
+                }
+                if (!strcmp(t.name, "button") && strcmp(ty, "button") && strcmp(ty, "reset")) {
+                    char label[64];
+                    inner_text(s, end, "</button", label, sizeof label);
+                    struct web_field *f = add_field(WF_SUBMIT, t.aname, t.value);
+                    if (f) field_cells(f, label[0] ? label : "Submit", 0);
+                    s = find_ci(s, end, "</button");
+                    continue;
+                }
+                if (!strcmp(t.name, "textarea")) {
+                    char text[256];
+                    inner_text(s, end, "</textarea", text, sizeof text);
+                    struct web_field *f = add_field(WF_TEXT, t.aname, text);
+                    if (f) { strncpy(f->hint, t.hint, sizeof f->hint - 1); field_cells(f, 0, 32); }
+                    s = find_ci(s, end, "</textarea");
+                    continue;
+                }
+                if (!strcmp(t.name, "select")) {
+                    read_select(s, end, t.aname);
+                    s = find_ci(s, end, "</select");
+                    continue;
+                }
+            }
+            /* <meta http-equiv="refresh" content="0; url=...">: a page that sends you on. */
+            if (!strcmp(t.name, "meta") && t.refresh && !d->refresh[0]) {
+                const char *u = t.value;
+                while (*u && !starts_ci(u, u + strlen(u), "url=")) u++;
+                if (*u) {
+                    u += 4;
+                    while (*u == ' ' || *u == '\'' || *u == '"') u++;
+                    int k = 0;
+                    while (u[k] && u[k] != '\'' && u[k] != '"' && k < (int)sizeof d->refresh - 1) { d->refresh[k] = u[k]; k++; }
+                    d->refresh[k] = 0;
+                }
+                continue;
+            }
             if (!t.closing && is(&t, raw_tags)) {
                 char close[20] = "</";
                 memcpy(close + 2, t.name, strlen(t.name) + 1);
+                const char *from = s;
                 while (s < end && !starts_ci(s, end, close)) s++;
+                if (!strcmp(t.name, "script")) d->script_bytes += s - from;
                 continue;
             }
             if (!t.closing && !t.self_closing && !is(&t, void_tags)) {
-                int ad = looks_like_ad(t.classid);
+                int ad = web_hide_ads && looks_like_ad(t.classid);
                 if (ad || t.hidden || is(&t, skip_tags)) {
                     const char *after = s;
                     if (skip_element(&after, end, t.name)) { s = after; if (ad) d->ads_hidden++; continue; }
@@ -533,6 +706,7 @@ int web_read_html(const char *src, long len, int html, struct web_doc *d) {
 
 void web_doc_free(struct web_doc *d) {
     free(d->text); free(d->style); free(d->link);
+    free(d->fields); free(d->forms);
     for (int i = 0; i < d->nlinks; i++) free(d->links[i]);
     free(d->links);
     memset(d, 0, sizeof *d);

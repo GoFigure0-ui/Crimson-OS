@@ -49,4 +49,7 @@ void kbd_push(char c);
 char kbd_getkey(void);
 bool kbd_key_waiting(void);    /* a key is in the buffer (doesn't take it) */
 
+/* (Ed8 V5) Ctrl is being held, on any keyboard (for Ctrl+click). */
+bool kbd_ctrl_held(void);
+
 #endif

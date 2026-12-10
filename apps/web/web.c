@@ -130,6 +130,19 @@ int web_resolve(const char *base, const char *href, char *out, int max) {
 
 /* ---------- One connection, plain or encrypted ---------- */
 static int sock = -1;
+int (*web_poll)(void);
+static int stopping;
+
+/* Waits for data in short steps (up to 20 s), asking web_poll() in between
+   whether to stop. -31 = nothing came; -1000 = stopped. */
+static long recv_some(void *buf, long len) {
+    for (long waited = 0; ; waited += 100) {
+        long n = net_recv(sock, buf, len, 100);
+        if (n != -31) return n;
+        if (web_poll && web_poll()) { stopping = 1; return -1000; }
+        if (waited >= 20000) return -31;
+    }
+}
 
 static int bio_send(void *ctx, const unsigned char *buf, size_t len) {
     (void)ctx;
@@ -138,7 +151,7 @@ static int bio_send(void *ctx, const unsigned char *buf, size_t len) {
 }
 static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
     (void)ctx;
-    long n = net_recv(sock, buf, (long)len, 20000);
+    long n = recv_some(buf, (long)len);
     if (n == -31) return MBEDTLS_ERR_SSL_TIMEOUT;
     if (n < 0) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
     return (int)n;                                  /* 0: the other side closed */
@@ -238,7 +251,7 @@ static long conn_write(int enc, const char *buf, long len) {
 static long conn_read(int enc, char *buf, long max) {
     if (max > 65536) max = 65536;                   /* (the kernel takes up to 1 MB at a time) */
     for (;;) {
-        int r = enc ? mbedtls_ssl_read(&ssl, (unsigned char *)buf, (size_t)max) : (int)net_recv(sock, buf, max, 20000);
+        int r = enc ? mbedtls_ssl_read(&ssl, (unsigned char *)buf, (size_t)max) : (int)recv_some(buf, max);
         if (enc && (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE)) continue;
         if (enc && r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
         if (enc && r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
@@ -260,21 +273,36 @@ static void say(void (*note)(const char *), const char *fmt, const char *a) {
     note(m);
 }
 
-static long get_once(const struct web_url *u, struct web_page *pg, void (*note)(const char *)) {
+static long get_once(const struct web_url *u, const char *post, struct web_page *pg, void (*note)(const char *)) {
     int enc;
-    say(note, u->https ? "Connecting securely to %s..." : "Connecting to %s...", u->host);
+    say(note, u->https ? "Connecting securely to %s...  (Esc stops)" : "Connecting to %s...  (Esc stops)", u->host);
+    if (web_poll && web_poll()) { stopping = 1; return -1; }
     if (open_conn(u, &enc, pg)) return -1;
-    char req[1600];
-    int n = snprintf(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: CrimsonOS/8 (Browser)\r\n"
-                     "Accept: text/html, text/plain, */*\r\nAccept-Language: en\r\nConnection: close\r\n\r\n", u->path, u->host);
-    if (conn_write(enc, req, n) < 0) { snprintf(pg->error, sizeof pg->error, "Couldn't send the request."); close_conn(enc); return -1; }
-    say(note, "Waiting for %s...", u->host);
-    long total = 0;
+    char req[1800];
+    int plen = post ? (int)strlen(post) : 0;
+    int n = snprintf(req, sizeof req, "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: CrimsonOS/8 (Browser)\r\n"
+                     "Accept: text/html, text/plain, */*\r\nAccept-Language: en\r\nConnection: close\r\n",
+                     post ? "POST" : "GET", u->path, u->host);
+    if (post) n += snprintf(req + n, sizeof req - (size_t)n, "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n", plen);
+    n += snprintf(req + n, sizeof req - (size_t)n, "\r\n");
+    if (conn_write(enc, req, n) < 0 || (plen && conn_write(enc, post, plen) < 0)) {
+        snprintf(pg->error, sizeof pg->error, "Couldn't send the request."); close_conn(enc); return -1;
+    }
+    say(note, "Waiting for %s...  (Esc stops)", u->host);
+    long total = 0, told = 0, told_at = uptime_ms();
     for (;;) {
         if (total >= WEB_PAGE_MAX - 1) break;                       /* only the first 4 MB is kept */
+        if (web_poll && web_poll()) { stopping = 1; close_conn(enc); return -1; }
+        if (note && total - told >= 32768 && uptime_ms() - told_at >= 300) {
+            char m[300];
+            snprintf(m, sizeof m, "Getting %s: %ld KB so far...  (Esc stops)", u->host, total / 1024);
+            note(m);
+            told = total; told_at = uptime_ms();
+        }
         long r = conn_read(enc, pg->data + total, WEB_PAGE_MAX - 1 - total);
         if (r == 0) break;
         if (r < 0) {
+            if (stopping) { close_conn(enc); return -1; }
             if (!total) { snprintf(pg->error, sizeof pg->error, "No answer came from %s.", u->host); close_conn(enc); return -1; }
             break;
         }
@@ -321,9 +349,12 @@ static long unchunk(char *b, long len) {
     return out;
 }
 
-int web_get(const char *address, struct web_page *pg, void (*note)(const char *)) {
+int web_get(const char *address, struct web_page *pg, void (*note)(const char *)) { return web_send(address, 0, pg, note); }
+
+int web_send(const char *address, const char *post, struct web_page *pg, void (*note)(const char *)) {
     pg->error[0] = pg->secure[0] = pg->type[0] = 0;
-    pg->status = 0; pg->refused = 0; pg->body = 0; pg->body_len = pg->len = 0;
+    pg->status = 0; pg->refused = 0; pg->stopped = 0; pg->body = 0; pg->body_len = pg->len = 0;
+    stopping = 0;
     if (!pg->data && !(pg->data = malloc(WEB_PAGE_MAX))) { snprintf(pg->error, sizeof pg->error, "Not enough memory."); return -1; }
     struct web_url u;
     if (!web_parse_url(address, &u)) { snprintf(pg->error, sizeof pg->error, "That doesn't look like a web address."); return -1; }
@@ -331,8 +362,11 @@ int web_get(const char *address, struct web_page *pg, void (*note)(const char *)
     for (int hop = 0; hop < 6; hop++) {
         web_url_text(&u, pg->url, sizeof pg->url);
         pg->secure[0] = 0;
-        long len = get_once(&u, pg, note);
-        if (len < 0) return -1;
+        long len = get_once(&u, post, pg, note);
+        if (len < 0) {
+            if (stopping) { pg->stopped = 1; snprintf(pg->error, sizeof pg->error, "Stopped."); }
+            return -1;
+        }
         pg->len = len;
         char *body = strstr(pg->data, "\r\n\r\n");
         if (!body) { snprintf(pg->error, sizeof pg->error, "That didn't look like a web page (no HTTP answer)."); return -1; }
@@ -349,6 +383,7 @@ int web_get(const char *address, struct web_page *pg, void (*note)(const char *)
                 return -1;
             }
             say(note, "Moved to %s", next);
+            post = 0;                                           /* a form's answer is fetched plainly */
             continue;
         }
         pg->body = body;

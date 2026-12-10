@@ -1432,7 +1432,7 @@ static void press(int x, int y) {
         if (w->canvas && inside(x, y, w->x + CV_SIDE, w->y + CV_TOP, w->cw, w->ch)) {   /* in its picture */
             capture = i;
             cap_x = x; cap_y = y;
-            push_event(w, WM_EV_DOWN, x - w->x - CV_SIDE, y - w->y - CV_TOP, buttons);
+            push_event(w, WM_EV_DOWN, x - w->x - CV_SIDE, y - w->y - CV_TOP, buttons | (kbd_ctrl_held() ? 0x100 : 0));
             return;
         }
         int e = edges_at(w, x, y);

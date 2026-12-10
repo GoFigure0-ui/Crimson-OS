@@ -23,6 +23,7 @@ struct web_page {
     char  secure[400];      /* "TLSv1.3, ..., certificate for ..." or "" if not encrypted */
     char  error[700];       /* why it failed, if it did */
     int   refused;          /* 1 = the site couldn't prove who it is */
+    int   stopped;          /* 1 = web_poll() said stop */
     long  ms;               /* how long it took */
 };
 #define WEB_PAGE_MAX (4L << 20)
@@ -31,6 +32,10 @@ struct web_page {
    -1 = failed (pg->error says why). note(), if given, hears what's going
    on ("Connecting to ...", "Moved to ..."). */
 int web_get(const char *address, struct web_page *pg, void (*note)(const char *));
+/* (Ed8 V6) The same, sending a form: post = its fields ("a=1&b=2"), or 0 for an ordinary GET. */
+int web_send(const char *address, const char *post, struct web_page *pg, void (*note)(const char *));
+/* (Ed8 V6) Called often while waiting for a page; return 1 to stop loading. */
+extern int (*web_poll)(void);
 
 /* ---------- Reading HTML (html.c) ----------
    The page as text: one byte per character (code page 437), '\n' ends a
@@ -38,6 +43,19 @@ int web_get(const char *address, struct web_page *pg, void (*note)(const char *)
    a style and the link it belongs to (0 = none, n = links[n - 1]). */
 #define WEB_RULE   0x01
 #define WEB_BULLET 0x07          /* the round bullet in code page 437 */
+#define WEB_BLANK  0xFF          /* a form's text box, one per place (a blank that isn't a space) */
+#define WEB_FIELD  0x8000        /* link numbers from here up are form fields: WEB_FIELD + field number */
+
+/* (Ed8 V6) Forms: a page's text boxes and buttons. Hidden fields and the
+   chosen <select> options are sent but not shown. */
+enum { WF_TEXT, WF_PASSWORD, WF_HIDDEN, WF_SUBMIT };
+struct web_field {
+    int  form, type, size;  /* size: a text box's width in characters */
+    long start;             /* where it is in the text (-1 = not shown) */
+    char name[64], value[256], hint[64];
+};
+struct web_form { char action[1100]; int post; };
+extern int web_hide_ads;     /* 1 (the default): leave out what's plainly an advert */
 enum { WS_NORMAL = 0, WS_HEAD = 1, WS_BOLD = 2, WS_DIM = 4, WS_PRE = 8 };
 struct web_doc {
     unsigned char  *text, *style;
@@ -46,6 +64,10 @@ struct web_doc {
     char **links; int nlinks, links_room;
     char title[160];
     int  ads_hidden;         /* parts that looked like adverts, left out */
+    struct web_field *fields; int nfields, fields_room;
+    struct web_form  *forms;  int nforms, forms_room;
+    long script_bytes;       /* how much of the page was JavaScript */
+    char refresh[1100];      /* <meta http-equiv="refresh">: where the page sends you */
 };
 /* html = 0: plain text. 0 = done, -1 = out of memory. */
 int  web_read_html(const char *src, long len, int html, struct web_doc *d);

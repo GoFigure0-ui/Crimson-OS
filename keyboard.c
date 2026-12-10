@@ -51,6 +51,8 @@ static const char keymap_shift[58] = {
 static bool shift = false;
 static bool ctrl = false;
 static bool extended = false;
+extern bool usbkbd_ctrl_held(void);
+bool kbd_ctrl_held(void) { return ctrl || usbkbd_ctrl_held(); }
 
 /* Keys go to the console that has the focus (the active window). */
 void kbd_push(char c) {

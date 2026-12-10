@@ -1,5 +1,5 @@
-/* browser.c — the Browser (Edition 8 V5): web pages in a window, as text,
-   with links you can click.
+/* browser.c — the Browser (Edition 8 V5; tabs and the rest in V6): web
+   pages in a window, as text, with links you can click.
 
      browser [address]
 
@@ -8,144 +8,339 @@
    text (apps/web/html.c): no pictures, no scripts, and adverts left out
    where they're plain to see. Accented letters show as themselves.
 
-   Mouse: click a link to follow it; the wheel scrolls.
+   Tabs: as many as you like. One you haven't looked at for a while (20
+   minutes, or as Settings says) falls asleep: its page is let go to save
+   memory, and it's loaded again when you come back to it. The tab on
+   screen never sleeps, and nor does one with a form you've typed into.
+
+   The menu (top right) has saved sites, history, all tabs, downloads
+   (pages saved to /downloads), find, and settings, which are kept in
+   /browser. Its pages are the Browser's own ("about:..."), and a web page
+   can't open them, or files on this computer.
+
+   Mouse: click a link to follow it, Ctrl+click to open it in a new tab;
+          the wheel scrolls; drag in the address to select.
    Keys:  arrows, Page Up/Down, Space, Home/End scroll; Tab picks the next
           link and Enter follows it; Backspace goes back; Ctrl+L types an
-          address; Ctrl+R loads the page again. */
+          address (or something to search for); Ctrl+R loads the page
+          again; Esc stops loading; Ctrl+T / Ctrl+W open / close a tab;
+          Ctrl+D saves the site; Ctrl+F finds; Ctrl+S saves the page. */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "myos.h"
 #include "web.h"
 
-#define BAR_H    34
-#define STATUS_H 22
-#define LINE_H   18
-#define MARGIN   12
-#define SCROLL_W 10
+#define BAR_H     34
+#define TABS_Y    36
+#define TABS_H    24
+#define TOP_Y     (TABS_Y + TABS_H + 4)
+#define STATUS_H  22
+#define MARGIN    12
+#define SCROLL_W  10
 #define LINK_COLOUR 0xFF5577
-#define HISTORY  50
+#define TAB_MIN   110
+#define TAB_MAX   220
+#define MENU_W    300
+#define ITEM_H    24
+#define DIR       "/browser"
+#define DOWNLOADS "/downloads"
 
 static struct picture pic;
 static const unsigned char *font;
 static struct web_page pg;
-static struct web_doc doc;
-static struct web_line *lines;
-static long nlines, top;
-static char url[1100];                     /* the page shown ("about:start", "file:/x", "https://...") */
-static char history[HISTORY][1100];
-static int hist_n, hist_at = -1;
+
+/* ---------- Tabs ---------- */
+struct tab {
+    char url[1100], title[160];
+    struct web_doc doc;
+    int awake;                     /* its page is in memory */
+    int edited;                    /* something typed into a form: it mustn't sleep */
+    struct web_line *lines;
+    long nlines, top;
+    int laid;                      /* the width (in characters) its lines were made for */
+    long keep;                     /* while asleep: where in the text it was scrolled to */
+    char **hist; int hist_n, hist_at, hist_room;
+    long seen;                     /* when it was last on screen */
+    char status[300]; int bad;     /* its bottom line */
+};
+static struct tab **tabs;
+static int ntabs, cur, first_tab;
+#define T (tabs[cur])
+
+/* ---------- Settings (kept in /browser/settings) ---------- */
+static const struct { const char *name, *url; } engines[] = {
+    { "DuckDuckGo", "https://html.duckduckgo.com/html/?q=" },
+    { "Wikipedia",  "https://en.wikipedia.org/w/index.php?search=" },
+    { "Mojeek",     "https://www.mojeek.com/search?q=" } };
+#define ENGINES 3
+static struct { char home[1100]; int engine, ads, big, sleep_min, history; } set = { "about:start", 0, 1, 0, 20, 1 };
+
+/* ---------- What has the keys, and what's going on ---------- */
+enum { F_PAGE, F_ADDRESS, F_FIELD, F_FIND };
+static int focus;
 static struct text_box address;
-static int typing;                         /* the address box has the keys */
-static int fresh;                          /* ... and the first letter typed replaces the address */
-static int hover;                          /* the link under the mouse (0 = none) */
-static long chosen = -1;                   /* Tab's link: where it starts in the text */
-static char status[300];
-static int status_bad;                     /* show the status in red */
+static int addr_drag, addr_press_x;   /* selecting in the address with the mouse (2 = the first click selected it all) */
+static int field = -1;                /* the form field being typed into */
+static int hover;                     /* the link (or field) under the mouse */
+static long chosen = -1;              /* Tab's link: where it starts in the text */
+static int menu_open, loading, refresh_hops;
+static char find_text[64];
+static long find_at = -1, find_count, find_index;
+static int S = 1;                     /* text size: 1 normal, 2 large */
+#define CW (8 * S)
+#define LH (18 * S)
+
+static int starts_ci(const char *s, const char *p) {
+    for (; *p; s++, p++) { char x = *s; if (x >= 'A' && x <= 'Z') x += 32; if (x != *p) return 0; }
+    return 1;
+}
+static int is_web(const char *u) { return !starts_ci(u, "about:") && !starts_ci(u, "file:"); }
+static char *strdup_(const char *s) {
+    size_t n = strlen(s);
+    char *c = malloc((long)n + 1);
+    if (c) memcpy(c, s, n + 1);
+    return c;
+}
 
 /* ---------- Where things are ---------- */
-static int content_y(void) { return BAR_H + 6; }
-static int rows(void) { int r = (pic.height - STATUS_H - content_y() - 4) / LINE_H; return r < 1 ? 1 : r; }
-static int cols(void) { int c = (pic.width - 2 * MARGIN - SCROLL_W) / 8; return c < 8 ? 8 : c; }
-static int btn_x(int i) { return 6 + i * 34; }                       /* back, forward, reload */
-static int go_x(void) { return pic.width - 6 - 40; }
-static int addr_x(void) { return btn_x(3) + 2; }
-static int addr_w(void) { return go_x() - 6 - addr_x(); }
+static int rows(void) { int r = (pic.height - STATUS_H - TOP_Y - 4) / LH; return r < 1 ? 1 : r; }
+static int cols(void) { int c = (pic.width - 2 * MARGIN - SCROLL_W) / CW; return c < 8 ? 8 : c; }
+static int btn_x(int i) { return 6 + i * 34; }                        /* back, forward, reload/stop */
+static int menu_x(void)  { return pic.width - 6 - 30; }
+static int go_x(void)    { return menu_x() - 6 - 40; }
+static int clear_x(void) { return go_x() - 6 - 22; }
+static int addr_x(void)  { return btn_x(3) + 2; }
+static int addr_w(void)  { return clear_x() - 2 - addr_x(); }
+static int plus_x(void)  { return pic.width - 6 - 26; }
+
+/* The tab strip: where the first shown tab starts, how wide tabs are, how
+   many fit, and whether the arrows are needed (when they don't all fit). */
+static void strip(int *x0, int *tw, int *fit, int *arrows) {
+    int room = plus_x() - 4 - 6;
+    if (ntabs * TAB_MIN <= room) {
+        int w = room / (ntabs ? ntabs : 1);
+        *tw = w > TAB_MAX ? TAB_MAX : w;
+        *x0 = 6; *fit = ntabs; *arrows = 0;
+        first_tab = 0;
+        return;
+    }
+    *arrows = 1;
+    *x0 = 6 + 20;
+    *tw = TAB_MIN;
+    *fit = (room - 40) / TAB_MIN;
+    if (*fit < 1) *fit = 1;
+    if (cur < first_tab) first_tab = cur;
+    if (cur >= first_tab + *fit) first_tab = cur - *fit + 1;
+    if (first_tab > ntabs - *fit) first_tab = ntabs - *fit;
+    if (first_tab < 0) first_tab = 0;
+}
 
 /* ---------- Drawing ---------- */
-static void glyph(int x, int y, unsigned char c, unsigned fg, int bold) {
-    const unsigned char *g = font + c * 16;
+static void block(int x, int y, int w, int h, unsigned c) { fill_rect(&pic, x, y, w, h, c); }
+
+static void glyph(int x, int y, unsigned char ch, unsigned fg, int bold, int s) {
+    const unsigned char *g = font + ch * 16;
     for (int r = 0; r < 16; r++) {
-        int py = y + r;
-        if (py < 0 || py >= pic.height) continue;
-        unsigned *row = pic.pixels + (long)py * pic.width;
-        for (int i = 0; i < 8 + bold; i++) {
-            int on = (i < 8 && (g[r] & (0x80 >> i))) || (bold && i > 0 && (g[r] & (0x80 >> (i - 1))));
-            int px = x + i;
-            if (on && px >= 0 && px < pic.width) row[px] = fg;
+        unsigned bits = g[r];
+        if (bold) bits |= bits >> 1;
+        if (!bits) continue;
+        for (int i = 0; i < 8; i++) {
+            if (!(bits & (0x80u >> i))) continue;
+            int px = x + i * s, py = y + r * s;
+            if (s == 1) {
+                if (px >= 0 && py >= 0 && px < pic.width && py < pic.height) pic.pixels[(long)py * pic.width + px] = fg;
+            } else block(px, py, s, s, fg);
         }
     }
 }
 
 static void text_at(int x, int y, const char *s, unsigned fg, int max_chars) {
-    for (int i = 0; s[i] && i < max_chars; i++) glyph(x + i * 8, y, (unsigned char)s[i], fg, 0);
+    for (int i = 0; s[i] && i < max_chars; i++) glyph(x + i * 8, y, (unsigned char)s[i], fg, 0, 1);
 }
 
 static void keep_in_range(void) {
-    long most = nlines - rows();
-    if (top > most) top = most;
-    if (top < 0) top = 0;
+    long most = T->nlines - rows();
+    if (T->top > most) T->top = most;
+    if (T->top < 0) T->top = 0;
+}
+
+static char lower(unsigned char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c; }
+static int find_len(void) { return (int)strlen(find_text); }
+static int match_at(long at) {
+    int n = find_len();
+    if (!n || at + n > T->doc.len) return 0;
+    for (int i = 0; i < n; i++) if (lower(T->doc.text[at + i]) != lower((unsigned char)find_text[i])) return 0;
+    return 1;
+}
+
+static void draw_field_cell(int x, int y, struct web_field *f, long at, int ln) {
+    int k = (int)(at - f->start);
+    if (f->type == WF_SUBMIT) {
+        unsigned bg = ln == hover ? UI_FG : 0x3A3A3A;
+        block(x, y - 1, CW, LH - 2, bg);
+        glyph(x, y, T->doc.text[at], ln == hover ? UI_BG : UI_WHITE, 0, S);
+        return;
+    }
+    int typing = focus == F_FIELD && field == ln - WEB_FIELD;
+    block(x, y - 1, CW, LH - 2, typing ? 0x2A2A2A : 0x1A1A1A);
+    block(x, y + 16 * S, CW, 1, typing ? UI_FG : UI_DIM);
+    int vl = (int)strlen(f->value);
+    int from = typing && vl >= f->size ? vl - f->size + 1 : 0;
+    int i = from + k;
+    if (i < vl) glyph(x, y, f->type == WF_PASSWORD ? '*' : (unsigned char)f->value[i], UI_WHITE, 0, S);
+    else if (!vl && !typing && k < (int)strlen(f->hint)) glyph(x, y, (unsigned char)f->hint[k], UI_DIM, 0, S);
+    if (typing && i == vl) block(x, y, 2, 16 * S, UI_RED);
 }
 
 static void draw_page(void) {
-    int y0 = content_y(), h = pic.height - STATUS_H - y0;
-    fill_rect(&pic, 0, y0, pic.width, h, UI_BG);
+    int y0 = TOP_Y, h = pic.height - STATUS_H - y0;
+    block(0, y0, pic.width, h, UI_BG);
     keep_in_range();
-    int r = rows();
-    for (int i = 0; i < r && top + i < nlines; i++) {
-        const struct web_line *l = &lines[top + i];
-        int y = y0 + 2 + i * LINE_H;
-        if (l->len == 1 && doc.text[l->start] == WEB_RULE) {
-            fill_rect(&pic, MARGIN, y + 8, cols() * 8, 1, UI_DIM);
-            continue;
-        }
+    struct web_doc *d = &T->doc;
+    int r = rows(), fl = find_len();
+    for (int i = 0; i < r && T->top + i < T->nlines; i++) {
+        const struct web_line *l = &T->lines[T->top + i];
+        int y = y0 + 2 + i * LH;
+        if (l->len == 1 && d->text[l->start] == WEB_RULE) { block(MARGIN, y + LH / 2, cols() * CW, 1, UI_DIM); continue; }
+        if (fl && focus == F_FIND)                         /* find: every match, behind its letters */
+            for (int c = 0; c < l->len; c++)
+                if (match_at(l->start + c)) {
+                    int x = MARGIN + (l->indent + c) * CW, n = fl;
+                    if (c + n > l->len) n = l->len - c;
+                    block(x, y - 1, n * CW, LH - 2, l->start + c == find_at ? 0xC08000 : 0x5A4200);
+                }
         for (int c = 0; c < l->len; c++) {
             long at = l->start + c;
-            int st = doc.style[at], ln = doc.link[at], x = MARGIN + (l->indent + c) * 8;
+            int st = d->style[at], ln = d->link[at], x = MARGIN + (l->indent + c) * CW;
+            if (ln >= WEB_FIELD) {
+                if (ln - WEB_FIELD < d->nfields) draw_field_cell(x, y, &d->fields[ln - WEB_FIELD], at, ln);
+                continue;
+            }
             unsigned fg = (st & (WS_HEAD | WS_BOLD)) ? UI_WHITE : (st & WS_DIM) ? UI_DIM : UI_FG;
             if (ln) {
-                int picked = chosen >= 0 && doc.link[chosen] == ln;
+                int picked = chosen >= 0 && d->link[chosen] == ln;
                 fg = picked ? UI_BG : ln == hover ? UI_WHITE : LINK_COLOUR;
-                if (picked) fill_rect(&pic, x, y - 1, 8, 18, LINK_COLOUR);
-                fill_rect(&pic, x, y + 15, 8, 1, fg);
+                if (picked) block(x, y - 1, CW, LH, LINK_COLOUR);
+                block(x, y + 15 * S, CW, S, fg);
             }
-            glyph(x, y, doc.text[at], fg, (st & WS_HEAD) != 0);
+            if (d->text[at] != ' ') glyph(x, y, d->text[at], fg, (st & WS_HEAD) != 0, S);
         }
     }
-    /* The scroll bar. */
-    int sx = pic.width - SCROLL_W - 2;
-    if (nlines > r) {
-        int th = (int)((long)h * r / nlines);
+    if (!T->awake) text_at(MARGIN, y0 + 8, "Loading...", UI_DIM, 20);
+    int sx = pic.width - SCROLL_W - 2;                     /* the scroll bar */
+    if (T->nlines > r) {
+        int th = (int)((long)h * r / T->nlines);
         if (th < 20) th = 20;
-        int ty = y0 + (int)((long)(h - th) * top / (nlines - r));
-        fill_rect(&pic, sx + 3, y0, 2, h, 0x202020);
-        fill_rect(&pic, sx, ty, SCROLL_W - 2, th, UI_DIM);
+        int ty = y0 + (int)((long)(h - th) * T->top / (T->nlines - r));
+        block(sx + 3, y0, 2, h, 0x202020);
+        block(sx, ty, SCROLL_W - 2, th, UI_DIM);
     }
 }
 
 static void draw_status(void) {
     int y = pic.height - STATUS_H;
-    fill_rect(&pic, 0, y, pic.width, STATUS_H, 0x111111);
-    fill_rect(&pic, 0, y, pic.width, 1, 0x333333);
+    block(0, y, pic.width, STATUS_H, 0x111111);
+    block(0, y, pic.width, 1, 0x333333);
     int room = (pic.width - 16) / 8;
+    if (focus == F_FIND) {
+        char m[200];
+        if (!find_text[0]) snprintf(m, sizeof m, "Find: _   (type a word; Enter: next; Esc: close)");
+        else if (!find_count) snprintf(m, sizeof m, "Find: %s_   not on this page", find_text);
+        else snprintf(m, sizeof m, "Find: %s_   %ld of %ld   (Enter: next; Esc: close)", find_text, find_index, find_count);
+        text_at(8, y + 4, m, find_text[0] && !find_count ? UI_RED : UI_WHITE, room);
+        return;
+    }
     char right[40] = "";
-    if (doc.ads_hidden && !hover) snprintf(right, sizeof right, "%d advert%s left out", doc.ads_hidden, doc.ads_hidden == 1 ? "" : "s");
+    if (T->doc.ads_hidden && !hover) snprintf(right, sizeof right, "%d advert%s left out", T->doc.ads_hidden, T->doc.ads_hidden == 1 ? "" : "s");
     int rl = (int)strlen(right);
     if (rl) text_at(pic.width - 8 - rl * 8, y + 4, right, UI_DIM, rl);
     char msg[1200];
-    unsigned fg = status_bad ? UI_RED : UI_FG;
-    if (hover && hover <= doc.nlinks) {
-        const char *href = doc.links[hover - 1];
-        if (!web_resolve(url, href, msg, sizeof msg)) snprintf(msg, sizeof msg, "%s", href);
+    unsigned fg = T->bad ? UI_RED : UI_FG;
+    if (hover >= WEB_FIELD && hover - WEB_FIELD < T->doc.nfields) {
+        struct web_field *f = &T->doc.fields[hover - WEB_FIELD];
+        snprintf(msg, sizeof msg, "%s", f->type == WF_SUBMIT ? "A button: click it to send the form."
+                                                              : "A box to type in: click it, type, and Enter sends the form.");
         fg = UI_WHITE;
-    } else snprintf(msg, sizeof msg, "%s", status);
+    } else if (hover && hover <= T->doc.nlinks) {
+        const char *href = T->doc.links[hover - 1];
+        if (starts_ci(href, "about:")) snprintf(msg, sizeof msg, "%s", href);
+        else if (!web_resolve(T->url, href, msg, sizeof msg)) snprintf(msg, sizeof msg, "%s", href);
+        fg = UI_WHITE;
+    } else snprintf(msg, sizeof msg, "%s", T->status);
     text_at(8, y + 4, msg, fg, room - (rl ? rl + 2 : 0));
 }
 
+static void draw_tabs(void) {
+    block(0, TABS_Y, pic.width, TOP_Y - TABS_Y, UI_BG);
+    block(0, TOP_Y - 2, pic.width, 1, 0x333333);
+    int x0, tw, fit, arrows;
+    strip(&x0, &tw, &fit, &arrows);
+    if (arrows) {
+        ui_button(&pic, 6, TABS_Y, 16, TABS_H, "\x11", cur > 0 ? UI_NORMAL : UI_OFF);
+        ui_button(&pic, plus_x() - 4 - 16, TABS_Y, 16, TABS_H, "\x10", cur < ntabs - 1 ? UI_NORMAL : UI_OFF);
+    }
+    for (int k = 0; k < fit && first_tab + k < ntabs; k++) {
+        int i = first_tab + k, x = x0 + k * tw, w = tw - 4;
+        struct tab *t = tabs[i];
+        int on = i == cur;
+        block(x, TABS_Y, w, TABS_H, on ? 0x2A0F18 : UI_BG);
+        if (on) block(x, TABS_Y, w, 2, UI_RED);
+        else draw_rect(&pic, x, TABS_Y, w, TABS_H, 0x333333);
+        char title[40];
+        const char *name = on && loading ? "Loading..." : t->title[0] ? t->title
+                         : (t->url[0] && strcmp(t->url, "about:start")) ? t->url : "New tab";
+        int fitc = (w - 8 - 16) / 8;
+        if (fitc > 39) fitc = 39;
+        if (fitc < 1) fitc = 1;
+        int n = 0;
+        while (name[n] && n < fitc) { title[n] = name[n]; n++; }
+        if (name[n] && n > 2) { title[n - 1] = '.'; title[n - 2] = '.'; }
+        title[n] = 0;
+        text_at(x + 6, TABS_Y + 4, title, on ? UI_WHITE : t->awake ? UI_FG : UI_DIM, fitc);
+        text_at(x + w - 13, TABS_Y + 4, "x", on ? UI_FG : UI_DIM, 1);
+    }
+    ui_button(&pic, plus_x(), TABS_Y, 26, TABS_H, "+", UI_NORMAL);
+}
+
 static void draw_bar(void) {
-    fill_rect(&pic, 0, 0, pic.width, BAR_H + 6, UI_BG);
-    ui_button(&pic, btn_x(0), 6, 30, 24, "\x1B", hist_at > 0 ? UI_NORMAL : UI_OFF);
-    ui_button(&pic, btn_x(1), 6, 30, 24, "\x1A", hist_at < hist_n - 1 ? UI_NORMAL : UI_OFF);
-    ui_button(&pic, btn_x(2), 6, 30, 24, "R", UI_NORMAL);
-    text_box_draw(&pic, &address, addr_x(), 7, addr_w(), typing);
+    block(0, 0, pic.width, BAR_H + 2, UI_BG);
+    ui_button(&pic, btn_x(0), 6, 30, 24, "\x1B", T->hist_at > 0 ? UI_NORMAL : UI_OFF);
+    ui_button(&pic, btn_x(1), 6, 30, 24, "\x1A", T->hist_at < T->hist_n - 1 ? UI_NORMAL : UI_OFF);
+    ui_button(&pic, btn_x(2), 6, 30, 24, loading ? "X" : "R", loading ? UI_ACTIVE : UI_NORMAL);
+    text_box_draw(&pic, &address, addr_x(), 7, addr_w(), focus == F_ADDRESS);
+    ui_button(&pic, clear_x(), 7, 22, 22, "x", address.len ? UI_NORMAL : UI_OFF);
     ui_button(&pic, go_x(), 6, 40, 24, "Go", UI_NORMAL);
-    fill_rect(&pic, 0, BAR_H + 2, pic.width, 1, 0x333333);
+    ui_button(&pic, menu_x(), 6, 30, 24, "\xF0", menu_open ? UI_ACTIVE : UI_NORMAL);
+}
+
+/* The menu, over the page at the top right. */
+static const char *const menu_items[][2] = {
+    { "New tab", "Ctrl+T" }, { "Save this site", "Ctrl+D" }, { "Saved sites", "" }, { "History", "" },
+    { "All tabs", "" }, { "Downloads", "" }, { "Save page to Downloads", "Ctrl+S" }, { "Find on page", "Ctrl+F" },
+    { "Home page", "" }, { "Make this the home page", "" }, { "Settings", "" } };
+#define MENU_N 11
+static int menu_left(void) { return pic.width - 6 - MENU_W; }
+static int menu_h(void) { return MENU_N * ITEM_H + 8; }
+
+static void draw_menu(void) {
+    int x = menu_left(), y = BAR_H;
+    block(x, y, MENU_W, menu_h(), 0x161616);
+    draw_rect(&pic, x, y, MENU_W, menu_h(), UI_FG);
+    for (int i = 0; i < MENU_N; i++) {
+        int iy = y + 4 + i * ITEM_H;
+        text_at(x + 12, iy + 4, menu_items[i][0], UI_WHITE, 30);
+        int kl = (int)strlen(menu_items[i][1]);
+        text_at(x + MENU_W - 12 - kl * 8, iy + 4, menu_items[i][1], UI_DIM, kl);
+    }
 }
 
 static void draw_all(void) {
     draw_bar();
+    draw_tabs();
     draw_page();
     draw_status();
+    if (menu_open) draw_menu();
     window_show(&pic);
 }
 
@@ -155,139 +350,543 @@ static void show_status(void) {
 }
 
 static void say(const char *m, int bad) {
-    snprintf(status, sizeof status, "%s", m);
-    status_bad = bad;
+    snprintf(T->status, sizeof T->status, "%s", m);
+    T->bad = bad;
     show_status();
 }
 
-/* While a page loads: what's going on. */
 static void loading_note(const char *m) { say(m, 0); }
 
-/* ---------- Pages ---------- */
-static void layout(void) {
-    long keep = (lines && top < nlines) ? lines[top].start : 0;
-    free(lines);
-    lines = 0;
-    nlines = web_wrap(&doc, cols(), &lines);
-    top = 0;
-    for (long i = 0; i < nlines; i++) if (lines[i].start <= keep) top = i; else break;
-    keep_in_range();
-}
-
-static void set_doc(const char *src, long len, int html) {
-    web_doc_free(&doc);
-    if (web_read_html(src, len, html, &doc)) {
-        web_doc_free(&doc);
-        static const char none[] = "<h1>Not enough memory</h1><p>This page is too big to show.";
-        web_read_html(none, sizeof none - 1, 1, &doc);
-    }
-    hover = 0;
-    chosen = -1;
-    free(lines);
-    lines = 0;
-    top = 0;
-    layout();
+static void set_title(void) {
     char t[200];
-    snprintf(t, sizeof t, "%s", doc.title[0] ? doc.title : "Browser");
+    snprintf(t, sizeof t, "%s", T->title[0] ? T->title : "Browser");
     window_title(t, "Browser");
 }
 
-/* Text for an HTML page we make ourselves: & < > made safe. */
-static int escaped(char *out, int max, const char *s) {
-    int n = 0;
-    for (; *s && n < max - 6; s++) {
-        const char *e = *s == '&' ? "&amp;" : *s == '<' ? "&lt;" : *s == '>' ? "&gt;" : *s == '\n' ? "<br>" : 0;
-        if (e) { int l = (int)strlen(e); memcpy(out + n, e, (size_t)l); n += l; }
-        else out[n++] = *s;
+/* ---------- Pages ---------- */
+static void layout(struct tab *t) {
+    long keep = (t->lines && t->top < t->nlines) ? t->lines[t->top].start : t->keep;
+    free(t->lines);
+    t->lines = 0;
+    t->nlines = web_wrap(&t->doc, cols(), &t->lines);
+    t->laid = cols();
+    t->top = 0;
+    for (long i = 0; i < t->nlines; i++) if (t->lines[i].start <= keep) t->top = i; else break;
+    if (t == T) keep_in_range();
+}
+
+static void set_doc(const char *src, long len, int html) {
+    web_doc_free(&T->doc);
+    if (web_read_html(src, len, html, &T->doc)) {
+        web_doc_free(&T->doc);
+        static const char none[] = "<h1>Not enough memory</h1><p>This page is too big to show.";
+        web_read_html(none, sizeof none - 1, 1, &T->doc);
     }
-    out[n] = 0;
+    T->awake = 1;
+    T->edited = 0;
+    hover = 0;
+    chosen = -1;
+    field = -1;
+    find_at = -1;
+    if (focus == F_FIELD || focus == F_FIND) focus = F_PAGE;
+    free(T->lines);
+    T->lines = 0;
+    T->top = 0;
+    T->keep = 0;
+    layout(T);
+    snprintf(T->title, sizeof T->title, "%s", T->doc.title);
+    set_title();
+}
+
+/* A page we write ourselves, in a buffer that grows as needed. */
+static char *ab;
+static long ab_len, ab_room;
+static void ab_add(const char *s) {
+    long n = (long)strlen(s);
+    if (ab_len + n + 1 > ab_room) {
+        long room = ab_room ? ab_room * 2 : 16384;
+        while (room < ab_len + n + 1) room *= 2;
+        char *b = realloc(ab, (size_t)room);
+        if (!b) return;
+        ab = b; ab_room = room;
+    }
+    memcpy(ab + ab_len, s, (size_t)n + 1);
+    ab_len += n;
+}
+static void ab_esc(const char *s) {                    /* & < > " made safe */
+    char one[2] = { 0, 0 };
+    for (; *s; s++) {
+        if (*s == '&') ab_add("&amp;"); else if (*s == '<') ab_add("&lt;"); else if (*s == '>') ab_add("&gt;");
+        else if (*s == '"') ab_add("&quot;"); else if (*s == '\n') ab_add("<br>");
+        else { one[0] = *s; ab_add(one); }
+    }
+}
+static void ab_link(const char *href, const char *text) { ab_add("<a href=\""); ab_esc(href); ab_add("\">"); ab_esc(text); ab_add("</a>"); }
+static void ab_start(void) { ab_len = 0; if (ab) ab[0] = 0; }
+static void ab_show(void) { set_doc(ab ? ab : "", ab_len, 1); }
+
+static void show_problem(const char *heading, const char *message) {
+    ab_start();
+    ab_add("<title>"); ab_esc(heading); ab_add("</title><h1>"); ab_esc(heading); ab_add("</h1><p>");
+    ab_esc(message); ab_add("</p>");
+    ab_show();
+}
+
+/* ---------- Files in /browser ---------- */
+static char *read_all(const char *path, long *len) {
+    long size = file_size(path);
+    *len = 0;
+    if (size < 0) return 0;
+    char *b = malloc(size + 1);
+    if (!b) return 0;
+    long got = size ? file_read(path, 0, b, size) : 0;
+    if (got < 0) got = 0;
+    b[got] = 0;
+    *len = got;
+    return b;
+}
+
+static void save_settings(void) {
+    char b[1400];
+    int n = snprintf(b, sizeof b, "engine=%d\nads=%d\nbig=%d\nsleep=%d\nhistory=%d\nhome=%s\n",
+                     set.engine, set.ads, set.big, set.sleep_min, set.history, set.home);
+    make_folder(DIR);
+    long r = file_write(DIR "/settings", b, n);
+    if (r < 0) {
+        char m[200];
+        snprintf(m, sizeof m, "Couldn't keep the settings: %s", error_text(r));
+        say(m, 1);
+    }
+}
+
+static void load_settings(void) {
+    long len;
+    char *b = read_all(DIR "/settings", &len);
+    if (!b) return;
+    for (char *l = b; *l; ) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        char *eq = strchr(l, '=');
+        if (eq) {
+            *eq = 0;
+            const char *v = eq + 1;
+            if (!strcmp(l, "engine")) { set.engine = atoi(v); if (set.engine < 0 || set.engine >= ENGINES) set.engine = 0; }
+            else if (!strcmp(l, "ads")) set.ads = atoi(v) != 0;
+            else if (!strcmp(l, "big")) set.big = atoi(v) != 0;
+            else if (!strcmp(l, "sleep")) { set.sleep_min = atoi(v); if (set.sleep_min < 0) set.sleep_min = 0; }
+            else if (!strcmp(l, "history")) set.history = atoi(v) != 0;
+            else if (!strcmp(l, "home") && *v) snprintf(set.home, sizeof set.home, "%s", v);
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+    free(b);
+}
+
+/* Lists kept as "address<TAB>title" lines: saved sites and history. */
+struct item { char *url, *title; };
+static int read_list(const char *path, struct item **out, char **buf) {
+    long len;
+    *out = 0;
+    *buf = read_all(path, &len);
+    if (!*buf) return 0;
+    int n = 0, room = 64;
+    struct item *e = malloc(room * (long)sizeof *e);
+    if (!e) return 0;
+    for (char *l = *buf; *l; ) {
+        char *nl = strchr(l, '\n');
+        if (nl) *nl = 0;
+        char *tab = strchr(l, '\t');
+        if (tab) *tab = 0;
+        if (*l) {
+            if (n == room) { struct item *m = realloc(e, (size_t)(room * 2) * sizeof *e); if (!m) break; e = m; room *= 2; }
+            e[n].url = l; e[n].title = tab ? tab + 1 : l; n++;
+        }
+        if (!nl) break;
+        l = nl + 1;
+    }
+    *out = e;
     return n;
 }
 
-static void show_problem(const char *heading, const char *message) {
-    static char html[3000];
-    char m[1600], h[200];
-    escaped(m, sizeof m, message);
-    escaped(h, sizeof h, heading);
-    int n = snprintf(html, sizeof html, "<title>%s</title><h1>%s</h1><p>%s</p>", h, h, m);
-    set_doc(html, n, 1);
-}
-
-static const char start_page[] =
-    "<title>Crimson Browser</title>"
-    "<h1>Crimson Browser</h1>"
-    "<p>Type an address above and press Enter, or try one of these:</p>"
-    "<ul>"
-    "<li><a href=\"http://info.cern.ch/\">info.cern.ch</a> - the first website there ever was (1991)</li>"
-    "<li><a href=\"https://lite.cnn.com/\">lite.cnn.com</a> - CNN's news in plain text, without the adverts</li>"
-    "<li><a href=\"https://text.npr.org/\">text.npr.org</a> - NPR's news in plain text</li>"
-    "<li><a href=\"https://en.wikipedia.org/wiki/Special:Random\">A random Wikipedia article</a></li>"
-    "<li><a href=\"https://es.wikipedia.org/wiki/Espa%C3%B1a\">Espa&ntilde;a</a> on the Spanish Wikipedia (to see the accents)</li>"
-    "<li><a href=\"https://news.ycombinator.com/\">Hacker News</a></li>"
-    "<li><a href=\"https://example.com/\">example.com</a></li>"
-    "</ul>"
-    "<h2>How it works</h2>"
-    "<p>Pages are shown as text: no pictures, no scripts, and adverts are left out where they're plain to see. "
-    "A secure site (https) must prove who it is with a certificate, or Crimson OS won't show it. "
-    "The bottom line says which pages are secure.</p>"
-    "<h2>Keys</h2>"
-    "<ul><li>Click a link to follow it; the mouse wheel scrolls.</li>"
-    "<li>Arrows, Page Up, Page Down, Space, Home and End scroll.</li>"
-    "<li>Tab picks the next link; Enter follows it.</li>"
-    "<li>Backspace goes back. Ctrl+L types an address. Ctrl+R loads the page again.</li></ul>";
-
-static int ends_ci(const char *s, const char *e) {
-    int a = (int)strlen(s), b = (int)strlen(e);
-    if (b > a) return 0;
-    for (int i = 0; i < b; i++) {
-        char x = s[a - b + i], y = e[i];
-        if (x >= 'A' && x <= 'Z') x += 32;
-        if (x != y) return 0;
+static int write_list(const char *path, struct item *e, int n, int skip) {
+    long room = 64;
+    for (int i = 0; i < n; i++) room += (long)strlen(e[i].url) + (long)strlen(e[i].title) + 2;
+    char *b = malloc(room);
+    if (!b) return -1;
+    long len = 0;
+    for (int i = 0; i < n; i++) {
+        if (i == skip) continue;
+        len += snprintf(b + len, (size_t)(room - len), "%s\t%s\n", e[i].url, e[i].title);
     }
-    return 1;
-}
-static int starts_ci(const char *s, const char *p) {
-    for (; *p; s++, p++) { char x = *s; if (x >= 'A' && x <= 'Z') x += 32; if (x != *p) return 0; }
-    return 1;
+    make_folder(DIR);
+    long r = file_write(path, b, len);
+    free(b);
+    return r < 0 ? -1 : 0;
 }
 
-/* Opens `where`; remember = 1 adds it to the history. */
-static void open_page(const char *where, int remember) {
+static void clean_title(char *t) { for (; *t; t++) if (*t == '\t' || *t == '\n' || *t == '\r') *t = ' '; }
+
+static void remember_visit(void) {
+    if (!set.history || !is_web(T->url)) return;
+    char line[1400], title[160];
+    snprintf(title, sizeof title, "%s", T->title[0] ? T->title : T->url);
+    clean_title(title);
+    int n = snprintf(line, sizeof line, "%s\t%s\n", T->url, title);
+    make_folder(DIR);
+    file_append(DIR "/history", line, n);
+    if (file_size(DIR "/history") > 256 * 1024) {           /* kept small: the newest half stays */
+        struct item *e; char *b;
+        int k = read_list(DIR "/history", &e, &b);
+        if (k > 2) write_list(DIR "/history", e + k / 2, k - k / 2, -1);
+        free(e); free(b);
+    }
+}
+
+/* Ctrl+D: saves the site, or takes it out if it was saved. */
+static void toggle_saved(void) {
+    if (!is_web(T->url)) { say("Only web pages can be saved as sites.", 1); return; }
+    struct item *e; char *b;
+    int n = read_list(DIR "/saved", &e, &b), at = -1;
+    for (int i = 0; i < n; i++) if (!strcmp(e[i].url, T->url)) { at = i; break; }
+    if (at >= 0) {
+        write_list(DIR "/saved", e, n, at);
+        say("Taken out of your saved sites.", 0);
+    } else {
+        char line[1400], title[160];
+        snprintf(title, sizeof title, "%s", T->title[0] ? T->title : T->url);
+        clean_title(title);
+        int len = snprintf(line, sizeof line, "%s\t%s\n", T->url, title);
+        make_folder(DIR);
+        long r = file_append(DIR "/saved", line, len);
+        say(r < 0 ? "Couldn't save it." : "Saved: it's on the start page and under Saved sites. (Ctrl+D again takes it out.)", r < 0);
+    }
+    free(e); free(b);
+}
+
+/* ---------- The Browser's own pages ---------- */
+static void page_start(void) {
+    ab_start();
+    ab_add("<title>New tab</title><h1>Crimson Browser</h1>"
+           "<p>Type an address above, or anything you'd like to search for, and press Enter.</p>");
+    struct item *e; char *b;
+    int n = read_list(DIR "/saved", &e, &b);
+    if (n) {
+        ab_add("<h2>Your saved sites</h2><ul>");
+        for (int i = 0; i < n; i++) { ab_add("<li>"); ab_link(e[i].url, e[i].title); ab_add("</li>"); }
+        ab_add("</ul>");
+    }
+    free(e); free(b);
+    ab_add("<h2>Some places to start</h2><ul>"
+        "<li><a href=\"http://info.cern.ch/\">info.cern.ch</a> - the first website there ever was (1991)</li>"
+        "<li><a href=\"https://lite.cnn.com/\">lite.cnn.com</a> - CNN's news in plain text, without the adverts</li>"
+        "<li><a href=\"https://text.npr.org/\">text.npr.org</a> - NPR's news in plain text</li>"
+        "<li><a href=\"https://en.wikipedia.org/wiki/Special:Random\">A random Wikipedia article</a></li>"
+        "<li><a href=\"https://es.wikipedia.org/wiki/Espa%C3%B1a\">Espa&ntilde;a</a> on the Spanish Wikipedia (to see the accents)</li>"
+        "<li><a href=\"https://news.ycombinator.com/\">Hacker News</a></li>"
+        "</ul>"
+        "<h2>How it works</h2>"
+        "<p>Pages are shown as text: no pictures, no scripts, and adverts are left out where they're plain to see. "
+        "A secure site (https) must prove who it is with a certificate, or Crimson OS won't show it. "
+        "The bottom line says which pages are secure.</p>"
+        "<h2>Keys</h2><ul>"
+        "<li>Click a link to follow it; Ctrl+click opens it in a new tab. The mouse wheel scrolls.</li>"
+        "<li>Tab picks the next link; Enter follows it. Backspace goes back.</li>"
+        "<li>Ctrl+L types an address. Ctrl+R loads the page again; Esc stops a page that's loading.</li>"
+        "<li>Ctrl+T opens a tab, Ctrl+W closes it. Ctrl+D saves the site. Ctrl+F finds a word. Ctrl+S saves the page.</li>"
+        "<li>The menu (top right) has your saved sites, history, tabs, downloads and settings.</li></ul>");
+    ab_show();
+}
+
+static void page_saved(void) {
+    ab_start();
+    ab_add("<title>Saved sites</title><h1>Saved sites</h1>");
+    struct item *e; char *b;
+    int n = read_list(DIR "/saved", &e, &b);
+    if (!n) ab_add("<p>None yet. To save a site, open it and press Ctrl+D (or use the menu).</p>");
+    else {
+        ab_add("<ul>");
+        for (int i = 0; i < n; i++) {
+            char rm[40];
+            snprintf(rm, sizeof rm, "about:unsave?n=%d", i);
+            ab_add("<li>"); ab_link(e[i].url, e[i].title); ab_add(" <img alt=\""); ab_esc(e[i].url); ab_add("\"> ");
+            ab_link(rm, "(take out)"); ab_add("</li>");
+        }
+        ab_add("</ul>");
+    }
+    free(e); free(b);
+    ab_show();
+}
+
+static void page_history(void) {
+    ab_start();
+    ab_add("<title>History</title><h1>History</h1>");
+    if (!set.history) ab_add("<p>History is off (see Settings), so pages you visit aren't written down.</p>");
+    struct item *e; char *b;
+    int n = read_list(DIR "/history", &e, &b);
+    if (!n) ab_add("<p>Nothing here.</p>");
+    else {
+        ab_add("<p><a href=\"about:clearhistory\">Clear all history</a></p><p>Newest first:</p><ul>");
+        for (int i = n - 1, shown = 0; i >= 0 && shown < 300; i--, shown++) {
+            ab_add("<li>"); ab_link(e[i].url, e[i].title); ab_add(" <img alt=\""); ab_esc(e[i].url); ab_add("\"></li>");
+        }
+        ab_add("</ul>");
+    }
+    free(e); free(b);
+    ab_show();
+}
+
+static void page_tabs(void) {
+    ab_start();
+    char m[120];
+    snprintf(m, sizeof m, "<title>All tabs</title><h1>All tabs (%d)</h1><ul>", ntabs);
+    ab_add(m);
+    int asleep = 0;
+    for (int i = 0; i < ntabs; i++) {
+        struct tab *t = tabs[i];
+        char go[40], shut[40];
+        snprintf(go, sizeof go, "about:tab?n=%d", i);
+        snprintf(shut, sizeof shut, "about:closetab?n=%d", i);
+        ab_add("<li>");
+        ab_link(go, t->title[0] ? t->title : t->url);
+        if (i == cur) ab_add(" (this one)");
+        else { if (!t->awake) { ab_add(" (asleep)"); asleep++; } ab_add(" "); ab_link(shut, "(close)"); }
+        ab_add("</li>");
+    }
+    ab_add("</ul>");
+    if (asleep) ab_add("<p>An asleep tab has let go of its page to save memory; it loads again when you open it.</p>");
+    ab_show();
+}
+
+static void page_downloads(void) {
+    ab_start();
+    ab_add("<title>Downloads</title><h1>Downloads</h1><p>Pages you save (Ctrl+S) go in the folder " DOWNLOADS
+           ". Programs will come here too, in a later version.</p><ul>");
+    struct entry ent;
+    long c = 0;
+    int n = 0;
+    while (list_folder(DOWNLOADS, &c, &ent) == 1) {
+        if (ent.is_dir) continue;
+        char path[200], del[200], size[40];
+        snprintf(path, sizeof path, "file:" DOWNLOADS "/%s", ent.name);
+        snprintf(del, sizeof del, "about:delete?name=%s", ent.name);
+        snprintf(size, sizeof size, " (%ld KB) ", (ent.size + 1023) / 1024);
+        ab_add("<li>"); ab_link(path, ent.name); ab_add(size); ab_link(del, "(delete)"); ab_add("</li>");
+        n++;
+    }
+    ab_add("</ul>");
+    if (!n) ab_add("<p>Nothing saved yet.</p>");
+    ab_show();
+}
+
+static void choice(const char *href, const char *text, int on) {
+    ab_add("<li>");
+    if (on) { ab_add("<b>"); ab_esc(text); ab_add(" (chosen)</b>"); }
+    else ab_link(href, text);
+    ab_add("</li>");
+}
+
+static void page_settings(void) {
+    ab_start();
+    ab_add("<title>Settings</title><h1>Settings</h1><h2>Home page</h2><p>");
+    ab_esc(strcmp(set.home, "about:start") ? set.home : "The start page");
+    ab_add("</p><p>To change it, open the page you'd like and choose \"Make this the home page\" in the menu.</p><ul>");
+    choice("about:set?home=start", "Use the start page", !strcmp(set.home, "about:start"));
+    ab_add("</ul><h2>Searching</h2><p>What you type in the address bar that isn't an address is looked up with:</p><ul>");
+    char h[60];
+    for (int i = 0; i < ENGINES; i++) { snprintf(h, sizeof h, "about:set?engine=%d", i); choice(h, engines[i].name, set.engine == i); }
+    ab_add("</ul><h2>Adverts</h2><ul>");
+    choice("about:set?ads=1", "Leave out what's plainly an advert", set.ads);
+    choice("about:set?ads=0", "Show everything", !set.ads);
+    ab_add("</ul><h2>Text size</h2><ul>");
+    choice("about:set?big=0", "Normal", !set.big);
+    choice("about:set?big=1", "Large", set.big);
+    ab_add("</ul><h2>Sleeping tabs</h2><p>A tab you haven't looked at for a while lets go of its page to save memory, "
+           "and loads it again when you come back. The tab on screen, and one with a form you've typed into, never sleep.</p><ul>");
+    static const int mins[] = { 5, 20, 60, 0 };
+    int listed = 0;
+    for (int i = 0; i < 4; i++) {
+        char t[40];
+        snprintf(h, sizeof h, "about:set?sleep=%d", mins[i]);
+        if (mins[i]) snprintf(t, sizeof t, "After %d minutes", mins[i]); else snprintf(t, sizeof t, "Never");
+        choice(h, t, set.sleep_min == mins[i]);
+        if (set.sleep_min == mins[i]) listed = 1;
+    }
+    if (!listed) {
+        char t[60];
+        snprintf(t, sizeof t, "After %d minute%s", set.sleep_min, set.sleep_min == 1 ? "" : "s");
+        choice("", t, 1);
+    }
+    ab_add("</ul><h2>History</h2><ul>");
+    choice("about:set?history=1", "Write down the pages I visit", set.history);
+    choice("about:set?history=0", "Don't", !set.history);
+    ab_add("</ul><p><a href=\"about:clearhistory\">Clear all history</a></p>"
+           "<p>Settings, saved sites and history are kept in the folder " DIR ".</p>");
+    ab_show();
+}
+
+/* ---------- Tabs ---------- */
+static struct tab *make_tab(const char *url) {
+    struct tab *t = calloc(1, sizeof *t);
+    if (!t) return 0;
+    snprintf(t->url, sizeof t->url, "%s", url);
+    t->hist_at = -1;
+    t->seen = uptime_ms();
+    return t;
+}
+
+static int add_tab(struct tab *t, int at) {
+    struct tab **m = realloc(tabs, (size_t)(ntabs + 1) * sizeof *m);
+    if (!m) return -1;
+    tabs = m;
+    for (int i = ntabs; i > at; i--) tabs[i] = tabs[i - 1];
+    tabs[at] = t;
+    ntabs++;
+    return at;
+}
+
+static void hist_push(struct tab *t, const char *url, int replace) {
+    if (replace && t->hist_at >= 0) { free(t->hist[t->hist_at]); t->hist[t->hist_at] = strdup_(url); return; }
+    if (t->hist_at >= 0 && t->hist[t->hist_at] && !strcmp(t->hist[t->hist_at], url)) return;
+    for (int i = t->hist_at + 1; i < t->hist_n; i++) free(t->hist[i]);
+    t->hist_n = t->hist_at + 1;
+    if (t->hist_n == t->hist_room) {
+        int room = t->hist_room ? t->hist_room * 2 : 16;
+        char **h = realloc(t->hist, (size_t)room * sizeof *h);
+        if (!h) return;
+        t->hist = h; t->hist_room = room;
+    }
+    t->hist[t->hist_n] = strdup_(url);
+    t->hist_at = t->hist_n++;
+}
+
+static void sleep_tab(struct tab *t) {
+    if (!t->awake) return;
+    t->keep = (t->lines && t->top < t->nlines) ? t->lines[t->top].start : 0;
+    web_doc_free(&t->doc);
+    free(t->lines);
+    t->lines = 0;
+    t->nlines = t->top = 0;
+    t->awake = 0;
+}
+
+static void free_tab(struct tab *t) {
+    web_doc_free(&t->doc);
+    free(t->lines);
+    for (int i = 0; i < t->hist_n; i++) free(t->hist[i]);
+    free(t->hist);
+    free(t);
+}
+
+/* ---------- Loading ---------- */
+/* While a page loads: Esc or the stop button stops it; closing the window
+   and resizing it still work. Everything else waits. */
+static int poll_events(void) {
+    struct event e;
+    while (wait_event(&e, 0)) {
+        if (e.type == EVENT_CLOSE) exit(0);
+        if (e.type == EVENT_KEY && e.key == KEY_ESCAPE) return 1;
+        if (e.type == EVENT_MOUSE_DOWN && ui_inside(e.x, e.y, btn_x(2), 6, 30, 24)) return 1;
+        if (e.type == EVENT_RESIZE) {
+            window_resize(&pic, e.x, e.y);
+            if (T->awake) layout(T);
+            draw_all();
+        }
+    }
+    return 0;
+}
+
+static long visible_chars(const struct web_doc *d) {
+    long n = 0;
+    for (long i = 0; i < d->len; i++) {
+        unsigned char c = d->text[i];
+        if (c != ' ' && c != '\n' && c != WEB_BLANK && c != WEB_RULE) n++;
+    }
+    return n;
+}
+
+/* A DuckDuckGo result goes to the site directly, not round by DuckDuckGo. */
+static void unwrap(char *u) {
+    if (!strstr(u, "duckduckgo.com/l/?")) return;
+    char *p = strstr(u, "uddg=");
+    if (!p) return;
+    p += 5;
+    char out[1100];
+    int n = 0;
+    while (*p && *p != '&' && n < (int)sizeof out - 1) {
+        if (*p == '%' && p[1] && p[2]) {
+            char hex[3] = { p[1], p[2], 0 };
+            out[n++] = (char)strtol(hex, 0, 16);
+            p += 3;
+        } else { out[n++] = *p == '+' ? ' ' : *p; p++; }
+    }
+    out[n] = 0;
+    if (starts_ci(out, "http://") || starts_ci(out, "https://")) strcpy(u, out);
+}
+
+static void about(const char *want);
+static void switch_to(int i);
+static void close_tab(int i);
+
+/* Opens `where` in this tab. remember: 0 = not in its history (back,
+   forward, reload), 1 = added, 2 = in place of the page it came from. */
+static void open_page(const char *where, const char *post, int remember) {
     char want[1100];
     snprintf(want, sizeof want, "%s", where);
-    status[0] = 0;
-    status_bad = 0;
-    typing = 0;
+    unwrap(want);
+    int outer = refresh_hops == 0;
+    menu_open = 0;
+    if (focus != F_FIND) focus = F_PAGE;
+    T->status[0] = 0;
+    T->bad = 0;
+    T->seen = uptime_ms();
     if (!want[0] || starts_ci(want, "about:")) {
-        snprintf(url, sizeof url, "about:start");
-        set_doc(start_page, sizeof start_page - 1, 1);
-        snprintf(status, sizeof status, "The Browser's own page.");
+        about(want[0] ? want : "about:start");
+        if (remember) hist_push(T, T->url, remember == 2);
     } else if (starts_ci(want, "file:")) {
         const char *path = want + 5;
         long size = file_size(path);
-        snprintf(url, sizeof url, "%s", want);
+        snprintf(T->url, sizeof T->url, "%s", want);
         if (size < 0) {
             char m[300];
             snprintf(m, sizeof m, "%s: %s", path, error_text(size));
             show_problem("Can't open that file", m);
-            say("That file couldn't be read.", 1);
+            snprintf(T->status, sizeof T->status, "That file couldn't be read.");
+            T->bad = 1;
         } else {
             if (!pg.data) pg.data = malloc(WEB_PAGE_MAX);
             if (size > WEB_PAGE_MAX - 1) size = WEB_PAGE_MAX - 1;
             long got = pg.data ? file_read(path, 0, pg.data, size) : -1;
+            int html = 1;
+            const char *dot = strrchr(path, '.');
+            if (dot && (!strcmp(dot, ".txt") || !strcmp(dot, ".md") || !strcmp(dot, ".c") || !strcmp(dot, ".h"))) html = 0;
             if (got < 0) show_problem("Can't open that file", "It couldn't be read.");
-            else set_doc(pg.data, got, ends_ci(path, ".html") || ends_ci(path, ".htm"));
-            snprintf(status, sizeof status, "A file on this computer.");
+            else set_doc(pg.data, got, html);
+            snprintf(T->status, sizeof T->status, "A file on this computer.");
         }
+        if (remember) hist_push(T, T->url, remember == 2);
     } else {
-        say("Loading...", 0);
-        if (web_get(want, &pg, loading_note)) {
-            snprintf(url, sizeof url, "%s", pg.url[0] ? pg.url : want);
+        loading = 1;
+        draw_all();
+        web_poll = poll_events;
+        web_hide_ads = set.ads;
+        int r = web_send(want, post, &pg, loading_note);
+        web_poll = 0;
+        loading = 0;
+        if (r && pg.stopped) {
+            if (!T->awake) show_problem("Stopped", "The page was stopped before it came. Press R (or Ctrl+R) to try again.");
+            snprintf(T->status, sizeof T->status, "Stopped.");
+            text_box_set(&address, T->url);
+            draw_all();
+            return;
+        }
+        if (r) {
+            snprintf(T->url, sizeof T->url, "%s", pg.url[0] ? pg.url : want);
             show_problem(pg.refused ? "Not a safe site" : "Can't open this page", pg.error);
-            snprintf(status, sizeof status, "%s", pg.refused ? "REFUSED: the site couldn't prove who it is." : "The page couldn't be loaded.");
-            status_bad = 1;
+            snprintf(T->status, sizeof T->status, "%s", pg.refused ? "REFUSED: the site couldn't prove who it is." : "The page couldn't be loaded.");
+            T->bad = 1;
         } else {
-            snprintf(url, sizeof url, "%s", pg.url);
+            snprintf(T->url, sizeof T->url, "%s", pg.url);
             int html = starts_ci(pg.type, "text/html") || starts_ci(pg.type, "application/xhtml") || !pg.type[0];
             if (html || starts_ci(pg.type, "text/")) set_doc(pg.body, pg.body_len, html);
             else {
@@ -296,9 +895,25 @@ static void open_page(const char *where, int remember) {
                          "To keep it, use  fetch <address> <file>  in a terminal.", pg.type);
                 show_problem("Not a page", m);
             }
-            /* The bottom line: how safe, and how it went. */
+            /* Built by JavaScript: say so, rather than show a blank page. */
+            if (html && T->doc.script_bytes > 30000 && visible_chars(&T->doc) < 200) {
+                char title[160], host[300], kb[200];
+                snprintf(title, sizeof title, "%s", T->doc.title[0] ? T->doc.title : "This site");
+                struct web_url u;
+                web_parse_url(T->url, &u);
+                snprintf(host, sizeof host, "%s", u.host);
+                snprintf(kb, sizeof kb, " (%ld KB of them on this page)", T->doc.script_bytes / 1024);
+                ab_start();
+                ab_add("<title>"); ab_esc(title); ab_add("</title><h1>This site needs JavaScript</h1><p>");
+                ab_esc(host); ab_add(" builds its pages with JavaScript programs"); ab_add(kb);
+                ab_add(", which the Browser doesn't run, so there's almost nothing here it can show.</p>"
+                       "<p>Many sites have a plain version that works well. For news, try "
+                       "<a href=\"https://lite.cnn.com/\">lite.cnn.com</a> or <a href=\"https://text.npr.org/\">text.npr.org</a>.</p>");
+                ab_show();
+            }
             char head[120] = "";
             if (pg.status != 200) snprintf(head, sizeof head, " - the site answered %d", pg.status);
+            long kb = (pg.body_len + 1023) / 1024;
             if (pg.secure[0]) {
                 char version[40];
                 int n = 0;
@@ -308,121 +923,539 @@ static void open_page(const char *where, int remember) {
                 const char *o = by ? strstr(by, "O=") : 0;
                 char org[60] = "";
                 if (o) { int k = 0; o += 2; while (*o && *o != ',' && k < 59) org[k++] = *o++; org[k] = 0; }
-                snprintf(status, sizeof status, "Secure (%s%s%s), %ld KB in %ld ms%s", version, org[0] ? ", vouched for by " : "",
-                         org, (pg.body_len + 1023) / 1024, pg.ms, head);
+                snprintf(T->status, sizeof T->status, "Secure (%s%s%s), %ld KB in %ld ms%s", version,
+                         org[0] ? ", vouched for by " : "", org, kb, pg.ms, head);
             } else
-                snprintf(status, sizeof status, "Not encrypted (http): others on the network could read or change it. %ld KB in %ld ms%s",
-                         (pg.body_len + 1023) / 1024, pg.ms, head);
+                snprintf(T->status, sizeof T->status, "Not encrypted (http): others on the network could read or change it. %ld KB in %ld ms%s",
+                         kb, pg.ms, head);
             if (pg.len >= WEB_PAGE_MAX - 1) {
-                size_t l = strlen(status);
-                snprintf(status + l, sizeof status - l, " (only the first 4 MB)");
+                size_t l = strlen(T->status);
+                snprintf(T->status + l, sizeof T->status - l, " (only the first 4 MB)");
             }
+            remember_visit();
+        }
+        if (remember) hist_push(T, T->url, remember == 2);
+        /* <meta http-equiv="refresh">: go on to where it says (a few times at most). */
+        char to[1100];
+        if (!r && T->doc.refresh[0] && refresh_hops < 3 && web_resolve(T->url, T->doc.refresh, to, sizeof to) && is_web(to)) {
+            refresh_hops++;
+            open_page(to, 0, remember ? 2 : 0);
+            if (outer) refresh_hops = 0;
+            return;
         }
     }
-    text_box_set(&address, url);
-    if (remember && (hist_at < 0 || strcmp(history[hist_at], url))) {
-        hist_n = hist_at + 1;
-        if (hist_n == HISTORY) { memmove(history[0], history[1], sizeof history[0] * (HISTORY - 1)); hist_n--; }
-        snprintf(history[hist_n], sizeof history[0], "%s", url);
-        hist_at = hist_n++;
+    if (outer) refresh_hops = 0;
+    text_box_set(&address, T->url);
+    draw_all();
+}
+
+/* Text from the address bar: an address, or something to search for. */
+static int looks_like_address(const char *s) {
+    if (starts_ci(s, "about:") || starts_ci(s, "file:") || starts_ci(s, "http://") || starts_ci(s, "https://")) return 1;
+    if (strchr(s, ' ')) return 0;
+    if (!strcmp(s, "localhost") || starts_ci(s, "localhost:") || starts_ci(s, "localhost/")) return 1;
+    return strchr(s, '.') != 0;
+}
+
+static void go_typed(const char *typed) {
+    char t[1100];
+    while (*typed == ' ') typed++;
+    snprintf(t, sizeof t, "%s", typed);
+    int n = (int)strlen(t);
+    while (n && t[n - 1] == ' ') t[--n] = 0;
+    if (!n) return;
+    if (looks_like_address(t)) { open_page(t, 0, 1); return; }
+    char url[1400];
+    int k = snprintf(url, sizeof url, "%s", engines[set.engine].url);
+    for (const char *c = t; *c && k < (int)sizeof url - 4; c++) {
+        unsigned char ch = (unsigned char)*c;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || strchr("-_.~", ch)) url[k++] = (char)ch;
+        else if (ch == ' ') url[k++] = '+';
+        else k += snprintf(url + k, sizeof url - (size_t)k, "%%%02X", ch);
+    }
+    url[k] = 0;
+    open_page(url, 0, 1);
+}
+
+/* ---------- The Browser's own pages, and what their links do ---------- */
+static long arg_num(const char *want, const char *key) {
+    const char *p = strstr(want, key);
+    return p ? strtol(p + strlen(key), 0, 10) : -1;
+}
+
+static void about(const char *want) {
+    char name[24];
+    const char *s = want + 6;
+    int n = 0;
+    while (s[n] && s[n] != '?' && n < 23) { name[n] = s[n]; n++; }
+    name[n] = 0;
+    const char *page = 0;                       /* the page to show afterwards */
+    if (!strcmp(name, "set")) {
+        const char *q = strchr(want, '?');
+        if (q) {
+            q++;
+            const char *eq = strchr(q, '=');
+            const char *v = eq ? eq + 1 : "";
+            if (starts_ci(q, "engine=")) { int e = atoi(v); if (e >= 0 && e < ENGINES) set.engine = e; }
+            else if (starts_ci(q, "ads=")) { set.ads = atoi(v) != 0; }
+            else if (starts_ci(q, "big=")) { set.big = atoi(v) != 0; S = set.big ? 2 : 1; for (int i = 0; i < ntabs; i++) if (tabs[i]->awake) layout(tabs[i]); }
+            else if (starts_ci(q, "sleep=")) { set.sleep_min = atoi(v); if (set.sleep_min < 0) set.sleep_min = 0; }
+            else if (starts_ci(q, "history=")) set.history = atoi(v) != 0;
+            else if (starts_ci(q, "home=start")) snprintf(set.home, sizeof set.home, "about:start");
+            save_settings();
+        }
+        page = "settings";
+    } else if (!strcmp(name, "unsave")) {
+        struct item *e; char *b;
+        int k = read_list(DIR "/saved", &e, &b);
+        long i = arg_num(want, "n=");
+        if (i >= 0 && i < k) write_list(DIR "/saved", e, k, (int)i);
+        free(e); free(b);
+        page = "saved";
+    } else if (!strcmp(name, "clearhistory")) {
+        file_delete(DIR "/history");
+        page = "history";
+    } else if (!strcmp(name, "tab")) {
+        long i = arg_num(want, "n=");
+        if (i >= 0 && i < ntabs && i != cur) { switch_to((int)i); return; }
+        page = "tabs";
+    } else if (!strcmp(name, "closetab")) {
+        long i = arg_num(want, "n=");
+        if (i >= 0 && i < ntabs && i != cur) close_tab((int)i);
+        page = "tabs";
+    } else if (!strcmp(name, "delete")) {
+        const char *q = strstr(want, "name=");
+        if (q && !strchr(q + 5, '/') && q[5]) {
+            char path[200];
+            snprintf(path, sizeof path, DOWNLOADS "/%s", q + 5);
+            file_delete(path);
+        }
+        page = "downloads";
+    } else page = name[0] ? name : "start";
+
+    snprintf(T->url, sizeof T->url, "about:%s", page);
+    if (!strcmp(page, "start") || !strcmp(page, "blank") || !strcmp(page, "home")) { snprintf(T->url, sizeof T->url, "about:start"); page_start(); }
+    else if (!strcmp(page, "saved")) page_saved();
+    else if (!strcmp(page, "history")) page_history();
+    else if (!strcmp(page, "tabs")) page_tabs();
+    else if (!strcmp(page, "downloads")) page_downloads();
+    else if (!strcmp(page, "settings")) page_settings();
+    else show_problem("No such page", "The Browser has no page by that name.");
+    snprintf(T->status, sizeof T->status, "The Browser's own page.");
+}
+
+/* ---------- Tabs ---------- */
+static void wake(void) {
+    long keep = T->keep;
+    char url[1100];
+    snprintf(url, sizeof url, "%s", T->url[0] ? T->url : "about:start");
+    int was_known = T->hist_n > 0;
+    open_page(url, 0, was_known ? 0 : 1);
+    if (T->awake && keep) {
+        for (long i = 0; i < T->nlines; i++) if (T->lines[i].start <= keep) T->top = i; else break;
+        keep_in_range();
+    }
+    if (was_known && !T->bad) {
+        size_t l = strlen(T->status);
+        snprintf(T->status + l, sizeof T->status - l, "  (this tab had been asleep, so it was loaded again)");
     }
     draw_all();
 }
 
-static void back(void)    { if (hist_at > 0) { hist_at--; open_page(history[hist_at], 0); } }
-static void forward(void) { if (hist_at < hist_n - 1) { hist_at++; open_page(history[hist_at], 0); } }
-
-static void follow(int link) {
-    if (link < 1 || link > doc.nlinks) return;
-    const char *href = doc.links[link - 1];
-    char to[1100];
-    if (web_resolve(url, href, to, sizeof to)) { open_page(to, 1); return; }
-    if (starts_ci(href, "mailto:")) say("That's an email address: Crimson OS can't send email yet.", 1);
-    else if (starts_ci(href, "javascript:")) say("That needs JavaScript, which the Browser doesn't run.", 1);
-    else say("The Browser can't open that kind of link.", 1);
+static void switch_to(int i) {
+    if (i < 0 || i >= ntabs || i == cur) return;
+    T->seen = uptime_ms();
+    cur = i;
+    T->seen = uptime_ms();
+    focus = F_PAGE;
+    menu_open = 0;
+    hover = 0;
+    chosen = -1;
+    field = -1;
+    find_at = -1;
+    text_box_set(&address, T->url);
+    set_title();
+    if (!T->awake) { wake(); return; }
+    if (T->laid != cols()) layout(T);
+    draw_all();
 }
 
-/* The link at a point in the window, if any. */
+static void new_tab(const char *url, int show) {
+    struct tab *t = make_tab(url);
+    if (!t) { say("Not enough memory for another tab.", 1); return; }
+    int at = show ? ntabs : cur + 1;
+    if (add_tab(t, at) < 0) { free(t); say("Not enough memory for another tab.", 1); return; }
+    if (at <= cur) cur++;
+    if (!show) {
+        snprintf(T->status, sizeof T->status, "Opened in a new tab; it loads when you switch to it.");
+        T->bad = 0;
+        draw_all();
+        return;
+    }
+    T->seen = uptime_ms();
+    cur = at;
+    focus = F_PAGE;
+    hover = 0; chosen = -1; field = -1;
+    open_page(url, 0, 1);
+}
+
+static void close_tab(int i) {
+    if (i < 0 || i >= ntabs) return;
+    if (ntabs == 1) {                                     /* the last one: a fresh start page instead */
+        struct tab *t = make_tab("about:start");
+        if (!t) return;
+        free_tab(tabs[0]);
+        tabs[0] = t;
+        cur = 0;
+        open_page("about:start", 0, 1);
+        return;
+    }
+    free_tab(tabs[i]);
+    for (int k = i; k < ntabs - 1; k++) tabs[k] = tabs[k + 1];
+    ntabs--;
+    if (i < cur) cur--;
+    else if (i == cur) {
+        if (cur >= ntabs) cur = ntabs - 1;
+        hover = 0; chosen = -1; field = -1; find_at = -1;
+        focus = F_PAGE;
+        text_box_set(&address, T->url);
+        set_title();
+        if (!T->awake) { wake(); return; }
+        if (T->laid != cols()) layout(T);
+    }
+    draw_all();
+}
+
+/* Tabs not looked at for a while let go of their pages. */
+static void sleep_check(void) {
+    if (!set.sleep_min || loading) return;
+    long now = uptime_ms();
+    int changed = 0;
+    for (int i = 0; i < ntabs; i++) {
+        struct tab *t = tabs[i];
+        if (i != cur && t->awake && !t->edited && now - t->seen > set.sleep_min * 60000L) { sleep_tab(t); changed = 1; }
+    }
+    if (changed) { draw_tabs(); window_show_part(&pic, 0, TABS_Y, pic.width, TABS_H + 2); }
+}
+
+/* ---------- Links and forms ---------- */
+static void follow(int link, int in_new_tab) {
+    if (link < 1 || link > T->doc.nlinks) return;
+    const char *href = T->doc.links[link - 1];
+    char to[1100];
+    if (starts_ci(href, "about:")) snprintf(to, sizeof to, "%s", href);
+    else if (!web_resolve(T->url, href, to, sizeof to)) {
+        if (starts_ci(href, "mailto:")) say("That's an email address: Crimson OS can't send email yet.", 1);
+        else if (starts_ci(href, "javascript:")) say("That needs JavaScript, which the Browser doesn't run.", 1);
+        else if (href[0] == '#') say("That's a place on this same page.", 0);
+        else say("The Browser can't open that kind of link.", 1);
+        return;
+    }
+    if (is_web(T->url) && !is_web(to)) { say("A web page can't open the Browser's own pages, or files on this computer.", 1); return; }
+    if (in_new_tab) { new_tab(to, 0); return; }
+    open_page(to, 0, 1);
+}
+
+static void put_encoded(char *out, int *n, int max, const char *s) {
+    for (; *s && *n < max - 4; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || strchr("-_.~", ch)) out[(*n)++] = (char)ch;
+        else if (ch == ' ') out[(*n)++] = '+';
+        else *n += snprintf(out + *n, (size_t)(max - *n), "%%%02X", ch);
+    }
+    out[*n] = 0;
+}
+
+/* Sends the form that field fi is in (fi = the button pressed, or a text box). */
+static void submit(int fi) {
+    struct web_doc *d = &T->doc;
+    if (fi < 0 || fi >= d->nfields) return;
+    int form = d->fields[fi].form;
+    if (form < 0 || form >= d->nforms) return;
+    static char q[8192];
+    int n = 0;
+    q[0] = 0;
+    for (int i = 0; i < d->nfields; i++) {
+        struct web_field *f = &d->fields[i];
+        if (f->form != form || !f->name[0]) continue;
+        if (f->type == WF_SUBMIT && i != fi) continue;
+        if (n && n < (int)sizeof q - 1) q[n++] = '&';
+        put_encoded(q, &n, sizeof q, f->name);
+        if (n < (int)sizeof q - 1) q[n++] = '=';
+        put_encoded(q, &n, sizeof q, f->value);
+    }
+    char to[1100];
+    const char *action = d->forms[form].action;
+    if (!action[0]) snprintf(to, sizeof to, "%s", T->url);
+    else if (!web_resolve(T->url, action, to, sizeof to)) { say("This form can't be sent (it needs JavaScript).", 1); return; }
+    if (is_web(T->url) && !is_web(to)) { say("A web page can't send a form to this computer.", 1); return; }
+    char page[1100];
+    snprintf(page, sizeof page, "%s", T->url);
+    if (starts_ci(to, "http://") && starts_ci(page, "https://"))
+        say("Note: this secure page's form goes to a page that isn't encrypted.", 1);
+    focus = F_PAGE;
+    if (d->forms[form].post) { open_page(to, q, 1); return; }
+    char *qm = strchr(to, '?');
+    if (qm) *qm = 0;
+    char full[1100 + 8192];
+    snprintf(full, sizeof full, "%s?%s", to, q);
+    full[1099] = 0;                                     /* (an address is at most 1099 characters) */
+    open_page(full, 0, 1);
+}
+
+/* The link (or field) at a point in the window, if any. */
 static int link_at(int x, int y) {
-    int y0 = content_y() + 2;
+    int y0 = TOP_Y + 2;
     if (y < y0 || x < MARGIN || y >= pic.height - STATUS_H) return 0;
-    long li = top + (y - y0) / LINE_H;
-    if (li >= nlines) return 0;
-    int c = (x - MARGIN) / 8 - lines[li].indent;
-    if (c < 0 || c >= lines[li].len) return 0;
-    return doc.link[lines[li].start + c];
+    long li = T->top + (y - y0) / LH;
+    if (li >= T->nlines) return 0;
+    int c = (x - MARGIN) / CW - T->lines[li].indent;
+    if (c < 0 || c >= T->lines[li].len) return 0;
+    return T->doc.link[T->lines[li].start + c];
 }
 
-/* Tab: the next link after the chosen one (or from the top of the window). */
-static void next_link(void) {
-    long from = chosen >= 0 ? chosen : (top < nlines ? lines[top].start : 0);
-    int cur = chosen >= 0 ? doc.link[chosen] : 0;
-    long i = from;
-    while (i < doc.len && doc.link[i] && doc.link[i] == cur) i++;
-    for (; i < doc.len; i++) if (doc.link[i]) break;
-    if (i >= doc.len) { chosen = -1; say("No more links on this page (Tab starts again from the top).", 0); top = 0; return; }
-    chosen = i;
+static void scroll_to_text(long at) {
     long li = 0;
-    for (long k = 0; k < nlines; k++) if (lines[k].start <= i) li = k; else break;
-    if (li < top || li >= top + rows()) top = li - rows() / 3;
+    for (long k = 0; k < T->nlines; k++) if (T->lines[k].start <= at) li = k; else break;
+    if (li < T->top || li >= T->top + rows()) T->top = li - rows() / 3;
     keep_in_range();
-    char to[1100];
-    const char *href = doc.links[doc.link[i] - 1];
-    if (!web_resolve(url, href, to, sizeof to)) snprintf(to, sizeof to, "%s", href);
-    snprintf(status, sizeof status, "Enter: %s", to);
-    status_bad = 0;
 }
 
-static void press(int x, int y) {
+/* Tab: the next link or form field after the chosen one (or from the top of the window). */
+static void next_link(void) {
+    struct web_doc *d = &T->doc;
+    long from = chosen >= 0 ? chosen : (T->top < T->nlines ? T->lines[T->top].start : 0);
+    int was = chosen >= 0 ? d->link[chosen] : 0;
+    long i = from;
+    while (i < d->len && d->link[i] && d->link[i] == was) i++;
+    for (; i < d->len; i++) if (d->link[i]) break;
+    if (i >= d->len) { chosen = -1; T->top = 0; say("No more links on this page (Tab starts again from the top).", 0); return; }
+    chosen = i;
+    scroll_to_text(i);
+    int ln = d->link[i];
+    if (ln >= WEB_FIELD) {
+        snprintf(T->status, sizeof T->status, "%s", d->fields[ln - WEB_FIELD].type == WF_SUBMIT ? "Enter: press this button" : "Enter: type in this box");
+    } else {
+        char to[1100];
+        const char *href = d->links[ln - 1];
+        if (starts_ci(href, "about:") || !web_resolve(T->url, href, to, sizeof to)) snprintf(to, sizeof to, "%s", href);
+        snprintf(T->status, sizeof T->status, "Enter: %s", to);
+    }
+    T->bad = 0;
+}
+
+static void use_field(int fi) {
+    if (T->doc.fields[fi].type == WF_SUBMIT) submit(fi);
+    else { focus = F_FIELD; field = fi; }
+}
+
+/* ---------- Find ---------- */
+static void count_matches(void) {
+    find_count = find_index = 0;
+    if (!find_text[0]) return;
+    for (long i = 0; i + find_len() <= T->doc.len; i++)
+        if (match_at(i)) { find_count++; if (i <= find_at) find_index = find_count; }
+}
+
+static void find_next(int onward) {
+    long n = T->doc.len, from;
+    if (!find_text[0]) { find_at = -1; count_matches(); return; }
+    if (find_at >= 0) from = onward ? find_at + 1 : find_at;
+    else from = T->top < T->nlines ? T->lines[T->top].start : 0;
+    long found = -1;
+    for (long k = 0; k < n; k++) {
+        long i = (from + k) % n;
+        if (match_at(i)) { found = i; break; }
+    }
+    find_at = found;
+    count_matches();
+    if (found >= 0) scroll_to_text(found);
+}
+
+/* ---------- Saving a page ---------- */
+static void save_page(void) {
+    if (!is_web(T->url)) { say("Only web pages can be saved.", 1); return; }
+    char name[60];
+    int n = 0;
+    const char *src = T->title[0] ? T->title : T->url;
+    for (const char *c = src; *c && n < 40; c++) {
+        char ch = *c;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') name[n++] = ch;
+        else if (n && name[n - 1] != '-') name[n++] = '-';
+    }
+    while (n && name[n - 1] == '-') n--;
+    if (!n) { strcpy(name, "page"); n = 4; }
+    name[n] = 0;
+    make_folder(DOWNLOADS);
+    char path[200];
+    snprintf(path, sizeof path, DOWNLOADS "/%s.html", name);
+    for (int k = 2; file_size(path) >= 0 && k < 100; k++) snprintf(path, sizeof path, DOWNLOADS "/%s-%d.html", name, k);
+    loading = 1;
+    draw_all();
+    web_poll = poll_events;
+    int r = web_get(T->url, &pg, loading_note);
+    web_poll = 0;
+    loading = 0;
+    char m[300];
+    if (r) snprintf(m, sizeof m, "Couldn't save it: %s", pg.error);
+    else {
+        long w = file_write(path, pg.body, pg.body_len);
+        if (w < 0) snprintf(m, sizeof m, "Couldn't save it: %s", error_text(w));
+        else snprintf(m, sizeof m, "Saved in %s (menu, then Downloads, to see it).", path);
+    }
+    snprintf(T->status, sizeof T->status, "%s", m);
+    T->bad = r != 0;
+    draw_all();
+}
+
+/* ---------- The menu ---------- */
+static void menu_action(int i) {
+    menu_open = 0;
+    switch (i) {
+    case 0: new_tab("about:start", 1); focus = F_ADDRESS; text_box_select_all(&address); break;
+    case 1: toggle_saved(); break;
+    case 2: open_page("about:saved", 0, 1); break;
+    case 3: open_page("about:history", 0, 1); break;
+    case 4: open_page("about:tabs", 0, 1); break;
+    case 5: open_page("about:downloads", 0, 1); break;
+    case 6: save_page(); break;
+    case 7: focus = F_FIND; find_text[0] = 0; find_at = -1; count_matches(); break;
+    case 8: open_page(set.home, 0, 1); break;
+    case 9:
+        if (!is_web(T->url)) { say("Only a web page can be the home page.", 1); break; }
+        snprintf(set.home, sizeof set.home, "%s", T->url);
+        save_settings();
+        say("This is now the home page.", 0);
+        break;
+    case 10: open_page("about:settings", 0, 1); break;
+    }
+}
+
+/* ---------- The mouse ---------- */
+static void back(void)    { if (T->hist_at > 0) { T->hist_at--; open_page(T->hist[T->hist_at], 0, 0); } }
+static void forward(void) { if (T->hist_at < T->hist_n - 1) { T->hist_at++; open_page(T->hist[T->hist_at], 0, 0); } }
+
+static void leave_address(void) { if (focus == F_ADDRESS) { focus = F_PAGE; text_box_set(&address, T->url); } }
+
+static void press(int x, int y, int ctrl) {
+    if (menu_open) {
+        int mx = menu_left();
+        if (ui_inside(x, y, mx, BAR_H, MENU_W, menu_h())) {
+            int i = (y - BAR_H - 4) / ITEM_H;
+            if (i >= 0 && i < MENU_N) menu_action(i);
+            return;
+        }
+        menu_open = 0;
+        if (ui_inside(x, y, menu_x(), 6, 30, 24)) return;
+    }
     if (y < BAR_H) {
         if (ui_inside(x, y, btn_x(0), 6, 30, 24)) back();
         else if (ui_inside(x, y, btn_x(1), 6, 30, 24)) forward();
-        else if (ui_inside(x, y, btn_x(2), 6, 30, 24)) open_page(url, 0);
-        else if (ui_inside(x, y, go_x(), 6, 40, 24)) open_page(address.text, 1);
-        else if (ui_inside(x, y, addr_x(), 7, addr_w(), 22)) { typing = 1; fresh = 0; text_box_click(&address, x - addr_x()); }
+        else if (ui_inside(x, y, btn_x(2), 6, 30, 24)) open_page(T->url, 0, 0);
+        else if (ui_inside(x, y, go_x(), 6, 40, 24)) { char t[1100]; snprintf(t, sizeof t, "%s", address.text); go_typed(t); }
+        else if (ui_inside(x, y, menu_x(), 6, 30, 24)) { leave_address(); menu_open = 1; }
+        else if (ui_inside(x, y, clear_x(), 7, 22, 22)) { focus = F_ADDRESS; text_box_set(&address, ""); }
+        else if (ui_inside(x, y, addr_x(), 7, addr_w(), 22)) {
+            if (focus != F_ADDRESS) { focus = F_ADDRESS; text_box_select_all(&address); addr_drag = 2; }
+            else { text_box_click(&address, x - addr_x()); addr_drag = 1; }
+            addr_press_x = x;
+        }
         return;
     }
-    typing = 0;
+    if (y < TOP_Y) {                                         /* the tab strip */
+        int x0, tw, fit, arrows;
+        strip(&x0, &tw, &fit, &arrows);
+        if (ui_inside(x, y, plus_x(), TABS_Y, 26, TABS_H)) { new_tab("about:start", 1); focus = F_ADDRESS; text_box_select_all(&address); return; }
+        if (arrows && x < x0) { switch_to(cur - 1); return; }
+        if (arrows && x >= plus_x() - 4 - 16) { switch_to(cur + 1); return; }
+        int k = (x - x0) / tw, i = first_tab + k;
+        if (x < x0 || k >= fit || i >= ntabs) return;
+        int tx = x0 + k * tw;
+        if (x >= tx + tw - 4 - 18) close_tab(i);
+        else switch_to(i);
+        return;
+    }
+    leave_address();
     if (x >= pic.width - SCROLL_W - 4 && y < pic.height - STATUS_H) {       /* the scroll bar: jump there */
-        int y0 = content_y(), h = pic.height - STATUS_H - y0;
-        top = (long)(y - y0) * nlines / (h > 0 ? h : 1) - rows() / 2;
+        int y0 = TOP_Y, h = pic.height - STATUS_H - y0;
+        T->top = (long)(y - y0) * T->nlines / (h > 0 ? h : 1) - rows() / 2;
         keep_in_range();
         return;
     }
     int l = link_at(x, y);
-    if (l) follow(l);
+    if (l >= WEB_FIELD) { use_field(l - WEB_FIELD); return; }
+    if (focus == F_FIELD) focus = F_PAGE;
+    if (l) follow(l, ctrl);
+}
+
+/* ---------- Keys ---------- */
+static void type_in_field(int k) {
+    struct web_field *f = &T->doc.fields[field];
+    int n = (int)strlen(f->value);
+    if (k == '\n' || k == '\r') { submit(field); return; }
+    if (k == KEY_ESCAPE) { focus = F_PAGE; return; }
+    if (k == '\t') { focus = F_PAGE; chosen = f->start; next_link(); return; }
+    if (k == '\b') { if (n) f->value[n - 1] = 0; T->edited = 1; return; }
+    if (k == KEY_CTRL('v')) {
+        char clip[256];
+        long c = clipboard_get(clip, sizeof clip - 1);
+        if (c > (long)sizeof clip - 1) c = sizeof clip - 1;
+        for (long i = 0; i < c && n < (int)sizeof f->value - 1; i++) if (clip[i] >= ' ' && clip[i] <= '~') f->value[n++] = clip[i];
+        f->value[n] = 0;
+        T->edited = 1;
+        return;
+    }
+    if (k >= ' ' && k <= '~' && n < (int)sizeof f->value - 1) { f->value[n] = (char)k; f->value[n + 1] = 0; T->edited = 1; }
+}
+
+static void type_in_find(int k) {
+    int n = find_len();
+    if (k == KEY_ESCAPE) { focus = F_PAGE; return; }
+    if (k == '\n' || k == '\r') { find_next(1); return; }
+    if (k == '\b') { if (n) find_text[n - 1] = 0; find_at = -1; find_next(0); return; }
+    if (k >= ' ' && k <= '~' && n < (int)sizeof find_text - 1) { find_text[n] = (char)k; find_text[n + 1] = 0; find_next(0); }
 }
 
 static void key(int k) {
-    if (typing) {
-        if (fresh && k > ' ' && k <= '~') text_box_set(&address, "");
-        fresh = 0;
+    /* The Browser's own shortcuts work wherever the keys are. */
+    switch (k) {
+    case KEY_CTRL('l'): leave_address(); focus = F_ADDRESS; text_box_select_all(&address); return;
+    case KEY_CTRL('r'): leave_address(); open_page(T->url, 0, 0); return;
+    case KEY_CTRL('t'): new_tab("about:start", 1); focus = F_ADDRESS; text_box_select_all(&address); return;
+    case KEY_CTRL('w'): close_tab(cur); return;
+    case KEY_CTRL('d'): leave_address(); toggle_saved(); return;
+    case KEY_CTRL('f'): leave_address(); focus = F_FIND; find_text[0] = 0; find_at = -1; count_matches(); return;
+    case KEY_CTRL('s'): leave_address(); save_page(); return;
+    }
+    if (focus == F_ADDRESS) {
         int r = text_box_key(&address, k);
-        if (r == 1) {
-            char want[1100];
-            snprintf(want, sizeof want, "%s", address.text);
-            open_page(want, 1);
-        } else if (r == -1) { typing = 0; text_box_set(&address, url); }
+        if (r == 1) { char t[1100]; snprintf(t, sizeof t, "%s", address.text); go_typed(t); }
+        else if (r == -1) leave_address();
         return;
     }
+    if (focus == F_FIELD && field >= 0 && field < T->doc.nfields) { type_in_field(k); return; }
+    if (focus == F_FIND) { type_in_find(k); return; }
     int page = rows() - 2 > 1 ? rows() - 2 : 1;
     switch (k) {
-    case KEY_UP:        top--; break;
-    case KEY_DOWN:      top++; break;
-    case KEY_PAGE_UP:   top -= page; break;
-    case KEY_PAGE_DOWN: case ' ': top += page; break;
-    case KEY_HOME:      top = 0; break;
-    case KEY_END:       top = nlines; break;
+    case KEY_UP:        T->top--; break;
+    case KEY_DOWN:      T->top++; break;
+    case KEY_PAGE_UP:   T->top -= page; break;
+    case KEY_PAGE_DOWN: case ' ': T->top += page; break;
+    case KEY_HOME:      T->top = 0; break;
+    case KEY_END:       T->top = T->nlines; break;
     case '\t':          next_link(); break;
-    case '\n': case '\r': if (chosen >= 0) follow(doc.link[chosen]); return;
+    case '\n': case '\r':
+        if (chosen >= 0) {
+            int ln = T->doc.link[chosen];
+            if (ln >= WEB_FIELD) use_field(ln - WEB_FIELD); else follow(ln, 0);
+        }
+        return;
     case '\b': case KEY_LEFT: back(); return;
     case KEY_RIGHT:     forward(); return;
-    case KEY_CTRL('l'): typing = 1; fresh = 1; address.cursor = address.len; break;
-    case KEY_CTRL('r'): open_page(url, 0); return;
-    case KEY_ESCAPE:    chosen = -1; break;
+    case KEY_ESCAPE:    if (menu_open) menu_open = 0; else chosen = -1; break;
     default:
-        if (k > ' ' && k <= '~') {                    /* typing starts a new address */
-            typing = 1;
+        if (k > ' ' && k <= '~') {                    /* typing starts a new address (or search) */
+            focus = F_ADDRESS;
             text_box_set(&address, "");
             text_box_key(&address, k);
         }
@@ -432,35 +1465,51 @@ static void key(int k) {
 }
 
 int main(int argc, char **argv) {
-    if (window_open_resizable(900, 640, "Browser", &pic) != 0) {
+    if (window_open_resizable(980, 680, "Browser", &pic) != 0) {
         print("The Browser needs the desktop. (In a terminal, `fetch <address>` shows pages as text.)\n");
         return 1;
     }
     font = font_8x16();
     ui_picture = &pic;
     ui_redraw = draw_all;
-    open_page(argc > 1 ? argv[1] : "about:start", 1);
+    load_settings();
+    S = set.big ? 2 : 1;
+    web_hide_ads = set.ads;
+    struct tab *first = make_tab("about:start");
+    if (!first || add_tab(first, 0) < 0) return 1;
+    cur = 0;
+    if (argc > 1) go_typed(argv[1]);
+    else open_page(set.home, 0, 1);
 
     struct event e;
     for (;;) {
-        if (!wait_event(&e, 1000)) continue;
+        if (!wait_event(&e, 1000)) { sleep_check(); continue; }
         switch (e.type) {
-        case EVENT_MOUSE_DOWN: press(e.x, e.y); break;
+        case EVENT_MOUSE_DOWN: press(e.x, e.y, (e.key & EVENT_CTRL) != 0); break;
         case EVENT_MOUSE_MOVE: {
-            int l = e.y >= BAR_H ? link_at(e.x, e.y) : 0;
+            if (addr_drag && (e.key & 1)) {
+                if (addr_drag == 2) { text_box_click(&address, addr_press_x - addr_x()); addr_drag = 1; }
+                text_box_drag(&address, e.x - addr_x());
+                draw_bar();
+                window_show_part(&pic, 0, 0, pic.width, BAR_H);
+                continue;
+            }
+            int l = e.y >= TOP_Y && !menu_open ? link_at(e.x, e.y) : 0;
             if (l == hover) continue;
             hover = l;
             draw_page();
             draw_status();
-            window_show_part(&pic, 0, content_y(), pic.width, pic.height - content_y());
+            window_show_part(&pic, 0, TOP_Y, pic.width, pic.height - TOP_Y);
             continue;
         }
-        case EVENT_WHEEL:  top += e.key * 3; keep_in_range(); break;
-        case EVENT_KEY:    key(e.key); break;
-        case EVENT_RESIZE: window_resize(&pic, e.x, e.y); layout(); break;
-        case EVENT_CLOSE:  return 0;
+        case EVENT_MOUSE_UP:   addr_drag = 0; continue;
+        case EVENT_WHEEL:      T->top += e.key * 3; keep_in_range(); break;
+        case EVENT_KEY:        key(e.key); break;
+        case EVENT_RESIZE:     window_resize(&pic, e.x, e.y); if (T->awake) layout(T); break;
+        case EVENT_CLOSE:      return 0;
         default: continue;
         }
+        sleep_check();
         draw_all();
     }
 }

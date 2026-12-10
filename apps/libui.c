@@ -17,53 +17,107 @@ void ui_button(struct picture *p, int x, int y, int w, int h, const char *label,
     draw_text(p, x + (w - tw) / 2, y + (h - 16) / 2, label, state == UI_ACTIVE ? UI_BG : fg, 1);
 }
 
-/* ---------- The text box ---------- */
+/* ---------- The text box ----------
+   (Ed8 V6) It can have a selection: the letters between `anchor` and the
+   cursor. Typing replaces it; Ctrl+A selects everything; Ctrl+C, Ctrl+X
+   and Ctrl+V copy, cut and paste with the clipboard. */
 void text_box_set(struct text_box *t, const char *s) {
     int n = 0;
     while (s[n] && n < (int)sizeof t->text - 1) { t->text[n] = s[n]; n++; }
     t->text[n] = 0;
-    t->len = t->cursor = n;
+    t->len = t->cursor = t->anchor = n;
     t->scroll = 0;
+}
+
+void text_box_select_all(struct text_box *t) { t->anchor = 0; t->cursor = t->len; }
+
+static int sel_from(struct text_box *t) { return t->anchor < t->cursor ? t->anchor : t->cursor; }
+static int sel_to(struct text_box *t)   { return t->anchor < t->cursor ? t->cursor : t->anchor; }
+
+/* Takes the selection out; 1 if there was one. */
+static int delete_selection(struct text_box *t) {
+    int a = sel_from(t), b = sel_to(t);
+    if (a == b) return 0;
+    for (int i = b; i <= t->len; i++) t->text[a + i - b] = t->text[i];
+    t->len -= b - a;
+    t->cursor = t->anchor = a;
+    return 1;
+}
+
+static void insert(struct text_box *t, char c) {
+    if (t->len >= (int)sizeof t->text - 1) return;
+    for (int i = t->len; i >= t->cursor; i--) t->text[i + 1] = t->text[i];
+    t->text[t->cursor++] = c;
+    t->len++;
+    t->anchor = t->cursor;
 }
 
 int text_box_key(struct text_box *t, int k) {
     if (k == '\n' || k == '\r') return 1;
     if (k == KEY_ESCAPE) return -1;
+    if (t->anchor < 0 || t->anchor > t->len) t->anchor = t->cursor;
+    if (k == KEY_CTRL('a')) { text_box_select_all(t); return 0; }
+    if (k == KEY_CTRL('c') || k == KEY_CTRL('x')) {
+        int a = sel_from(t), b = sel_to(t);
+        if (a < b) {
+            clipboard_set(t->text + a, b - a);
+            if (k == KEY_CTRL('x')) delete_selection(t);
+        }
+        return 0;
+    }
+    if (k == KEY_CTRL('v')) {
+        static char clip[1024];
+        long n = clipboard_get(clip, sizeof clip - 1);
+        if (n > (long)sizeof clip - 1) n = sizeof clip - 1;
+        delete_selection(t);
+        for (long i = 0; i < n; i++) {
+            char c = clip[i];
+            if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+            if (c >= ' ' && c <= '~') insert(t, c);
+        }
+        return 0;
+    }
     if (k == '\b') {
-        if (t->cursor == 0) return 0;
+        if (delete_selection(t) || t->cursor == 0) return 0;
         for (int i = t->cursor - 1; i < t->len; i++) t->text[i] = t->text[i + 1];
         t->len--; t->cursor--;
     } else if (k == KEY_DELETE) {
-        if (t->cursor == t->len) return 0;
+        if (delete_selection(t) || t->cursor == t->len) return 0;
         for (int i = t->cursor; i < t->len; i++) t->text[i] = t->text[i + 1];
         t->len--;
-    } else if (k == KEY_LEFT)  { if (t->cursor > 0) t->cursor--; }
-    else if (k == KEY_RIGHT)   { if (t->cursor < t->len) t->cursor++; }
+    } else if (k == KEY_LEFT)  { if (t->anchor != t->cursor) t->cursor = sel_from(t); else if (t->cursor > 0) t->cursor--; }
+    else if (k == KEY_RIGHT)   { if (t->anchor != t->cursor) t->cursor = sel_to(t); else if (t->cursor < t->len) t->cursor++; }
     else if (k == KEY_HOME)    t->cursor = 0;
     else if (k == KEY_END)     t->cursor = t->len;
-    else if (k >= ' ' && k <= '~' && t->len < (int)sizeof t->text - 1) {
-        for (int i = t->len; i >= t->cursor; i--) t->text[i + 1] = t->text[i];
-        t->text[t->cursor++] = (char)k;
-        t->len++;
-    }
+    else if (k >= ' ' && k <= '~') { delete_selection(t); insert(t, (char)k); }
+    t->anchor = t->cursor;
     return 0;
 }
 
-void text_box_click(struct text_box *t, int x) {
+static int box_place(struct text_box *t, int x) {
     int c = t->scroll + (x - 4 + 4) / 8;
     if (c < 0) c = 0;
     if (c > t->len) c = t->len;
-    t->cursor = c;
+    return c;
 }
+
+void text_box_click(struct text_box *t, int x) { t->cursor = t->anchor = box_place(t, x); }
+void text_box_drag(struct text_box *t, int x)  { t->cursor = box_place(t, x); }
 
 void text_box_draw(struct picture *p, struct text_box *t, int x, int y, int w, int focused) {
     int fit = (w - 8) / 8;
     if (fit < 1) fit = 1;
     if (fit > 255) fit = 255;
+    if (t->anchor < 0 || t->anchor > t->len) t->anchor = t->cursor;
     if (t->cursor < t->scroll) t->scroll = t->cursor;
     if (t->cursor > t->scroll + fit - 1) t->scroll = t->cursor - fit + 1;
     fill_rect(p, x, y, w, 22, UI_BG);
     draw_rect(p, x, y, w, 22, focused ? UI_FG : UI_DIM);
+    int a = sel_from(t), b = sel_to(t);
+    if (focused && a < b) {                                 /* the selection, behind its letters */
+        int sa = a < t->scroll ? t->scroll : a, sb = b > t->scroll + fit ? t->scroll + fit : b;
+        if (sa < sb) fill_rect(p, x + 4 + (sa - t->scroll) * 8, y + 3, (sb - sa) * 8, 16, 0x7A1030);
+    }
     char shown[256];
     int n = 0;
     for (int i = t->scroll; i < t->len && n < fit; i++) shown[n++] = t->text[i];

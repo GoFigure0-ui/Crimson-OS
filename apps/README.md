@@ -243,3 +243,48 @@ The window manager now tells the focused window when the pointer moves
 over it with no button held (`EVENT_MOUSE_MOVE` with `key` 0). That's how
 the Browser lights up links.
 
+
+## The Browser, grown up (Edition 8 V6)
+
+**Tabs**
+- There's no limit on how many tabs you can have. Ctrl+T opens one and Ctrl+W closes one, or use the "+" and the "x" on each tab.
+- Ctrl+click on a link opens it in a new tab, which loads when you switch to it.
+- When the tabs don't fit, the strip gets arrows.
+- The menu's "All tabs" page lists every tab.
+
+**Sleeping tabs**
+- A tab you haven't looked at for 20 minutes lets go of its page. It's dimmed in the strip.
+- Coming back to it loads the page again, at the place you'd scrolled to.
+- The tab on screen never sleeps, and neither does one with a form you've typed into.
+- Settings can change the time (5, 20 or 60 minutes, or never).
+
+**Address bar**
+- Clicking selects the whole address, so typing replaces it. Dragging selects part of it, and "x" clears it.
+- Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V work in it, and in every program's text boxes, which now have selections.
+- Anything that isn't an address is searched for. DuckDuckGo's plain version is the default; Wikipedia and Mojeek are the other choices.
+
+**Loading**
+- The bottom line shows how much of the page has arrived.
+- Esc, or the X button that replaces R, stops a slow page and keeps the one you were on.
+- A page that's almost all JavaScript (YouTube, say) says so, instead of coming up blank.
+
+**Forms**
+- Search boxes and buttons on pages work. Click the box, type, and press Enter.
+- Hidden fields, ticked boxes and chosen options are sent along with what you typed.
+- Forms are sent either way sites use: in the address (GET) or in the request itself (POST).
+- Pages that send you on to another address by themselves (`<meta http-equiv="refresh">`) are followed.
+
+**The menu (top right)**
+- Saved sites (Ctrl+D); they also appear on the new-tab page.
+- History, and all tabs.
+- Downloads: pages saved with Ctrl+S go in `/downloads`.
+- Find on page (Ctrl+F), which highlights every match.
+- The home page.
+- Settings: search engine, advert filter, text size, sleeping tabs and history.
+- Settings, saved sites and history are kept in `/browser`.
+
+**Safety**
+- The menu's pages are the Browser's own (`about:...`).
+- A web page can't open them, can't open files on this computer, and can't send a form to either.
+
+**Kernel:** a click now carries Ctrl (`EVENT_CTRL` in the event's `key`), so programs can tell a Ctrl+click from a plain one.
