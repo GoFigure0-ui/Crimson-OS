@@ -65,7 +65,7 @@ static void draw_logo(int top, int prev_top, uint32_t rgb) {
     }
 }
 
-static const char *const tagline = "EDITION 8";
+static const char *const tagline = "EDITION 9";
 #define TAG_SPACING 4
 
 static int tagline_x(void) {

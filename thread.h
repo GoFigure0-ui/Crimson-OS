@@ -93,6 +93,7 @@ static inline void irq_restore(uint64_t f) {
 /* Programs (process.c): the running thread switches to page tables of
    its own (0: back to the kernel's). They stay with the thread. */
 void     thread_set_address_space(uint64_t cr3);
+void     thread_set_gs_base(uint64_t base);     /* (Ed9 V2) for a Windows program's thread */
 uint64_t thread_kernel_cr3(void);
 
 /* For isr.c: called at the end of each interrupt; returns the registers

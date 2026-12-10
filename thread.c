@@ -37,7 +37,13 @@ struct thread {
        built without floating point. */
     uint8_t  fpu[512] __attribute__((aligned(16)));
     uint64_t cr3;                 /* its page tables (0: the kernel's, shared by all kernel threads) */
+    uint64_t gs_base;             /* (Ed9 V2) where gs: points for its program (a Windows thread block), or 0 */
 };
+
+#define MSR_GS_BASE 0xC0000101u
+static void write_gs_base(uint64_t v) {
+    __asm__ volatile ("wrmsr" :: "c"(MSR_GS_BASE), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
+}
 
 static struct thread threads[THREAD_MAX];
 static int  current = 0;          /* index of the running thread */
@@ -52,6 +58,14 @@ extern char stack_top[];         /* the boot stack's top (boot.s): thread 1's st
 uint64_t thread_kernel_cr3(void) { return kernel_cr3; }
 
 static uint64_t cr3_of(const struct thread *t) { return t->cr3 ? t->cr3 : kernel_cr3; }
+
+/* (Ed9 V2) The running thread's gs: base (process.c checks the address). */
+void thread_set_gs_base(uint64_t base) {
+    uint64_t f = irq_save();
+    threads[current].gs_base = base;
+    write_gs_base(base);
+    irq_restore(f);
+}
 
 void thread_set_address_space(uint64_t cr3) {
     uint64_t f = irq_save();
@@ -317,6 +331,8 @@ struct registers *thread_schedule(struct registers *r, bool tick) {
            the top of the thread's own stack. */
         gdt_set_kernel_stack(threads[next].stack ? (uint64_t)threads[next].stack + THREAD_STACK
                                                  : (uint64_t)(uintptr_t)stack_top);
+        /* (Ed9 V2) Each thread's own gs: (one program never sees another's). */
+        write_gs_base(threads[next].gs_base);
     }
     current = next;
     threads[next].state = T_RUNNING;

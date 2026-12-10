@@ -182,9 +182,15 @@ unsigned random_number(void);        /* not secure, just for games */
 /* (Ed9 V1) For winrun only (apps/winrun), which runs Windows programs:
    where the .exe's bytes and its image's room are, and locking each part
    of the image once (prot: 1 read, 2 write, 4 run). */
-struct win_info { unsigned long raw, raw_size, image, image_size; };
+struct win_info {
+    unsigned long raw, raw_size, image, image_size;
+    unsigned long stack_lo, stack_hi;           /* (Ed9 V2) */
+    char args[512];                             /* (Ed9 V2) the arguments as typed */
+};
 struct win_seal { unsigned int rva, len, prot; };
 int win_info(struct win_info *out);
 int win_seal(const struct win_seal *parts, long n);
+int win_set_teb(void *teb);                     /* (Ed9 V2) where gs: points (the thread block) */
+int win_protect(void *addr, long len, int writable);   /* (Ed9 V2) data only, after the seal */
 
 #endif

@@ -407,7 +407,7 @@ Edition 9 is about running Windows programs (64-bit `.exe` files). The plan, ver
 - You run it by its name, like any program. The kernel sees it's a Windows program and checks only the fixed parts of its headers: 64-bit, a program rather than a library, a terminal program, and movable.
 - The kernel then starts **winrun** (`apps/winrun`) under the `.exe`'s own name and trust. The Monitor, the sandbox, safe mode and the security log all see the `.exe`, never winrun.
 - winrun lays the program out at a random place and fixes its addresses. It connects each Windows function the program uses to Crimson's own version of it, written for Crimson with no Microsoft code.
-- winrun then asks the kernel, once, to lock the program's memory: code read-only and runnable, data writable, nothing both. After that nothing in it can be changed.
+- winrun then asks the kernel, once, to lock the program's memory: code read-only and runnable, data writable, nothing both. After that its code can never change, and nothing can become runnable (from V2, data may be made writable or read-only again).
 - The `.exe` is untrusted, so the complicated parsing happens in winrun, outside the kernel.
 
 **Windows functions so far** (kernel32): `GetStdHandle`, `WriteFile`, `WriteConsoleA`, `ExitProcess`, `GetLastError` and `SetLastError`. When a program uses functions Crimson doesn't have yet, winrun lists them before starting it. The program stops with a clear message only if it actually calls one.
@@ -431,3 +431,31 @@ They're built on the Mac by the same x86_64-elf tools in Windows (PE) mode (`tes
 - **No page is both writable and runnable.** A program whose code and data share a page isn't started. Crimson's own programs keep them apart.
 
 **Not yet:** Windows programs from the internet or Files (V3), files (V4), windows (V5), threads, and the C runtime that ordinary Windows programs use (V2).
+
+## Real Windows programs: the C runtime (Edition 9 V2)
+
+**Ordinary Windows programs run.** A "hello world" built unchanged by the standard Windows compiler (MinGW-w64, with Windows' newer C runtime, UCRT) now runs. It uses `printf`, gets its arguments split the Windows way (`"two three"` is one argument), and ends with its full exit code (above 255 too). Try `hellowin one "two three"` and `wintls`.
+
+**What winrun gained:**
+- **The thread block.** Windows programs find their thread's details through the CPU's `gs:` register. Each thread now has its own, switched by the kernel with the thread (`SYS_WIN_SET_TEB`), so programs never see each other's. Two copies of `wintls` running at once each keep their own.
+- **Thread-local storage.** A Windows program's own thread-local data is copied for its thread, and its thread-local start-up functions ("TLS callbacks") run before `main`. `TlsAlloc`, `TlsGetValue` and `TlsSetValue` work too.
+- **The C runtime (UCRT)** (`apps/winrun/ucrt.c`):
+  - start-up and ending (`_initterm`, `atexit`, `exit`);
+  - arguments and environment;
+  - `printf`, `snprintf`, `puts` and friends;
+  - `malloc`, `calloc`, `realloc`;
+  - strings and conversions.
+- **Windows-style `printf`** (`apps/winrun/printf.c`): `%ld` is 32 bits, as on Windows, and `%I64d` works. Floating point is exact: it gives the same digits and rounding as Windows' own runtime, checked against 9,955 cases.
+- **More kernel32:** critical sections, `Sleep`, tick counts and timers, the system time, `GetCommandLineA`, `GetModuleHandleA`, and `VirtualQuery`/`VirtualProtect`. A program may make its own data writable or read-only again (`SYS_WIN_PROTECT`), never its code, and nothing ever becomes runnable.
+
+**Also fixed:**
+- **Exit codes.** A Windows program's exit code keeps all 32 bits.
+- **`Sleep(0)`.** It lets other programs run now, instead of waiting a whole tick.
+- **Fast programs.** A very quick program could start before Crimson had noted which program it was, so every system call it made was refused and it crashed as "program". Programs now wait for that first.
+- **The boot screen and `about`** say Edition 9.
+
+**Building them:** the test programs `hellowin` and `wintls` (`tests/win`) are built by MinGW-w64 (`brew install mingw-w64`). Without it they're left off the CD with a note. A MinGW that uses the older msvcrt.dll is refused.
+
+**Not yet:**
+- MinGW's `_Thread_local` variables: they use a pthreads library that needs threads (V7–V8).
+- Files (V4), windows (V5), and wide-character (Unicode) text.

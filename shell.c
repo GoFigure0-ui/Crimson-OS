@@ -323,7 +323,7 @@ void shell_power_off(void) { cmd_shutdown("now"); }
 
 static void cmd_about(const char *args) {
     (void)args;
-    kprint("Crimson OS Edition 8: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
+    kprint("Crimson OS Edition 9: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
     if (security_safe_mode()) { console_set_color(0x0C); kprint("Running in SAFE MODE.\n"); console_set_color(0x0F); }
     kprint("Booted by ");
     kprint(memmap_loader_name());

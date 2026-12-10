@@ -13,9 +13,13 @@ gdt_flush:
     mov $0x10, %ax         /* kernel data segment (GDT entry 2) */
     mov %ax, %ds
     mov %ax, %es
+    mov %ax, %ss
+    /* (Ed9 V2) FS and GS hold the null selector: their base comes from a
+       register (MSR) instead, which a Windows program's thread uses to find
+       its thread information block (gs:). The kernel never uses them. */
+    xor %eax, %eax
     mov %ax, %fs
     mov %ax, %gs
-    mov %ax, %ss
     /* There's no far jump to an immediate address in 64-bit mode, so CS is
        reloaded by "returning" to the next line with selector 0x08. */
     pushq $0x08

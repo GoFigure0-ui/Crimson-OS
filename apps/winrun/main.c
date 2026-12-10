@@ -1,4 +1,4 @@
-/* winrun — (Ed9 V1) runs a Windows program (a 64-bit .exe) on Crimson OS.
+/* winrun — runs a Windows program (a 64-bit .exe) on Crimson OS (Ed9).
 
    You don't start winrun yourself: when you run a .exe, Crimson starts
    winrun under the .exe's own name and trust, with the .exe's bytes
@@ -7,14 +7,21 @@
      2. fixes the addresses inside it (the image never sits where the
         .exe expected: Crimson picks a random place),
      3. points each Windows function it uses at Crimson's own version
-        (win_exports), or at a stub that names it if Crimson has none,
-     4. asks Crimson once to lock each part (code read-only and runnable,
+        (kernel32.c, ucrt.c), or at a stub that names it if Crimson has none,
+     4. (V2) sets up the thread block gs: points at, the command line, and
+        the program's own thread-local variables,
+     5. asks Crimson once to lock each part (code read-only and runnable,
         data writable, nothing both), and
-     5. starts it.
+     6. runs its thread-local start-up functions, then starts it.
    The .exe is untrusted: every number in it is checked before use. */
 #include "win.h"
 
 const char *win_program = "program";
+char *win_command_line = "";
+BYTE *win_image;
+u64 win_image_size;
+BYTE *win_page_prot;
+BYTE *win_teb, *win_peb;
 
 static const BYTE *raw;           /* the .exe file */
 static u64 raw_size;
@@ -35,6 +42,10 @@ static int same(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
 }
+static int starts_nocase(const char *s, const char *prefix) {
+    while (*prefix && lower(*s) == lower(*prefix)) { s++; prefix++; }
+    return !*prefix;
+}
 
 /* Is [rva, rva+len) inside the image? */
 static int in_image(u64 rva, u64 len) { return rva <= image_size && len <= image_size - rva; }
@@ -51,7 +62,18 @@ static int fail(const char *why) {
     return 1;
 }
 
-/* ---------- Functions Crimson doesn't have ---------- */
+/* ---------- Where each Windows function comes from ----------
+   A module's "kernel32" is kernel32.dll; its "crt" is the C runtime under
+   any of its names: ucrtbase.dll, the api-ms-win-crt-*.dll names
+   programs import it by, and the older msvcrt.dll. */
+static int dll_is(const char *group, const char *dll) {
+    if (same(group, "kernel32")) return same_nocase(dll, "kernel32.dll") || same_nocase(dll, "kernel32");
+    if (same(group, "crt"))
+        return same_nocase(dll, "ucrtbase.dll") || same_nocase(dll, "msvcrt.dll") || starts_nocase(dll, "api-ms-win-crt-");
+    return 0;
+}
+static const struct win_module *const modules[] = { &k32_module, &ucrt_module };
+
 #define MISSING_MAX 256
 extern const BYTE win_missing_stubs[];
 static char missing[MISSING_MAX][80];    /* "KERNEL32.dll!Name", for messages (long ones cut short) */
@@ -73,8 +95,11 @@ static void add_text(char *out, int *n, int room, const char *s) {
 /* Where import `name` of `dll` comes from: Crimson's version, or a stub. */
 static void *resolve(const char *dll, const char *name, int ordinal) {
     if (name)
-        for (int i = 0; i < win_export_count; i++)
-            if (same_nocase(win_exports[i].dll, dll) && same(win_exports[i].name, name)) return win_exports[i].fn;
+        for (unsigned m = 0; m < sizeof modules / sizeof *modules; m++)
+            for (int i = 0; i < modules[m]->count; i++) {
+                const struct win_export *e = &modules[m]->list[i];
+                if (same(e->name, name) && dll_is(e->dll, dll)) return e->fn;
+            }
     if (name)                                      /* already listed (whole names compared) */
         for (int i = 0; i < nmissing; i++)
             if (missing_name[i] && same(missing_name[i], name) && same_nocase(missing_dll[i], dll))
@@ -95,6 +120,39 @@ static void *resolve(const char *dll, const char *name, int ordinal) {
     return (void *)(win_missing_stubs + 16 * nmissing++);
 }
 
+/* ---------- The thread and process blocks (V2) ---------- */
+static BYTE *zeroed(long n, long align) {
+    BYTE *p = malloc(n + align);
+    if (!p) return 0;
+    p = (BYTE *)(((u64)p + (u64)align - 1) & ~((u64)align - 1));
+    for (long i = 0; i < n; i++) p[i] = 0;
+    return p;
+}
+
+static int set_up_thread(const struct win_info *wi) {
+    win_teb = zeroed(TEB_SIZE, 4096);
+    win_peb = zeroed(4096, 16);
+    long nl = str_len(win_program), al = str_len(wi->args);
+    win_command_line = malloc(nl + al + 2);
+    if (!win_teb || !win_peb || !win_command_line) return 0;
+    /* The command line Windows gives it: "name arguments". */
+    copy(win_command_line, win_program, (u64)nl);
+    long k = nl;
+    if (al) { win_command_line[k++] = ' '; copy(win_command_line + k, wi->args, (u64)al); k += al; }
+    win_command_line[k] = '\0';
+
+    *teb_u64(TEB_EXCEPTION_LIST) = (u64)-1;
+    *teb_u64(TEB_STACK_BASE)  = wi->stack_hi;
+    *teb_u64(TEB_STACK_LIMIT) = wi->stack_lo;
+    *teb_u64(TEB_SELF)        = (u64)win_teb;
+    *teb_u64(TEB_PROCESS_ID)  = 0x1004;
+    *teb_u64(TEB_THREAD_ID)   = 0x1008;
+    *teb_u64(TEB_PEB)         = (u64)win_peb;
+    *(u64 *)(win_peb + PEB_IMAGE_BASE)   = (u64)image;
+    *(u64 *)(win_peb + PEB_PROCESS_HEAP) = (u64)win_peb + 0x800;   /* (a handle: only compared) */
+    return win_set_teb(win_teb) == 0;
+}
+
 /* ---------- Laying it out ---------- */
 #define SCN_EXECUTE 0x20000000u
 #define SCN_READ    0x40000000u
@@ -103,15 +161,17 @@ static void *resolve(const char *dll, const char *name, int ordinal) {
 
 int main(int argc, char **argv) {
     (void)argc;
-    struct win_info wi;
+    static struct win_info wi;
     if (win_info(&wi) < 0) {
         print("winrun runs Windows programs (.exe files) on Crimson OS.\n"
               "You don't need to start it: run the Windows program itself, by its name.\n");
-        return 1;
+        return 0;
     }
     if (argv && argv[0]) win_program = argv[0];
     raw = (const BYTE *)wi.raw; raw_size = wi.raw_size;
     image = (BYTE *)wi.image;   image_size = wi.image_size;
+    win_image = image; win_image_size = image_size;
+    wi.args[sizeof wi.args - 1] = '\0';
 
     /* Headers (the kernel checked the fixed parts; check again anyway). */
     if (raw_size < 0x40) return fail("the file is damaged");
@@ -145,7 +205,9 @@ int main(int argc, char **argv) {
 
     /* 2. Its addresses: everything is moved by `delta`. Each block covers
        one page: type 0 entries are padding, type 10 (DIR64) a 64-bit
-       address; Windows x64 programs use nothing else. */
+       address; Windows x64 programs use nothing else. (With no list, it
+       must not use its own addresses directly; the kernel already refused
+       files marked "can't be moved".) */
     u64 delta = (u64)image - base;
     if (ndirs > 5 && rd32(dirs + 5 * 8 + 4)) {
         DWORD at = rd32(dirs + 5 * 8), len = rd32(dirs + 5 * 8 + 4);
@@ -166,9 +228,6 @@ int main(int argc, char **argv) {
             }
             at += block;
         }
-    } else if (delta) {
-        /* No list: fine only if it never uses its own addresses directly.
-           (The kernel already refused files marked "can't be moved".) */
     }
 
     /* 3. Its Windows functions. */
@@ -204,7 +263,36 @@ int main(int argc, char **argv) {
         print("It runs anyway, and stops if it calls one of them.\n");
     }
 
-    /* 4. Lock each part: the headers read-only, sections as they say. */
+    /* 4. Its thread block (gs:), process block, command line, and its own
+       thread-local variables (the TLS directory): a copy of their starting
+       values for this thread, found through gs:[0x58]. The directory holds
+       addresses, already moved in step 2. */
+    if (!set_up_thread(&wi)) return fail("there isn't enough memory");
+    u64 tls_callbacks = 0, img = (u64)image;
+    if (ndirs > 9 && rd32(dirs + 9 * 8 + 4)) {
+        DWORD at = rd32(dirs + 9 * 8);
+        if (!in_image(at, 40)) return fail("its thread-local data is damaged");
+        const u64 *t = (const u64 *)(image + at);
+        u64 start = t[0], end = t[1], index_at = t[2], zero_fill = (DWORD)t[4];
+        if (start > end || (start ? (start < img || end > img + image_size) : end != 0) ||
+            index_at < img || index_at > img + image_size - 4 ||
+            zero_fill > (16u << 20) || end - start > (16u << 20))
+            return fail("its thread-local data is damaged");
+        tls_callbacks = t[3];
+        if (tls_callbacks && (tls_callbacks < img || tls_callbacks >= img + image_size))
+            return fail("its thread-local data is damaged");
+        BYTE *block = malloc((long)(end - start + zero_fill + 16));
+        u64 *array = malloc(8 * 8);
+        if (!block || !array) return fail("there isn't enough memory");
+        copy(block, (const void *)start, end - start);
+        for (u64 i = 0; i < zero_fill; i++) block[end - start + i] = 0;
+        for (int i = 0; i < 8; i++) array[i] = 0;
+        array[0] = (u64)block;
+        *(DWORD *)index_at = 0;                         /* its slot: the first */
+        *teb_u64(TEB_TLS_POINTER) = (u64)array;
+    }
+
+    /* 5. Lock each part: the headers read-only, sections as they say. */
     struct win_seal parts[SEAL_MAX];
     int n = 0;
     parts[n].rva = 0; parts[n].len = headers ? headers : 1; parts[n].prot = 1; n++;
@@ -220,10 +308,28 @@ int main(int argc, char **argv) {
         n++;
     }
     if (win_seal(parts, n) < 0) return fail("Crimson wouldn't lock its memory safely (code and data share a page?)");
+    u64 pages = image_size / 4096;
+    win_page_prot = malloc((long)pages + 1);
+    if (!win_page_prot) return fail("there isn't enough memory");
+    for (u64 i = 0; i < pages; i++) win_page_prot[i] = 0;
+    for (int i = 0; i < n; i++)
+        for (u64 pg = parts[i].rva / 4096; pg <= (parts[i].rva + (u64)parts[i].len - 1) / 4096 && pg < pages; pg++)
+            win_page_prot[pg] = (BYTE)parts[i].prot;
 
-    /* 5. Start it. A Windows program's starting point takes nothing and
-       usually ends with ExitProcess; if it returns, that's its exit code. */
+    /* 6. Its thread-local start-up functions ("TLS callbacks"), told the
+       program is starting (DLL_PROCESS_ATTACH = 1); then its starting
+       point, which takes nothing and usually ends by calling exit or
+       ExitProcess. If it returns, that's its exit code. */
+    typedef void (WINAPI *tls_fn)(void *module, DWORD reason, void *reserved);
+    if (tls_callbacks)
+        for (u64 at = tls_callbacks; at + 8 <= img + image_size; at += 8) {
+            u64 fn = *(const u64 *)at;
+            if (!fn) break;
+            if (fn < img || fn >= img + image_size || !(win_page_prot[(fn - img) / 4096] & 4))
+                return fail("its thread-local start-up is damaged");
+            ((tls_fn)fn)(image, 1, 0);
+        }
     typedef DWORD (WINAPI *start_fn)(void);
     start_fn start = (start_fn)(void *)(image + entry);
-    return (int)start();
+    ucrt_exit((int)start());
 }

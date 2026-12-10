@@ -12,6 +12,7 @@ enum {
     SYS_RANDOM,
     SYS_INSTALL, SYS_UNINSTALL, SYS_PROGRAM_INFO,
     SYS_WIN_INFO, SYS_WIN_SEAL,                    /* Ed9 V1: for winrun only */
+    SYS_WIN_SET_TEB, SYS_WIN_PROTECT,              /* Ed9 V2 */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -154,6 +155,8 @@ void print_text(const char *s, long len) {          /* (Ed9 V1) any length, no '
    no to any other program. */
 int win_info(struct win_info *out)                 { return (int)syscall3(SYS_WIN_INFO, (long)out, 0, 0); }
 int win_seal(const struct win_seal *parts, long n) { return (int)syscall3(SYS_WIN_SEAL, (long)parts, n, 0); }
+int win_set_teb(void *teb)                         { return (int)syscall3(SYS_WIN_SET_TEB, (long)teb, 0, 0); }
+int win_protect(void *addr, long len, int writable) { return (int)syscall3(SYS_WIN_PROTECT, (long)addr, len, writable); }
 void clear_screen(void)        { syscall3(SYS_CLEAR, 0, 0, 0); }
 void set_color(int colour)     { syscall3(SYS_COLOR, colour, 0, 0); }
 int  getkey(void)              { return (int)syscall3(SYS_GETKEY, 0, 0, 0); }

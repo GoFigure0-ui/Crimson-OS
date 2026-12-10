@@ -96,6 +96,7 @@ struct process {
     uint64_t raw_lo, raw_hi;         /* the .exe file as it came */
     uint64_t pe_lo, pe_hi;           /* its image, laid out by winrun */
     uint64_t pe_code_lo, pe_code_hi; /* its code, once sealed */
+    char     args[ARGS_BYTES];       /* (Ed9 V2) its arguments as typed: Windows splits them itself */
 };
 
 /* (Ed8 V7) How a sandboxed program from the internet is kept in (programs.h):
@@ -526,6 +527,11 @@ static const char *setup_stack(struct process *p, const char *name, const char *
 /* ---------- Running ---------- */
 static void process_start(void *arg) {
     struct process *p = arg;
+    /* (Ed9 V2) start_program() writes down this thread's id only after
+       thread_create() returns; until then the kernel can't tell whose
+       system calls these are. A program fast enough to end before that
+       (every call refused) crashed as "program". Wait for it. */
+    while (*(volatile int *)&p->thread != thread_id()) thread_yield();
     thread_set_address_space(p->cr3);
     enter_user(p->entry, p->rsp, p->argc, p->argv);
 }
@@ -591,6 +597,12 @@ static struct process *start_program(const char *name, const char *args, const v
     p->thread = -1;
     mutex_unlock(&proc_lock);
     memcpy(p->name, name, strlen(name) + 1);
+    if (windows && args) {
+        size_t n = strlen(args);
+        if (n >= ARGS_BYTES) n = ARGS_BYTES - 1;
+        memcpy(p->args, args, n);
+        p->args[n] = '\0';
+    }
     p->colour = console_get_color();
     p->window = -1;
     struct process *by = current_process();
@@ -753,6 +765,7 @@ enum {
     SYS_RANDOM,                                      /* Ed8 V4: random numbers for encryption */
     SYS_INSTALL, SYS_UNINSTALL, SYS_PROGRAM_INFO,    /* Ed8 V7: downloaded programs */
     SYS_WIN_INFO, SYS_WIN_SEAL,                      /* Ed9 V1: Windows programs (winrun only) */
+    SYS_WIN_SET_TEB, SYS_WIN_PROTECT,                /* Ed9 V2 */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -1325,7 +1338,11 @@ static uint64_t sys_net_connect(struct process *p, struct registers *r) {
 }
 
 /* (Ed9 V1) What winrun learns about the .exe it runs (apps/winrun/win.h). */
-struct user_win_info { uint64_t raw, raw_size, image, image_size; };
+struct user_win_info {
+    uint64_t raw, raw_size, image, image_size;
+    uint64_t stack_lo, stack_hi;              /* (Ed9 V2) its stack, for the thread block */
+    char     args[ARGS_BYTES];                /* (Ed9 V2) the arguments as typed */
+};
 struct user_seal { uint32_t rva, len, prot; };       /* prot: 1 read, 2 write, 4 run */
 
 static uint64_t sys_win_info(struct process *p, struct registers *r) {
@@ -1333,6 +1350,38 @@ static uint64_t sys_win_info(struct process *p, struct registers *r) {
     struct user_win_info *u = (struct user_win_info *)(uintptr_t)r->rdi;
     u->raw = p->raw_lo; u->raw_size = p->raw_hi - p->raw_lo;
     u->image = p->pe_lo; u->image_size = p->pe_hi - p->pe_lo;
+    u->stack_lo = p->stack_top - USER_STACK_SIZE; u->stack_hi = p->stack_top;
+    memcpy(u->args, p->args, ARGS_BYTES);
+    return 0;
+}
+
+/* (Ed9 V2) (address): where gs: points for this thread, as Windows
+   programs expect (their thread information block, about 6 KB, in memory
+   the program may write). */
+#define TEB_SIZE 0x1838
+static uint64_t sys_win_set_teb(struct process *p, struct registers *r) {
+    if (!p->pe || !user_writable(p, r->rdi, TEB_SIZE)) return BAD;
+    thread_set_gs_base(r->rdi);
+    return 0;
+}
+
+/* (Ed9 V2) (address, length, writable?): after the seal, a Windows
+   program's start-up code may make some of its DATA writable for a moment
+   (to fix addresses in it) and read-only again. Code is never touched,
+   and nothing ever becomes runnable. */
+static uint64_t sys_win_protect(struct process *p, struct registers *r) {
+    uint64_t va = r->rdi, len = r->rsi;
+    if (!p->pe || !p->sealed || !len || va < p->pe_lo || va > p->pe_hi || len > p->pe_hi - va) return BAD;
+    uint64_t lo = va & ~(uint64_t)(PAGE_SIZE - 1);
+    for (uint64_t pg = lo; pg < va + len; pg += PAGE_SIZE) {
+        const uint64_t *pte = pte_of(p->cr3, pg);
+        if (!pte || !(*pte & PTE_PRESENT)) return BAD;
+        bool runnable = cpu_has_nx() ? !(*pte & PTE_NX) : (pg >= p->pe_code_lo && pg < p->pe_code_hi);
+        if (runnable) return BAD;
+    }
+    for (uint64_t pg = lo; pg < va + len; pg += PAGE_SIZE) set_prot(p->cr3, pg, r->rdx != 0, false);
+    uint64_t cr3;
+    __asm__ volatile ("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) :: "memory");
     return 0;
 }
 
@@ -1381,7 +1430,7 @@ void syscall_handler(struct registers *r) {
     if (!p) { r->rax = BAD; return; }
     switch (r->rax) {
         case SYS_EXIT:
-            p->exit_code = (int)(r->rdi & 0xFF);
+            p->exit_code = p->pe ? (int)(uint32_t)r->rdi : (int)(r->rdi & 0xFF);   /* (Ed9 V2) Windows codes are 32-bit */
             thread_exit();
         case SYS_WRITE: {
             uint64_t buf = r->rdi, len = r->rsi;
@@ -1406,7 +1455,8 @@ void syscall_handler(struct registers *r) {
         case SYS_SLEEP: {
             uint64_t ms = r->rdi > 600000 ? 600000 : r->rdi;
             console_flush();
-            thread_sleep_ticks((uint32_t)((ms * TIMER_HZ + 999) / 1000));
+            if (ms == 0) thread_yield();              /* (Ed9 V2) "let others run", not a whole tick */
+            else thread_sleep_ticks((uint32_t)((ms * TIMER_HZ + 999) / 1000));
             r->rax = 0;
             return;
         }
@@ -1477,6 +1527,8 @@ void syscall_handler(struct registers *r) {
             r->rax = 0; return;
         case SYS_WIN_INFO: r->rax = sys_win_info(p, r); return;
         case SYS_WIN_SEAL: r->rax = sys_win_seal(p, r); return;
+        case SYS_WIN_SET_TEB: r->rax = sys_win_set_teb(p, r); return;
+        case SYS_WIN_PROTECT: r->rax = sys_win_protect(p, r); return;
         default:         r->rax = BAD; return;
     }
 }
