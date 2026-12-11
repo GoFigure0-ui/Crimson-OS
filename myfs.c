@@ -649,6 +649,89 @@ static enum fs_result fs_append_unlocked(const char *path, const void *data, siz
     return inode_write(ino, &in, in.size, data, len);
 }
 
+/* (Ed9 V4) Writing in the middle of a file, for programs that seek. */
+static enum fs_result fs_write_at_unlocked(const char *path, uint64_t offset, const void *data, size_t len) {
+    uint32_t ino;
+    struct inode in;
+    enum fs_result r = open_path(path, T_FILE, &ino, &in);
+    if (r == FS_ERR_NOT_FOUND) {
+        uint32_t dir;
+        char name[FS_NAME_MAX];
+        if ((r = locate(path, &dir, name, &ino, NULL)) != FS_OK) return r;
+        if ((r = create(dir, name, T_FILE, &ino)) != FS_OK) return r;
+        if (!iget(ino, &in)) return err;
+    } else if (r != FS_OK) return r;
+    if (offset > MAX_FILE_BLOCKS * BLOCK_SIZE) return FS_ERR_TOO_BIG;
+    if (len == 0) {                                  /* (nothing to write: just make sure it's there) */
+        if (offset > in.size) { in.size = offset; if (!iput(ino, &in)) return err; }
+        return FS_OK;
+    }
+    return inode_write(ino, &in, offset, data, len);
+}
+
+/* Entry i of pointer block `table`, taken out of it (0 if none). */
+static uint32_t table_take(uint32_t table, uint32_t i) {
+    struct cblock *c = get(table);
+    if (!c) return 0;
+    uint32_t v = ((uint32_t *)c->data)[i];
+    if (v) { ((uint32_t *)c->data)[i] = 0; c->dirty = true; }
+    return v;
+}
+
+/* (Ed9 V4) Cuts a file to `size` bytes, or grows it (the new part reads
+   as zeros). Blocks past the end are freed; the rest of the last kept
+   block is cleared, so growing it again later shows zeros, never what
+   was cut off. */
+static enum fs_result fs_truncate_unlocked(const char *path, uint64_t size) {
+    uint32_t ino;
+    struct inode in;
+    enum fs_result r = open_path(path, T_FILE, &ino, &in);
+    if (r != FS_OK) return r;
+    if (blocks_for(size) > MAX_FILE_BLOCKS) return FS_ERR_TOO_BIG;
+    if (size >= in.size) { in.size = size; return iput(ino, &in) ? FS_OK : err; }
+    if (size == 0) { truncate(&in); return iput(ino, &in) ? FS_OK : err; }
+
+    uint64_t keep = blocks_for(size), had = blocks_for(in.size);
+    if (size % BLOCK_SIZE) {                         /* clear the tail of the last kept block */
+        uint32_t b;
+        if (!bmap(&in, keep - 1, false, &b)) return err;
+        if (b) {
+            struct cblock *c = get(b);
+            if (!c) return err;
+            uint32_t o = (uint32_t)(size % BLOCK_SIZE);
+            memset(c->data + o, 0, BLOCK_SIZE - o);
+            c->dirty = true;
+        }
+    }
+    for (uint64_t n = keep; n < had; n++) {          /* free the blocks past the end */
+        uint32_t v = 0;
+        if (n < NDIRECT) { v = in.direct[n]; in.direct[n] = 0; }
+        else if (n < NDIRECT + PTRS) { if (in.indirect) v = table_take(in.indirect, (uint32_t)(n - NDIRECT)); }
+        else if (in.dindirect) {
+            uint64_t m = n - NDIRECT - PTRS;
+            struct cblock *c = get(in.dindirect);
+            if (!c) return err;
+            uint32_t mid = ((uint32_t *)c->data)[m / PTRS];
+            if (mid) v = table_take(mid, (uint32_t)(m % PTRS));
+        }
+        if (v) free_block(v);
+    }
+    /* Pointer blocks with nothing left in them go too. */
+    if (keep <= NDIRECT && in.indirect) { free_table(in.indirect, 1); in.indirect = 0; }
+    if (in.dindirect) {
+        if (keep <= NDIRECT + PTRS) { free_table(in.dindirect, 2); in.dindirect = 0; }
+        else {
+            uint64_t first_free = (keep - NDIRECT - PTRS + PTRS - 1) / PTRS;   /* mid tables wholly past the end */
+            for (uint64_t t = first_free; t < PTRS; t++) {
+                uint32_t mid = table_take(in.dindirect, (uint32_t)t);
+                if (mid) free_table(mid, 1);
+            }
+        }
+    }
+    in.size = size;
+    return iput(ino, &in) ? FS_OK : err;
+}
+
 static enum fs_result fs_read_unlocked(const char *path, uint64_t offset, void *buf, size_t len, size_t *got) {
     uint32_t ino;
     struct inode in;
@@ -1375,6 +1458,20 @@ enum fs_result fs_write(const char *path, const void *data, size_t len) {
 enum fs_result fs_append(const char *path, const void *data, size_t len) {
     mutex_lock(&fs_lock);
     enum fs_result result = fs_append_unlocked(path, data, len);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_write_at(const char *path, uint64_t offset, const void *data, size_t len) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_write_at_unlocked(path, offset, data, len);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+enum fs_result fs_truncate(const char *path, uint64_t size) {
+    mutex_lock(&fs_lock);
+    enum fs_result result = fs_truncate_unlocked(path, size);
     mutex_unlock(&fs_lock);
     return result;
 }

@@ -13,6 +13,7 @@ enum {
     SYS_INSTALL, SYS_UNINSTALL, SYS_PROGRAM_INFO,
     SYS_WIN_INFO, SYS_WIN_SEAL,                    /* Ed9 V1: for winrun only */
     SYS_WIN_SET_TEB, SYS_WIN_PROTECT,              /* Ed9 V2 */
+    SYS_FILE_WRITE_AT, SYS_FILE_TRUNCATE,          /* Ed9 V4 */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -29,6 +30,8 @@ static long syscall3(long n, long a, long b, long c) { return syscall5(n, a, b, 
 long file_read(const char *path, long offset, void *buf, long len) { return syscall4(SYS_FILE_READ, (long)path, (long)buf, len, offset); }
 long file_write(const char *path, const void *buf, long len)       { return syscall4(SYS_FILE_WRITE, (long)path, (long)buf, len, 0); }
 long file_append(const char *path, const void *buf, long len)      { return syscall4(SYS_FILE_WRITE, (long)path, (long)buf, len, 1); }
+long file_write_at(const char *path, long offset, const void *buf, long len) { return syscall4(SYS_FILE_WRITE_AT, (long)path, (long)buf, len, offset); }
+long file_truncate(const char *path, long size)    { return syscall3(SYS_FILE_TRUNCATE, (long)path, size, 0); }
 int  file_delete(const char *path)                 { return (int)syscall3(SYS_FILE_DELETE, (long)path, 0, 0); }
 int  make_folder(const char *path)                 { return (int)syscall3(SYS_MKDIR, (long)path, 0, 0); }
 int  file_rename(const char *from, const char *to) { return (int)syscall3(SYS_RENAME, (long)from, (long)to, 0); }
@@ -39,6 +42,14 @@ long file_size(const char *path) {
     struct info i;
     long r = syscall3(SYS_FILE_INFO, (long)path, (long)&i, 0);
     return r < 0 ? r : i.size;
+}
+/* (Ed9 V4) 1 = a folder, 0 = a file, negative = an error; *size if not 0. */
+int file_info(const char *path, long *size) {
+    struct info i;
+    long r = syscall3(SYS_FILE_INFO, (long)path, (long)&i, 0);
+    if (r < 0) return (int)r;
+    if (size) *size = i.size;
+    return i.is_dir ? 1 : 0;
 }
 int is_folder(const char *path) {
     struct info i;

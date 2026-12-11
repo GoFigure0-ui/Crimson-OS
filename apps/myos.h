@@ -32,7 +32,10 @@ long file_read(const char *path, long offset, void *buf, long len);   /* bytes r
 long file_write(const char *path, const void *buf, long len);         /* create or replace */
 long file_append(const char *path, const void *buf, long len);        /* create or add to the end */
 long file_size(const char *path);
-int  is_folder(const char *path);                                     /* 1 yes, 0 no (or missing) */
+long file_write_at(const char *path, long offset, const void *buf, long len);   /* (Ed9 V4) inside a file (made if missing) */
+long file_truncate(const char *path, long size);                      /* (Ed9 V4) cut short, or grow with zeros */
+int  is_folder(const char *path);
+int  file_info(const char *path, long *size);                         /* (Ed9 V4) 1 folder, 0 file, or negative */                                     /* 1 yes, 0 no (or missing) */
 int  file_delete(const char *path);                                   /* a file, or an empty folder */
 int  make_folder(const char *path);
 int  file_rename(const char *from, const char *to);                   /* also moves */
@@ -186,6 +189,8 @@ struct win_info {
     unsigned long raw, raw_size, image, image_size;
     unsigned long stack_lo, stack_hi;           /* (Ed9 V2) */
     char args[512];                             /* (Ed9 V2) the arguments as typed */
+    char cdrive[256];                           /* (Ed9 V4) the folder that is its C: drive */
+    char cwd[256];                              /* (Ed9 V4) the folder it starts in */
 };
 struct win_seal { unsigned int rva, len, prot; };
 int win_info(struct win_info *out);

@@ -25,7 +25,7 @@ typedef unsigned long  size_t;
    dll_is() understands it), its name, and where it is. */
 struct win_export { const char *dll, *name; void *fn; };
 struct win_module { const struct win_export *list; int count; };
-extern const struct win_module k32_module, ucrt_module;
+extern const struct win_module k32_module, ucrt_module, k32_file_module, crt_io_module;
 
 /* Called when a program calls a function Crimson doesn't have (missing.s):
    names it and ends the program. */
@@ -64,6 +64,86 @@ static inline u64 *teb_u64(int off) { return (u64 *)(win_teb + off); }
 void k32_set_last_error(DWORD e);
 void k32_console_out(const char *s, u64 n);       /* "\r\n" -> "\n", tabs */
 void ucrt_exit(int code) __attribute__((noreturn)); /* atexit functions, then end */
+void crt_flush_all(void);                         /* (Ed9 V4) stdio.c: write what files still hold */
+
+/* ---------- (Ed9 V4) Files, paths and text ---------- */
+#define WPATH   256                      /* longest Crimson path */
+#define FS_NAME 64                       /* longest Crimson name, with its '\0' */
+#define INVALID_HANDLE ((HANDLE)(i64)-1)
+/* Windows error codes (GetLastError) */
+#define ERROR_FILE_NOT_FOUND       2
+#define ERROR_PATH_NOT_FOUND       3
+#define ERROR_ACCESS_DENIED        5
+#define ERROR_INVALID_HANDLE       6
+#define ERROR_NOT_ENOUGH_MEMORY    8
+#define ERROR_NO_MORE_FILES        18
+#define ERROR_NOT_READY            21
+#define ERROR_SHARING_VIOLATION    32
+#define ERROR_HANDLE_EOF           38
+#define ERROR_BAD_NETPATH          53
+#define ERROR_FILE_EXISTS          80
+#define ERROR_INVALID_PARAMETER    87
+#define ERROR_DISK_FULL            112
+#define ERROR_INSUFFICIENT_BUFFER  122
+#define ERROR_INVALID_NAME         123
+#define ERROR_NEGATIVE_SEEK        131
+#define ERROR_DIR_NOT_EMPTY        145
+#define ERROR_ALREADY_EXISTS       183
+#define ERROR_ENVVAR_NOT_FOUND     203
+#define ERROR_FILENAME_EXCED_RANGE 206
+#define ERROR_FILE_TOO_LARGE       223
+#define ERROR_DIRECTORY            267
+#define ERROR_IO_DEVICE            1117
+
+/* path.c */
+extern char win_cdrive[WPATH];          /* the Crimson folder that is C: */
+void win_paths_init(const struct win_info *wi);
+int  win_to_crimson(const char *wpath, char *out);         /* 0, or a Windows error */
+void crimson_to_win(const char *path, char *out, long room);
+void win_unmangle(const char *name, char *out, long room); /* a Crimson name as the program sees it */
+long win_fs_delete(const char *path);                       /* (these keep path.c's lists of names right) */
+long win_fs_mkdir(const char *path);
+long win_fs_rename(const char *from, const char *to);
+void win_fs_created(const char *path);
+int  win_same_nocase(const char *a, const char *b);
+void win_get_cwd(char *out, long room);                    /* e.g. "C:\\Temp" */
+int  win_set_cwd(const char *wpath);                       /* 0, or a Windows error */
+const char *win_getenv(const char *name);
+int  win_setenv(const char *name, const char *value);      /* value 0 = remove; 0 or a Windows error */
+char **win_environ(void);
+long win_utf16_to_utf8(const WORD *w, long wlen, char *out, long room);   /* wlen < 0: with its 0 */
+long win_utf8_to_utf16(const char *s, long len, WORD *out, long room);    /* len < 0: with its 0 */
+char *win_narrow(const WORD *w);        /* malloc'd UTF-8 copy */
+BYTE win_screen_char(DWORD unicode);    /* as the screen's code page 437 */
+DWORD win_cp437_to_unicode(BYTE c);
+DWORD win_utf8_feed(DWORD *state, BYTE b);                 /* 0xFFFFFFFF = more to come */
+
+/* file.c: the handles behind CreateFile and fopen alike */
+#define GENERIC_READ    0x80000000u
+#define GENERIC_WRITE   0x40000000u
+#define GENERIC_ALL     0x10000000u
+#define FILE_READ_DATA  0x0001u
+#define FILE_WRITE_DATA 0x0002u
+#define FILE_APPEND_DATA 0x0004u
+#define CREATE_NEW        1
+#define CREATE_ALWAYS     2
+#define OPEN_EXISTING     3
+#define OPEN_ALWAYS       4
+#define TRUNCATE_EXISTING 5
+HANDLE k32_open(const char *wpath, DWORD access, DWORD disposition, DWORD flags);   /* INVALID_HANDLE + last error */
+int    k32_read(HANDLE h, void *buf, DWORD n, DWORD *got);      /* 1 = done */
+int    k32_write(HANDLE h, const void *buf, DWORD n, DWORD *put);
+i64    k32_seek(HANDLE h, i64 offset, int whence);              /* 0 start, 1 here, 2 end: the new place, or -1 */
+i64    k32_size(HANDLE h);                                      /* -1 if not a file */
+int    k32_set_end(HANDLE h);                                   /* SetEndOfFile */
+int    k32_close(HANDLE h);
+int    k32_is_console(HANDLE h);                                /* 1 in, 2 out */
+int    k32_is_file(HANDLE h);
+int    k32_path_of(HANDLE h, char *out);                        /* its Crimson path */
+DWORD  k32_last_error(void);
+DWORD  k32_error_from(long crimson_error);                      /* Crimson's -N -> a Windows error */
+extern unsigned k32_output_cp;                                  /* console output code page: 437 or 65001 */
+extern int k32_eof_typed;                                       /* Ctrl+Z/Ctrl+D ended the console's input */
 
 /* printf.c: Windows-style formatting. `ap` is a Windows va_list: a pointer
    to the arguments, 8 bytes each. Output goes to `put`. Returns the

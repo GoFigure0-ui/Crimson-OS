@@ -28,51 +28,6 @@ void k32_set_last_error(DWORD e) { if (win_teb) *(DWORD *)(win_teb + TEB_LAST_ER
 static WINAPI DWORD GetLastError(void) { return win_teb ? *(DWORD *)(win_teb + TEB_LAST_ERROR) : 0; }
 static WINAPI void SetLastError(DWORD e) { k32_set_last_error(e); }
 
-/* ---------- The console ---------- */
-static WINAPI HANDLE GetStdHandle(DWORD which) {
-    if (which == STD_INPUT_HANDLE)  return H_IN;
-    if (which == STD_OUTPUT_HANDLE) return H_OUT;
-    if (which == STD_ERROR_HANDLE)  return H_ERR;
-    k32_set_last_error(ERROR_INVALID_HANDLE);
-    return (HANDLE)-1;                        /* INVALID_HANDLE_VALUE */
-}
-
-/* Windows text ends lines with "\r\n"; Crimson's screen wants "\n". A
-   lone '\r' is dropped, and tabs become spaces up to the next multiple
-   of 8, which the screen doesn't do itself. */
-static int column;
-void k32_console_out(const char *s, u64 n) {
-    char buf[512];
-    int used = 0;
-    for (u64 i = 0; i < n; i++) {
-        char c = s[i];
-        if (used > (int)sizeof buf - 9) { print_text(buf, used); used = 0; }
-        if (c == '\r') continue;
-        if (c == '\t') {
-            do { buf[used++] = ' '; column++; } while (column % 8);
-            continue;
-        }
-        buf[used++] = c;
-        column = c == '\n' ? 0 : column + 1;
-    }
-    if (used) print_text(buf, used);
-}
-
-static WINAPI BOOL WriteFile(HANDLE h, const void *data, DWORD n, DWORD *written, void *overlapped) {
-    (void)overlapped;
-    if (written) *written = 0;
-    if (h != H_OUT && h != H_ERR) { k32_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (files come in V4) */
-    if (n && !data) { k32_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    k32_console_out(data, n);
-    if (written) *written = n;
-    return 1;
-}
-
-static WINAPI BOOL WriteConsoleA(HANDLE h, const void *data, DWORD n, DWORD *written, void *reserved) {
-    (void)reserved;
-    return WriteFile(h, data, n, written, 0);
-}
-
 static WINAPI __attribute__((noreturn)) void ExitProcess(DWORD code) { ucrt_exit((int)code); }
 
 /* ---------- The program and its thread ---------- */
@@ -246,7 +201,6 @@ static const struct win_export k32_list[] = {
     { "kernel32", "GetCurrentThreadId",        (void *)GetCurrentThreadId },
     { "kernel32", "GetLastError",              (void *)GetLastError },
     { "kernel32", "GetModuleHandleA",          (void *)GetModuleHandleA },
-    { "kernel32", "GetStdHandle",              (void *)GetStdHandle },
     { "kernel32", "GetSystemTimeAsFileTime",   (void *)GetSystemTimeAsFileTime },
     { "kernel32", "GetTickCount",              (void *)GetTickCount },
     { "kernel32", "GetTickCount64",            (void *)GetTickCount64 },
@@ -266,7 +220,5 @@ static const struct win_export k32_list[] = {
     { "kernel32", "TryEnterCriticalSection",   (void *)TryEnterCriticalSection },
     { "kernel32", "VirtualProtect",            (void *)VirtualProtect },
     { "kernel32", "VirtualQuery",              (void *)VirtualQuery },
-    { "kernel32", "WriteConsoleA",             (void *)WriteConsoleA },
-    { "kernel32", "WriteFile",                 (void *)WriteFile },
 };
 const struct win_module k32_module = { k32_list, sizeof k32_list / sizeof *k32_list };

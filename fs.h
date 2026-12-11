@@ -38,6 +38,11 @@ void fs_init(void);
 
 enum fs_result fs_write(const char *name, const void *data, size_t len);   /* create or replace */
 enum fs_result fs_append(const char *name, const void *data, size_t len);  /* create or add to the end */
+/* (Ed9 V4) Writes at a position inside a file (made if missing); a gap
+   past the old end reads as zeros. */
+enum fs_result fs_write_at(const char *name, uint64_t offset, const void *data, size_t len);
+/* (Ed9 V4) Makes a file exactly `size` bytes: cut short, or grown with zeros. */
+enum fs_result fs_truncate(const char *name, uint64_t size);
 enum fs_result fs_read(const char *name, uint64_t offset, void *buf, size_t len, size_t *got);
 enum fs_result fs_size(const char *name, uint64_t *size);
 enum fs_result fs_delete(const char *name);

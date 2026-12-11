@@ -589,3 +589,52 @@ Crimson OS shows a warning at start and logs an ALERT. The files are then signed
 - CNN's front page still starts with a large empty space, though smaller than before.
 - Background pictures, gradients, transforms and animations.
 - On Google's sign-in page, the language menu and the Help/Privacy/Terms links aren't shown: they're placed in a way Crimson can't follow yet, so they're left out rather than drawn over the page.
+
+## Windows programs work with files (Edition 9 V4)
+
+**Two drives.**
+- **C:** is the program's own folder, `/sandbox/<name>/c`. It comes with `C:\Windows` and `C:\Temp`. A sandboxed program may do anything there without being asked.
+- **Z:** is the whole of Crimson: `Z:\home\notes` is `/home/notes`. Reaching it goes through Crimson's usual checks: a mild sandbox asks you about each file, and strict and internet-only sandboxes are refused.
+- **Where it starts.** A program in a strict or internet-only sandbox starts in `C:\`. Any other starts in the folder you ran it from, shown as a `Z:` path.
+
+**Windows names.**
+- Backslashes and slashes both work, and `..` never climbs above the top of a drive.
+- **Capitals don't matter on C:**, as on Windows: `C:\LINES.TXT` opens `lines.txt`. Crimson's own files keep their exact names, so on Z: type them as they are.
+- **Spaces and accented letters** are allowed. Crimson stores them as `%XX` (`my%20notes.txt`), and the program sees the name as it gave it.
+- `NUL`, `CON`, `CONIN$` and `CONOUT$` work like on Windows.
+
+**What programs can now do.**
+- **kernel32:**
+  - `CreateFile` with every way of opening;
+  - `ReadFile` and `WriteFile`, `SetFilePointer(Ex)`, `GetFileSize(Ex)`, `SetEndOfFile`;
+  - `FindFirstFile`/`FindNextFile` with `*` and `?`;
+  - deleting, moving and copying files, and making and removing folders;
+  - `GetFileAttributes(Ex)`, `Get`/`SetCurrentDirectory`, `GetFullPathName`, `GetTempPath`/`GetTempFileName`, `GetModuleFileName`;
+  - the wide (`…W`) versions of each.
+- **The C library:**
+  - `fopen` and its family: reading, writing, seeking, `fgets`, `fprintf`, `ungetc`;
+  - the numbered files (`_open`, `_read`, ...);
+  - `_stat64`, `remove`, `rename`, `_mkdir`, `_getcwd`, `perror`.
+- **Text mode.** Files keep plain `\n` line ends, so Crimson's own programs read them as they are. When reading, a `\r\n` from a Windows file becomes `\n`.
+- **The environment.** `PATH`, `TEMP`, `SystemRoot` and others are set. `getenv`, `_putenv` and `Get`/`SetEnvironmentVariable` share one list.
+- **Typing.** A program can read lines you type, with Backspace. Ctrl+Z (or Ctrl+D) at the start of a line ends the input.
+- **The console.**
+  - `SetConsoleTextAttribute` colours work.
+  - Text goes to the screen in the PC's own characters (code page 437), as a Windows console shows it. A program that switches to UTF-8 (`SetConsoleOutputCP(65001)`) gets its accented letters drawn properly, and so does `WriteConsoleW`.
+  - Escape-sequence colours aren't supported: programs that ask are told no, and use plain text.
+- **Text conversion.** `MultiByteToWideChar` and `WideCharToMultiByte` handle UTF-8 and code page 437. Narrow text counts as UTF-8.
+
+**In the kernel.**
+- **Two new requests:** writing at a place inside a file (`file_write_at`) and cutting a file short or growing it (`file_truncate`).
+- **Same checks as any write:** sandbox, protected places and the disk budget.
+- **Cutting short** frees the blocks past the new end and clears the rest of the last block, so growing the file again later shows zeros, never what was cut off.
+
+**The watchdog.** Matching names without regard to capitals means looking through the folder. winrun remembers the names of the last few C: folders it looked through, and keeps those lists up to date itself. Making 200 files in a row no longer looks like rummaging through folders.
+
+**Try it** (Windows programs on the CD, built unchanged by MinGW-w64):
+- **`filewin`** runs 32 checks of the file functions in `C:\check`. `filewin big <file> <bytes>` writes a test file, and `filewin walk 200` makes 200 files and finds them all.
+- **`wcwin <file>`** counts lines, words and characters. Its counts match Crimson's own `wc`.
+- **`linewin`** reads lines you type, saves them to `C:\lines.txt` and reads them back.
+- **`boxwin`** shows what a program can reach. Installed with the strict sandbox, it writes its C: drive freely, and Crimson's own files are out of reach.
+
+**Not yet:** file times (every file shows when the program started), read-only and hidden marks, and two programs sharing one file safely.

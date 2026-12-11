@@ -772,6 +772,7 @@ enum {
     SYS_INSTALL, SYS_UNINSTALL, SYS_PROGRAM_INFO,    /* Ed8 V7: downloaded programs */
     SYS_WIN_INFO, SYS_WIN_SEAL,                      /* Ed9 V1: Windows programs (winrun only) */
     SYS_WIN_SET_TEB, SYS_WIN_PROTECT,                /* Ed9 V2 */
+    SYS_FILE_WRITE_AT, SYS_FILE_TRUNCATE,            /* Ed9 V4: writing inside a file; cutting it short */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -1080,7 +1081,7 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
             p->listed++;
             if (++p->w_listed == W_LISTED && !watchdog(p, "is looking through a great many folders quickly")) return DENIED;
         }
-        if (r->rax == SYS_FILE_WRITE) {
+        if (r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_WRITE_AT || r->rax == SYS_FILE_TRUNCATE) {
             p->wrote++;
             char what[FS_PATH_MAX + 8] = "write ";
             size_t k = 6;
@@ -1096,7 +1097,8 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
         if (!sandbox_allows(p, path[0] ? path : ".", verb, listing)) return refuse(p);
         if (r->rax == SYS_RENAME && !sandbox_allows(p, path2, "change", false)) return refuse(p);
     }
-    bool change = r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_DELETE || r->rax == SYS_MKDIR || r->rax == SYS_RENAME;
+    bool change = r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_DELETE || r->rax == SYS_MKDIR || r->rax == SYS_RENAME ||
+                  r->rax == SYS_FILE_WRITE_AT || r->rax == SYS_FILE_TRUNCATE;
     if (change && !may_change(p, path)) return refuse(p);
     if (r->rax == SYS_RENAME) {                    /* both ends of a move */
         if (!may_change(p, path2)) return refuse(p);
@@ -1116,7 +1118,7 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
             return refuse(p);
         }
     }
-    if (r->rax == SYS_FILE_WRITE) {                /* how much it writes */
+    if (r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_WRITE_AT) {   /* how much it writes */
         struct fs_info info;
         fs_get_info(&info);
         if (info.persistent && info.free_bytes < r->rdx + DISK_SPARE) {
@@ -1179,6 +1181,11 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
             return 1;
         }
         case SYS_MKDIR:  return fs_status(fs_mkdir(path));
+        case SYS_FILE_WRITE_AT:                    /* (Ed9 V4) (path, buf, len, offset) */
+            if (r->rdx > (16u << 20) || (r->rdx && !user_range(p, r->rsi, r->rdx))) return BAD;
+            return fs_status(fs_write_at(path, r->r10, (const void *)(uintptr_t)r->rsi, r->rdx));
+        case SYS_FILE_TRUNCATE:                    /* (Ed9 V4) (path, new size) */
+            return fs_status(fs_truncate(path, r->rsi));
         case SYS_RENAME:                           /* (old path, new path) */
             return fs_status(fs_rename(path, path2));
     }
@@ -1373,6 +1380,8 @@ struct user_win_info {
     uint64_t raw, raw_size, image, image_size;
     uint64_t stack_lo, stack_hi;              /* (Ed9 V2) its stack, for the thread block */
     char     args[ARGS_BYTES];                /* (Ed9 V2) the arguments as typed */
+    char     cdrive[FS_PATH_MAX];             /* (Ed9 V4) the folder that is its C: drive */
+    char     cwd[FS_PATH_MAX];                /* (Ed9 V4) the folder it starts in */
 };
 struct user_seal { uint32_t rva, len, prot; };       /* prot: 1 read, 2 write, 4 run */
 
@@ -1383,6 +1392,28 @@ static uint64_t sys_win_info(struct process *p, struct registers *r) {
     u->image = p->pe_lo; u->image_size = p->pe_hi - p->pe_lo;
     u->stack_lo = p->stack_top - USER_STACK_SIZE; u->stack_hi = p->stack_top;
     memcpy(u->args, p->args, ARGS_BYTES);
+    /* (Ed9 V4) Its C: drive is /sandbox/<name>/c, inside the folder that's
+       its own when sandboxed, with the folders Windows programs expect. A
+       strict or internet-only sandbox can't reach anything else, so it
+       starts there; otherwise in the folder it was run from. */
+    char dir[FS_PATH_MAX];
+    sandbox_folder(p->name, dir);
+    size_t n = strlen(dir);
+    if (n + 12 >= FS_PATH_MAX) return BAD;
+    memcpy(dir + n, "/c", 3);
+    make_sandbox_folder(p->name);
+    struct fs_stat st;
+    if (fs_stat(dir, &st) != FS_OK) fs_mkdir(dir);
+    static const char *const inside[] = { "/Windows", "/Temp" };
+    for (int i = 0; i < 2; i++) {
+        char sub[FS_PATH_MAX];
+        memcpy(sub, dir, n + 2);
+        memcpy(sub + n + 2, inside[i], strlen(inside[i]) + 1);
+        if (fs_stat(sub, &st) != FS_OK) fs_mkdir(sub);
+    }
+    memcpy(u->cdrive, dir, n + 3);
+    if (p->sandboxed && (p->level == L_NET || p->level == L_STRICT)) memcpy(u->cwd, dir, n + 3);
+    else fs_cwd(u->cwd, sizeof u->cwd);
     return 0;
 }
 
@@ -1499,6 +1530,7 @@ void syscall_handler(struct registers *r) {
         case SYS_SBRK:   r->rax = sys_sbrk(p, (int64_t)r->rdi); return;
         case SYS_FILE_READ: case SYS_FILE_WRITE: case SYS_FILE_INFO: case SYS_FILE_DELETE:
         case SYS_DIR_LIST: case SYS_MKDIR: case SYS_RENAME:
+        case SYS_FILE_WRITE_AT: case SYS_FILE_TRUNCATE:
             r->rax = sys_files(p, r);
             return;
         case SYS_WIN_OPEN:  r->rax = sys_win_open(p, r); return;

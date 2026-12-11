@@ -72,7 +72,7 @@ static int dll_is(const char *group, const char *dll) {
         return same_nocase(dll, "ucrtbase.dll") || same_nocase(dll, "msvcrt.dll") || starts_nocase(dll, "api-ms-win-crt-");
     return 0;
 }
-static const struct win_module *const modules[] = { &k32_module, &ucrt_module };
+static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &ucrt_module, &crt_io_module };
 
 #define MISSING_MAX 256
 extern const BYTE win_missing_stubs[];
@@ -172,6 +172,8 @@ int main(int argc, char **argv) {
     image = (BYTE *)wi.image;   image_size = wi.image_size;
     win_image = image; win_image_size = image_size;
     wi.args[sizeof wi.args - 1] = '\0';
+    wi.cdrive[sizeof wi.cdrive - 1] = wi.cwd[sizeof wi.cwd - 1] = '\0';
+    win_paths_init(&wi);                           /* (Ed9 V4) C:, the current folder, the environment */
 
     /* Headers (the kernel checked the fixed parts; check again anyway). */
     if (raw_size < 0x40) return fail("the file is damaged");

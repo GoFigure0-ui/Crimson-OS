@@ -9,8 +9,7 @@
 /* ---------- Arguments and environment ---------- */
 static int argc_;
 static char **argv_;
-static char *env_empty[1];
-static char **environ_ = env_empty;
+static char **environ_;            /* (Ed9 V4) path.c's list */
 
 /* Splits the command line the way Windows C programs do: spaces separate
    arguments except inside "quotes"; 2n backslashes before a quote become
@@ -51,14 +50,14 @@ static void split_command_line(void) {
 
 static WINAPI int *p_argc(void) { return &argc_; }
 static WINAPI char ***p_argv(void) { return &argv_; }
-static WINAPI char ***p_environ(void) { return &environ_; }
+static WINAPI char ***p_environ(void) { if (!environ_) environ_ = win_environ(); return &environ_; }
 static WINAPI int configure_narrow_argv(int mode) { (void)mode; split_command_line(); return 0; }
-static WINAPI int initialize_narrow_environment(void) { return 0; }
-static WINAPI char *getenv_(const char *name) { (void)name; return 0; }     /* (no environment yet) */
+static WINAPI int initialize_narrow_environment(void) { environ_ = win_environ(); return 0; }
 /* The older msvcrt way, for programs built against msvcrt.dll. */
 static WINAPI int getmainargs(int *argc, char ***argv, char ***env, int glob, void *info) {
     (void)glob; (void)info;
     split_command_line();
+    environ_ = win_environ();
     *argc = argc_; *argv = argv_; *env = environ_;
     return 0;
 }
@@ -79,7 +78,7 @@ static WINAPI int crt_atexit(vfn f) { if (natexit == ATEXIT_MAX || !f) return -1
 static void run_atexit(void) { while (natexit > 0) { vfn f = atexit_list[--natexit]; f(); } }
 static WINAPI void cexit(void) { run_atexit(); }
 static WINAPI void c_exit(void) { }
-void ucrt_exit(int code) { run_atexit(); exit(code); }
+void ucrt_exit(int code) { run_atexit(); crt_flush_all(); exit(code); }
 static WINAPI __attribute__((noreturn)) void exit_(int code) { ucrt_exit(code); }
 static WINAPI __attribute__((noreturn)) void quick_exit_(int code) { exit(code); }
 static WINAPI __attribute__((noreturn)) void abort_(void) {
@@ -97,7 +96,7 @@ static void *invalid_parameter_handler;
 static WINAPI void *set_invalid_parameter_handler(void *h) { void *old = invalid_parameter_handler; invalid_parameter_handler = h; return old; }
 static WINAPI int configthreadlocale(int mode) { (void)mode; return 2; }      /* _DISABLE_PER_THREAD_LOCALE */
 static WINAPI void *signal_(int sig, void *handler) { (void)sig; (void)handler; return 0; }   /* SIG_DFL */
-static int errno_;
+int errno_;                       /* (Ed9 V4: shared with stdio.c) */
 static WINAPI int *errno_fn(void) { return &errno_; }
 static WINAPI int set_fmode(int m) { fmode = m; return 0; }
 /* Exceptions are explained in V9; for now no handler claims them. */
@@ -259,49 +258,6 @@ static WINAPI int ispunct_(int c) { return isprint_(c) && c != ' ' && !isalnum_(
 static WINAPI int abs_(int v) { return v < 0 ? -v : v; }
 static WINAPI LONG labs_(LONG v) { return v < 0 ? -v : v; }
 
-/* ---------- Standard input and output ----------
-   UCRT's FILE is opaque to programs: they only pass pointers around, so
-   stdin/stdout/stderr are three small objects of Crimson's own. */
-struct crt_file { int which; int error; };
-static struct crt_file iob[3] = { { 0, 0 }, { 1, 0 }, { 2, 0 } };
-static WINAPI struct crt_file *acrt_iob_func(unsigned i) { return i < 3 ? &iob[i] : 0; }
-
-static int is_output(struct crt_file *f) { return f == &iob[1] || f == &iob[2]; }
-static void put_console(void *ctx, const char *s, int n) { (void)ctx; k32_console_out(s, (u64)n); }
-
-static WINAPI int fputs_(const char *s, struct crt_file *f) {
-    if (!is_output(f) || !s) return -1;
-    k32_console_out(s, strlen_(s));
-    return 0;
-}
-static WINAPI int puts_(const char *s) {
-    if (!s) return -1;
-    k32_console_out(s, strlen_(s));
-    k32_console_out("\n", 1);
-    return 0;
-}
-static WINAPI int fputc_(int c, struct crt_file *f) {
-    if (!is_output(f)) return -1;
-    char ch = (char)c;
-    k32_console_out(&ch, 1);
-    return (BYTE)c;
-}
-static WINAPI int putchar_(int c) { return fputc_(c, &iob[1]); }
-static WINAPI size_t fwrite_(const void *p, size_t size, size_t n, struct crt_file *f) {
-    if (!is_output(f) || !size) return 0;
-    k32_console_out(p, size * n);
-    return n;
-}
-static WINAPI int fflush_(struct crt_file *f) { (void)f; return 0; }
-static WINAPI int setvbuf_(struct crt_file *f, char *buf, int mode, size_t size) { (void)f; (void)buf; (void)mode; (void)size; return 0; }
-
-/* (options, FILE, format, locale, arguments): printf and fprintf. */
-static WINAPI int stdio_common_vfprintf(u64 options, struct crt_file *f, const char *fmt, void *locale, char *ap) {
-    (void)options; (void)locale;
-    if (!is_output(f)) return -1;
-    return win_format(put_console, 0, fmt, ap);
-}
-
 /* sprintf and snprintf: into a buffer of `room` characters. */
 struct buffer { char *buf; u64 room, used; };
 static void put_buffer(void *ctx, const char *s, int n) {
@@ -332,7 +288,6 @@ static WINAPI int stdio_common_vsprintf(u64 options, char *buf, size_t room, con
 
 static const struct win_export ucrt_list[] = {
     { "crt", "__C_specific_handler",            (void *)c_specific_handler },
-    { "crt", "__acrt_iob_func",                 (void *)acrt_iob_func },
     { "crt", "__getmainargs",                   (void *)getmainargs },
     { "crt", "__p___argc",                      (void *)p_argc },
     { "crt", "__p___argv",                      (void *)p_argv },
@@ -341,7 +296,6 @@ static const struct win_export ucrt_list[] = {
     { "crt", "__p__fmode",                      (void *)p_fmode },
     { "crt", "__set_app_type",                  (void *)set_app_type },
     { "crt", "__setusermatherr",                (void *)setusermatherr },
-    { "crt", "__stdio_common_vfprintf",         (void *)stdio_common_vfprintf },
     { "crt", "__stdio_common_vsprintf",         (void *)stdio_common_vsprintf },
     { "crt", "_c_exit",                         (void *)c_exit },
     { "crt", "_cexit",                          (void *)cexit },
@@ -365,12 +319,7 @@ static const struct win_export ucrt_list[] = {
     { "crt", "atoll",                           (void *)atoll_ },
     { "crt", "calloc",                          (void *)calloc_ },
     { "crt", "exit",                            (void *)exit_ },
-    { "crt", "fflush",                          (void *)fflush_ },
-    { "crt", "fputc",                           (void *)fputc_ },
-    { "crt", "fputs",                           (void *)fputs_ },
     { "crt", "free",                            (void *)free_ },
-    { "crt", "fwrite",                          (void *)fwrite_ },
-    { "crt", "getenv",                          (void *)getenv_ },
     { "crt", "isalnum",                         (void *)isalnum_ },
     { "crt", "isalpha",                         (void *)isalpha_ },
     { "crt", "isdigit",                         (void *)isdigit_ },
@@ -387,11 +336,8 @@ static const struct win_export ucrt_list[] = {
     { "crt", "memcpy",                          (void *)memcpy_ },
     { "crt", "memmove",                         (void *)memmove_ },
     { "crt", "memset",                          (void *)memset_ },
-    { "crt", "putchar",                         (void *)putchar_ },
-    { "crt", "puts",                            (void *)puts_ },
     { "crt", "quick_exit",                      (void *)quick_exit_ },
     { "crt", "realloc",                         (void *)realloc_ },
-    { "crt", "setvbuf",                         (void *)setvbuf_ },
     { "crt", "signal",                          (void *)signal_ },
     { "crt", "strcat",                          (void *)strcat_ },
     { "crt", "strchr",                          (void *)strchr_ },

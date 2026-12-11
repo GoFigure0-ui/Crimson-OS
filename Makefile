@@ -116,7 +116,8 @@ $(JS_APPS:%=apps/build/%): APP_LIBS = $(WEB_SRC) apps/web/js.c apps/build/libjs.
 # tools in PE mode (ld -m i386pep), linked against a stand-in kernel32.dll
 # that only tells the linker the names; on the CD they have no extension,
 # like every program.
-WINRUN_SRC = apps/winrun/main.c apps/winrun/kernel32.c apps/winrun/ucrt.c apps/winrun/printf.c apps/winrun/missing.s
+WINRUN_SRC = apps/winrun/main.c apps/winrun/kernel32.c apps/winrun/ucrt.c apps/winrun/printf.c apps/winrun/missing.s \
+             apps/winrun/path.c apps/winrun/file.c apps/winrun/stdio.c
 apps/build/winrun: $(WINRUN_SRC) apps/winrun/win.h apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
 	mkdir -p $(dir $@)
 	$(CC) $(APP_CFLAGS) -Iapps -Iapps/winrun -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
@@ -138,7 +139,7 @@ $(WIN_TEST_BINS): apps/build/%: tests/win/%.c apps/build/win/kernel32.dll
 # MinGW-w64 compiler (Homebrew: mingw-w64), with its own C runtime start-up.
 # Without that compiler they are left off the CD (with a note).
 MINGW_CC    := $(shell command -v x86_64-w64-mingw32-gcc 2>/dev/null)
-MINGW_TESTS  = hellowin wintls
+MINGW_TESTS  = hellowin wintls wcwin linewin filewin boxwin
 ifneq ($(MINGW_CC),)
 MINGW_TEST_BINS = $(MINGW_TESTS:%=apps/build/%)
 else
