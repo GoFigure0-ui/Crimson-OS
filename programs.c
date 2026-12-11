@@ -74,6 +74,7 @@ static void clean(char *out, const char *in, size_t max) {
    separated by tabs. */
 static int unhex(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; }
 
+static bool save_list(void);
 static void load_list(void) {
     if (loaded) return;
     loaded = true;
@@ -85,6 +86,8 @@ static void load_list(void) {
     size_t got = 0;
     if (fs_read(LIST, 0, b, (size_t)size, &got) != FS_OK) { kfree(b); return; }
     b[got] = 0;
+    /* (Ed9 V3.2) Is this the list Crimson OS itself wrote? */
+    bool signed_ok = security_trust_ok(LIST, b, got);
     for (char *line = b; *line && count < MAX_INSTALLED; ) {
         char *end = line;
         while (*end && *end != '\n') end++;
@@ -111,6 +114,38 @@ static void load_list(void) {
         line = *end ? end + 1 : end;
     }
     kfree(b);
+    if (!signed_ok && count) {
+        /* Changed from outside (or a new machine key): nothing in it gets
+           more trust than a sandbox. Signed programs are checked by their
+           own signature each start anyway. */
+        int lowered = 0;
+        for (int i = 0; i < count; i++) if (list[i].trust == TRUST_FULL) { list[i].trust = TRUST_MILD; lowered++; }
+        if (security_key_new()) {
+            if (lowered) {
+                kprint("Crimson OS now signs its list of installed programs. ");
+                kprint_dec((uint32_t)lowered);
+                kprint(lowered == 1 ? " program you trusted fully is" : " programs you trusted fully are");
+                kprint(" in the mild sandbox until you say 'trust <name> full' again.\n");
+            }
+            security_log("crimson", "the installed programs list was signed for the first time", true);
+        } else {
+            uint8_t c = console_get_color();
+            console_set_color(0x0C);
+            kprint("WARNING: the list of installed programs was changed outside Crimson OS. ");
+            kprint("Nothing in it is trusted beyond a sandbox; check 'installed'.\n");
+            console_set_color(c);
+            security_alert("crimson", "the installed programs list was changed outside Crimson OS (trust lowered)");
+        }
+        save_list();                             /* signed again, as it now is */
+    }
+}
+
+/* (Ed9 V3.2) At start: check the list now, so a warning is seen. */
+void programs_boot_check(void) {
+    mutex_lock(&lock);
+    loaded = false;
+    load_list();
+    mutex_unlock(&lock);
 }
 
 static bool save_list(void) {
@@ -129,6 +164,7 @@ static bool save_list(void) {
     if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
     if (fs_stat(DIR, &st) != FS_OK) fs_mkdir(DIR);
     bool ok = fs_write(LIST, b, t.n) == FS_OK;
+    if (ok) security_trust_sign(LIST, b, t.n);           /* (Ed9 V3.2) */
     kfree(b);
     fs_sync();
     return ok;

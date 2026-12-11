@@ -68,6 +68,7 @@ void cmd_disk_read(const char *args) {
         kprint("usage: readsec <sector> [1|2]   (1 = first half, 2 = second half)\n");
         return;
     }
+    if (lba == 10) { kprint("Sector 10 holds Crimson OS's machine key: it can't be read.\n"); return; }   /* (Ed9 V3.2) */
     const struct ata_drive *d = require_disk();
     if (!d) return;
 
@@ -98,6 +99,7 @@ void cmd_disk_write(const char *args) {
         kprint("usage: writesec <sector> <text>   (overwrites the whole sector)\n");
         return;
     }
+    if (lba == 10) { kprint("Sector 10 holds Crimson OS's machine key: it can't be changed.\n"); return; }   /* (Ed9 V3.2) */
     const struct ata_drive *d = require_disk();
     if (!d) return;
 

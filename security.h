@@ -51,6 +51,15 @@ void security_shell_changed(const char *path);
 void security_startup_approve(void);
 bool security_startup_approved(void);
 
+/* ---------- Ed9 V3.2: signed trust files ----------
+   A per-machine key (in a disk sector no file command reaches) signs
+   Crimson OS's own trust files; `path`.mac holds the signature. */
+void security_trust_sign(const char *path, const void *data, size_t len);
+bool security_trust_ok(const char *path, const void *data, size_t len);
+bool security_key_new(void);          /* made this start: it vouches for nothing older */
+void security_boot_check(void);       /* checks the "Always allow" answers */
+void security_key_settle(void);       /* after the start-up checks */
+
 /* Asks the user whether program `name` may do `what` (one line, shown in
    the question). True = allowed. `perm` is the PERM_ bit; if the user
    picked "Always allow" before, it's allowed without asking. */

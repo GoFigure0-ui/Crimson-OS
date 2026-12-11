@@ -525,3 +525,26 @@ Two of the report's findings didn't hold:
 **Tests:** `attack rename`, `attack startup`, `attack sneaky` and `attack ask` try these ways in and should be refused, or, for `attack ask`, show a question with only "Allow once" and "Deny".
 
 **Not yet:** the programs list itself isn't signed with a key only the kernel holds. Programs and the shell can no longer write it, but a disk changed on another computer could. That's planned for later. Safe mode (hold S at start) skips the startup script and unsigned programs, so it's the way to look at and clean up a system you're unsure about.
+
+## Signed trust files (Edition 9 V3.2)
+
+Crimson OS's own trust files are now signed:
+- the list of installed programs (`/system/programs/list`);
+- the "Always allow" answers (`/system/permissions`);
+- the approved startup script (`/system/startup.approved`).
+
+Each has a signature next to it (`<file>.mac`, HMAC-SHA256), made with a key only this machine has. Programs and the shell already couldn't write these files (V3.1). The signature catches changes made from outside: the disk edited on another computer, or by an older Crimson OS.
+
+**The machine key.**
+- **Making it.** It's made at the first start (from the CPU's random generator) and kept in disk sector 10, before the file system starts.
+- **Hiding it.** No file command or program can reach that sector, and `seccheck` and `secwrite` refuse it.
+- **What it can't do.** A PC like this has no secure chip, so someone who reads the raw disk on another computer could still find the key. It stops tools that change the files, but not a determined attacker with the whole disk.
+
+**When a file doesn't match its signature,** nothing in it adds trust:
+- unsigned programs listed as fully trusted go to the mild sandbox (signed ones are checked by their own signature every start anyway);
+- every "Always allow" answer is forgotten;
+- the startup script is shown at the next start before it runs.
+
+Crimson OS shows a warning at start and logs an ALERT. The files are then signed again, as they now are.
+
+**A new key vouches for nothing older.** Wiping the key gains nothing: the start that makes a new one treats every trust file as unsigned. On your first start with V3.2, programs you'd fully trusted move to the mild sandbox, "Always allow" answers are forgotten, and the startup script is shown once. Say `trust <name> full` again for programs you trust.

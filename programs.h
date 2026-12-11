@@ -57,6 +57,7 @@ const char *programs_trust_name(int trust);
 struct loaded_program { uint32_t pages, npages; const uint8_t *elf; uint32_t elf_size; int trust; };
 const char *programs_load(const char *name, struct loaded_program *out);   /* NULL = ready, else why not */
 void programs_release(struct loaded_program *l);
+void programs_boot_check(void);   /* (Ed9 V3.2) at start: is the list the one Crimson OS signed? */
 
 /* Shell commands */
 void cmd_install(const char *args);

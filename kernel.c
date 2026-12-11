@@ -22,6 +22,7 @@
 #include "wm.h"
 #include "hardening.h"
 #include "security.h"
+#include "programs.h"
 #include "monitor.h"
 #include "net.h"
 #include "keyboard.h"
@@ -81,6 +82,11 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
         struct fs_stat st;
         if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
         if (fs_stat("/scripts", &st) != FS_OK) fs_mkdir("/scripts");
+        /* (Ed9 V3.2) Crimson OS's trust files, checked against their
+           signatures before anything can use them. */
+        programs_boot_check();
+        security_boot_check();
+        security_key_settle();
         if (fs_has_changes()) fs_sync();
     }
 

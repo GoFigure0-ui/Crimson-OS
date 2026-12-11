@@ -13,6 +13,8 @@
 #include "rtc.h"
 #include "heap.h"
 #include "signing.h"
+#include "blockdev.h"
+#include "hardening.h"
 
 #define NAME_LEN 32
 
@@ -126,6 +128,112 @@ bool security_shell_typed(const char *command) {
     return false;
 }
 
+/* ---------- The machine key (Ed9 V3.2) ----------
+   Crimson OS's own trust files (the installed programs list, the
+   "Always allow" answers, the approved startup script) each carry a
+   signature (HMAC-SHA256) made with a key only this machine has. Programs
+   and the shell can't write those files anyway; the signature catches
+   changes made from outside: the disk edited on another computer, or by
+   an older Crimson OS.
+
+   The key lives in sector 10 of the disk, before the file system starts
+   (sector 2048): no file command or program can reach it, and
+   readsec/writesec refuse it. A PC like this has no secure chip, so
+   someone reading the raw disk elsewhere could still find it; that's the
+   limit of what this can do.
+
+   A key that's new this start (the first start with V3.2, or one wiped)
+   trusts nothing that was there before, so wiping it gains nothing. */
+#define KEY_SECTOR 10
+#define KEY_MAGIC  "CRIMKEY1"
+static uint8_t machine_key[32];
+static bool key_loaded, key_new;
+
+static bool load_key(void) {
+    if (key_loaded) return true;
+    uint8_t sec[512];
+    if (bdev_is_open() && bdev_read(KEY_SECTOR, 1, sec)) {
+        uint8_t check[32];
+        sha256(sec + 8, 32, check);
+        if (!memcmp(sec, KEY_MAGIC, 8) && !memcmp(sec + 40, check, 32)) {
+            memcpy(machine_key, sec + 8, 32);
+            key_loaded = true;
+            return true;
+        }
+    }
+    /* A new one: from the CPU's random generator if it has one, else as
+       unpredictable as Crimson OS can make it. */
+    if (!random_strong(machine_key, sizeof machine_key))
+        for (int i = 0; i < 4; i++) {
+            uint64_t r = random64() ^ ((uint64_t)timer_ticks() << 32);
+            memcpy(machine_key + 8 * i, &r, 8);
+        }
+    memset(sec, 0, sizeof sec);
+    memcpy(sec, KEY_MAGIC, 8);
+    memcpy(sec + 8, machine_key, 32);
+    sha256(sec + 8, 32, sec + 40);
+    if (bdev_is_open()) { bdev_write(KEY_SECTOR, 1, sec); bdev_flush(); }
+    memset(sec, 0, sizeof sec);
+    key_loaded = true;
+    key_new = true;
+    if (bdev_persistent()) security_log("crimson", "a new machine key was made (trusted files are checked from now on)", true);
+    return true;
+}
+
+bool security_key_new(void) { load_key(); return key_new; }
+
+/* At start, once the trusted files have been checked (and anything a new
+   key can't vouch for has been reset and signed again): from now on the
+   key is just the key. */
+void security_key_settle(void) { load_key(); key_new = false; }
+
+/* HMAC-SHA256(key, label 0 data). */
+static void trust_mac(const char *label, const void *data, size_t len, uint8_t out[32]) {
+    load_key();
+    size_t ll = strlen(label) + 1;
+    uint8_t pad[64];
+    uint8_t *inner = kmalloc(64 + ll + len);
+    if (!inner) { memset(out, 0, 32); return; }
+    for (int i = 0; i < 64; i++) pad[i] = (uint8_t)((i < 32 ? machine_key[i] : 0) ^ 0x36);
+    memcpy(inner, pad, 64);
+    memcpy(inner + 64, label, ll);
+    if (len) memcpy(inner + 64 + ll, data, len);
+    uint8_t ih[32];
+    sha256(inner, 64 + ll + len, ih);
+    kfree(inner);
+    uint8_t outer[96];
+    for (int i = 0; i < 64; i++) outer[i] = (uint8_t)((i < 32 ? machine_key[i] : 0) ^ 0x5c);
+    memcpy(outer + 64, ih, 32);
+    sha256(outer, 96, out);
+}
+
+static void mac_path(const char *path, char *out) {
+    size_t n = strlen(path);
+    memcpy(out, path, n);
+    memcpy(out + n, ".mac", 5);
+}
+
+void security_trust_sign(const char *path, const void *data, size_t len) {
+    uint8_t mac[32];
+    char mp[FS_PATH_MAX];
+    trust_mac(path, data, len, mac);
+    mac_path(path, mp);
+    fs_write(mp, mac, 32);
+}
+
+bool security_trust_ok(const char *path, const void *data, size_t len) {
+    uint8_t mac[32], want[32];
+    char mp[FS_PATH_MAX];
+    size_t got = 0;
+    if (key_new || !load_key() || key_new) return false;      /* a new key vouches for nothing old */
+    mac_path(path, mp);
+    if (fs_read(mp, 0, want, 32, &got) != FS_OK || got != 32) return false;
+    trust_mac(path, data, len, mac);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) diff |= (uint8_t)(mac[i] ^ want[i]);
+    return diff == 0;
+}
+
 /* ---------- The startup script's fingerprint (Ed9 V3.1) ----------
    /system/startup.approved holds the SHA-256 of the startup script you
    last approved (or changed yourself, typing). Anything else that
@@ -150,6 +258,7 @@ void security_startup_approve(void) {
     struct fs_stat st;
     if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
     fs_write(STARTUP_APPROVED, sha, 32);
+    security_trust_sign(STARTUP_APPROVED, sha, 32);          /* (Ed9 V3.2) */
     if (fs_has_changes()) fs_sync();
 }
 
@@ -158,6 +267,7 @@ bool security_startup_approved(void) {
     size_t got = 0;
     if (!startup_sha(sha)) return false;
     if (fs_read(STARTUP_APPROVED, 0, want, 32, &got) != FS_OK || got != 32) return false;
+    if (!security_trust_ok(STARTUP_APPROVED, want, 32)) return false;   /* (Ed9 V3.2) not changed from outside */
     return memcmp(sha, want, 32) == 0;
 }
 
@@ -283,6 +393,7 @@ static int nremembered;
 static bool loaded;
 static struct mutex perm_lock = MUTEX_INIT;
 
+static void save_remembered(void);
 static void load_remembered(void) {
     if (loaded) return;
     loaded = true;
@@ -290,6 +401,15 @@ static void load_remembered(void) {
     size_t got = 0;
     if (fs_read(PERM_FILE, 0, text, sizeof text - 1, &got) != FS_OK) return;
     text[got] = '\0';
+    /* (Ed9 V3.2) Only answers Crimson OS itself wrote down count. */
+    if (got && !security_trust_ok(PERM_FILE, text, got)) {
+        if (!key_new) {
+            security_alert("crimson", "the 'Always allow' answers were changed outside Crimson OS: all forgotten");
+            kprint("Crimson OS: the 'Always allow' answers were changed outside Crimson OS, so they're all forgotten.\n");
+        }
+        save_remembered();                     /* (empty, and signed) */
+        return;
+    }
     for (char *p = text; *p && nremembered < MAX_REMEMBERED; ) {
         char *s = p;
         while (*p && *p != ' ' && *p != '\n') p++;
@@ -322,6 +442,7 @@ static void save_remembered(void) {
     struct fs_stat st;
     if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
     fs_write(PERM_FILE, text, n);
+    security_trust_sign(PERM_FILE, text, n);                 /* (Ed9 V3.2) */
     if (fs_has_changes()) fs_sync();
 }
 
@@ -468,4 +589,11 @@ void cmd_permissions(const char *args) {
     if (safe_mode) kprint("(Safe mode: these aren't used right now; Crimson OS asks every time.)\n");
     if (!shown) kprint("No program has \"Always allow\" for anything. (Crimson OS asks first.)\n");
     else kprint("'permissions forget <program>' (or 'all') takes that back.\n");
+}
+
+/* (Ed9 V3.2) At start: are the "Always allow" answers the ones Crimson OS signed? */
+void security_boot_check(void) {
+    mutex_lock(&perm_lock);
+    load_remembered();
+    mutex_unlock(&perm_lock);
 }
