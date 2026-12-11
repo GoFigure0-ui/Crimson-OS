@@ -30,6 +30,7 @@ struct dom_node {
     void *js;                             /* JavaScript's handle on it */
     int mmin, mmax; unsigned mgen;        /* (layout.c: its measured widths, and for which layout) */
     unsigned flags;
+    int static_item;                      /* (layout.c, Ed9 V3.3) an absolute box's place in the flow: an item number + 1 */
 };
 
 struct dom_node *dom_parse(const char *html, long len);   /* the document, or 0 if out of memory */

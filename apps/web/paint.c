@@ -7,6 +7,8 @@
 #include "image.h"
 #include "layout.h"
 #include "paint.h"
+#include "svg.h"
+#include "image.h"
 
 static struct paint_target *T;
 static const struct paint_view *V;
@@ -200,12 +202,16 @@ static void control(const struct layout_item *it, int x, int y) {
 void paint_page(struct paint_target *t, const struct layout *L, const struct paint_view *v) {
     T = t; V = v;
     fill(v->x, v->y, v->w, v->h, L->background);
-    int top = v->scroll, bottom = v->scroll + v->h;
     int m = 0;
+    /* (Ed9 V3.3) Two passes: the page, then what's fixed to the window on top. */
+    for (int pass = 0; pass < 2; pass++)
     for (int i = 0; i < L->n; i++) {
         const struct layout_item *it = &L->items[i];
-        if (it->y > bottom || it->y + it->h < top) { while (m < v->nmarks && v->marks[m].item < i) m++; continue; }
-        int x = v->x + it->x, y = v->y + it->y - v->scroll;
+        int fixed = (it->flags & LF_FIXED) != 0;
+        if (fixed != pass) continue;
+        int sc = fixed ? 0 : v->scroll;
+        if (it->y > sc + v->h || it->y + it->h < sc) { while (m < v->nmarks && v->marks[m].item < i) m++; continue; }
+        int x = v->x + it->x, y = v->y + it->y - sc;
         switch (it->kind) {
         case LI_RECT: fill(x, y, it->w, it->h, it->color); break;
         case LI_TEXT: case LI_MARKER: {
@@ -225,6 +231,15 @@ void paint_page(struct paint_target *t, const struct layout *L, const struct pai
         }
         case LI_IMAGE: {
             struct dom_node *n = it->node;
+            if (!strcmp(n->tag, "svg") && it->w > 0 && it->h > 0 &&
+                (!n->image || n->image->width != it->w || n->image->height != it->h) && n->image_state != 3) {
+                /* (Ed9 V3.3) An <svg> in the page: drawn at its size here (once; again if that changes). */
+                struct dom_node *root = n;
+                while (root->parent) root = root->parent;
+                if (n->image) { image_free(n->image); n->image = 0; }
+                n->image = svg_render(n, root, it->w, it->h, n->style ? n->style->color : 0);
+                n->image_state = n->image ? 2 : 3;
+            }
             if (n->image) picture(n->image, x, y, it->w, it->h, n->style ? n->style->object_fit : 0);
             else {
                 fill(x, y, it->w, it->h, v->dark ? 0x1A1A1A : 0xEEEEEE);

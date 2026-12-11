@@ -36,6 +36,8 @@
 #include "css.h"
 #include "layout.h"
 #include "paint.h"
+#include "svg.h"
+#include <ctype.h>
 #include "image.h"
 #include "cookies.h"
 #include "js.h"
@@ -310,9 +312,28 @@ static void free_page(struct tab *t) {
     t->laid_w = 0;
 }
 
+/* (Ed9 V3.3) For working on the page engine: about:set?layoutlog=1 writes
+   the first screen's big pieces to about:console after each layout. */
+static int layoutlog;
+static void js_console(int level, const char *text);
+
 static void relayout(struct tab *t) {
     if (!t->dom) return;
+    layout_set_view_height(view_h());               /* (Ed9 V3.3) for position: fixed */
     layout_page(&t->lay, t->dom, view_w(), set.dark, zoom());
+    if (layoutlog && t == T) {
+        int shown = 0;
+        for (int i = 0; i < t->lay.n && shown < 20; i++) {
+            struct layout_item *it = &t->lay.items[i];
+            if (it->y > 700 || (it->kind == LI_TEXT && it->w < 200) || (long)it->w * it->h < 30000) continue;
+            char line[200];
+            const char *cl = dom_attr(it->node, "class");
+            snprintf(line, sizeof line, "#%d kind %d at %d,%d %dx%d %s.%.60s%s", i, it->kind, it->x, it->y, it->w, it->h,
+                     it->node->tag, cl ? cl : "", (it->flags & LF_FIXED) ? " FIXED" : "");
+            js_console(0, line);
+            shown++;
+        }
+    }
     t->laid_w = view_w();
     if (t == T) keep_in_range();
 }
@@ -1311,7 +1332,7 @@ static int load_one_picture(void) {
     struct dom_node *want = 0;
     for (int i = 0; i < T->lay.n; i++) {
         struct layout_item *it = &T->lay.items[i];
-        if (it->kind != LI_IMAGE || it->node->image_state) continue;
+        if (it->kind != LI_IMAGE || it->node->image_state || !strcmp(it->node->tag, "svg")) continue;   /* (<svg>: drawn by paint) */
         if (it->y + it->h < top || it->y > bottom) continue;
         want = it->node;
         break;
@@ -1327,7 +1348,29 @@ static int load_one_picture(void) {
         if (comma && strstr(src, ";base64")) {
             long room = (long)strlen(comma) * 3 / 4 + 4;
             unsigned char *d = malloc(room);
-            if (d) { int n = unbase64(comma + 1, d, room); im = image_decode(d, n, why, sizeof why); free(d); }
+            if (d) {
+                int n = unbase64(comma + 1, d, room);
+                im = image_decode(d, n, why, sizeof why);
+                if (!im && svg_is_svg((const char *)d, n)) im = svg_decode((const char *)d, n, 1024);   /* (Ed9 V3.3) */
+                free(d);
+            }
+        } else if (comma && strstr(src, "svg")) {
+            /* (Ed9 V3.3) data:image/svg+xml,<svg ...> with %-escapes */
+            long len = (long)strlen(comma + 1);
+            char *d = malloc(len + 1);
+            if (d) {
+                long k = 0;
+                for (const char *c = comma + 1; *c; c++) {
+                    if (*c == '%' && isxdigit((unsigned char)c[1]) && isxdigit((unsigned char)c[2])) {
+                        char hx[3] = { c[1], c[2], 0 };
+                        d[k++] = (char)strtol(hx, 0, 16);
+                        c += 2;
+                    } else d[k++] = *c;
+                }
+                d[k] = 0;
+                im = svg_decode(d, k, 1024);
+                free(d);
+            }
         }
     } else {
         if (!web_resolve(T->base[0] ? T->base : T->url, src, url, sizeof url) || !is_web(url)) return 1;
@@ -1339,6 +1382,7 @@ static int load_one_picture(void) {
         if (r && res.stopped) { want->image_state = 0; return 1; }   /* you did something: try again later */
         long t1 = uptime_ms();
         if (!r) im = image_decode((const unsigned char *)res.body, res.body_len, why, sizeof why);
+        if (!r && !im && svg_is_svg(res.body, res.body_len)) im = svg_decode(res.body, res.body_len, 1024);   /* (Ed9 V3.3) */
         T->pic_ms = t1 - t0; T->pic_kb = res.body_len / 1024;
         (void)t1;
     }
@@ -1409,6 +1453,7 @@ static void about(const char *want) {
             else if (starts_ci(q, "pictures=")) set.pictures = atoi(v) != 0;
             else if (starts_ci(q, "cookies=")) { set.cookies = atoi(v) != 0; cookies_enabled = set.cookies; }
             else if (starts_ci(q, "scripts=")) set.scripts = atoi(v) != 0;
+            else if (starts_ci(q, "layoutlog=")) layoutlog = atoi(v) != 0;
             else if (starts_ci(q, "sleep=")) { set.sleep_min = atoi(v); if (set.sleep_min < 0) set.sleep_min = 0; }
             else if (starts_ci(q, "history=")) set.history = atoi(v) != 0;
             else if (starts_ci(q, "home=start")) snprintf(set.home, sizeof set.home, "about:start");
@@ -1747,7 +1792,8 @@ static struct dom_node *node_at(int x, int y) {
     long py = y - TOP_Y + T->scroll;
     for (int i = T->lay.n - 1; i >= 0; i--) {
         struct layout_item *it = &T->lay.items[i];
-        if (x >= it->x && x < it->x + it->w && py >= it->y && py < it->y + it->h) return it->node;
+        long iy = (it->flags & LF_FIXED) ? py - T->scroll : py;    /* (Ed9 V3.3) fixed: where it's drawn */
+        if (x >= it->x && x < it->x + it->w && iy >= it->y && iy < it->y + it->h) return it->node;
     }
     return T->dom ? dom_find(T->dom, "body") : 0;
 }
@@ -1759,7 +1805,8 @@ static struct dom_node *thing_at(int x, int y) {
     for (int i = T->lay.n - 1; i >= 0; i--) {
         struct layout_item *it = &T->lay.items[i];
         if (it->kind == LI_RECT || it->kind == LI_MARKER) continue;
-        if (x < it->x || x >= it->x + it->w || py < it->y || py >= it->y + it->h) continue;
+        long iy = (it->flags & LF_FIXED) ? py - T->scroll : py;    /* (Ed9 V3.3) */
+        if (x < it->x || x >= it->x + it->w || iy < it->y || iy >= it->y + it->h) continue;
         if (it->kind == LI_CONTROL) return it->node;
         struct dom_node *a = dom_ancestor(it->node, "a");
         if (a && dom_attr(a, "href")) return a;

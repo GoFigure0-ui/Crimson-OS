@@ -8,8 +8,10 @@
    pt, vw and vh; custom properties and var(); @media by screen width.
    Floats and clear, and simple grids (grid-template-columns with px, %, fr,
    auto, minmax() and repeat(), gaps, grid-column: span N) are understood.
-   The rest (animations, grid areas, absolute positions...) is skipped, and
-   the page still reads top to bottom. */
+   (Ed9 V3.3) position absolute and fixed (with top/right/bottom/left and
+   inset), flex-grow and the flex shorthand, white-space: nowrap.
+   The rest (animations, grid areas, transforms...) is skipped, and the
+   page still reads top to bottom. */
 #ifndef CSS_H
 #define CSS_H
 
@@ -47,7 +49,15 @@ struct css_style {
     struct css_len grid_cols[CSS_GRID_MAX];        /* unit 'p' px, '%', 'f' fr (v = fr x 100), 'a' auto */
     unsigned short aspect;                         /* aspect-ratio: width/height x 1000 (0 = none) */
     unsigned char object_fit;                      /* pictures: 0 fill (stretch), 1 cover (crop), 2 contain (fit inside) */
+    /* (Ed9 V3.3) Positions: absolute ones sit against their nearest
+       positioned ancestor, fixed ones against the window. */
+    unsigned char pos;                             /* POS_STATIC, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED, POS_STICKY */
+    struct css_len off[4];                         /* top, right, bottom, left (unit 0 = auto) */
+    unsigned char grow;                            /* flex-grow (0 = don't grow) */
+    unsigned char nowrap;                          /* white-space: nowrap */
+    unsigned char collapsed;                       /* max-height: 0 (a folded-away menu or sheet: not shown) */
 };
+enum { POS_STATIC, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED, POS_STICKY };
 
 struct css_sheet;
 struct css_sheet *css_new(void);

@@ -548,3 +548,44 @@ Each has a signature next to it (`<file>.mac`, HMAC-SHA256), made with a key onl
 Crimson OS shows a warning at start and logs an ALERT. The files are then signed again, as they now are.
 
 **A new key vouches for nothing older.** Wiping the key gains nothing: the start that makes a new one treats every trust file as unsigned. On your first start with V3.2, programs you'd fully trusted move to the mild sandbox, "Always allow" answers are forgotten, and the startup script is shown once. Say `trust <name> full` again for programs you trust.
+
+## The browser: positions, flex and SVG (Edition 9 V3.3)
+
+**Absolute and fixed positions.**
+- **Leaving the flow.** Boxes with `position: absolute` or `fixed` are taken out of the page's flow. An absolute box is placed against its nearest positioned ancestor, using `top`, `right`, `bottom`, `left` and `inset`. Google's "Email or phone" label now sits on its box, and badges sit on their corners.
+- **Fixed boxes stay put.** A fixed box is placed against the window and stays there while the page scrolls, drawn over the rest. Clicks on it work where it's drawn.
+- **No offsets given.** An absolute box with no `top` or `left` stays where it would have been in the flow.
+- **No positioned container at all.** On real pages that almost always means one Crimson didn't recognise, so the box also stays where it would have been, or is left out if nobody knows where that is, rather than covering the page.
+- **Exceptions:**
+  - Absolute pictures stay in the flow, as before: news sites pin their photos inside boxes of a set shape, which `aspect-ratio` and `object-fit` already handle.
+  - `<html>` and `<body>` are never taken out of the flow. Sites fix `<body>` in place while a cookie banner is open, which froze the page here.
+
+**Flex.**
+- **`flex: 1` and `flex-grow`** share out the spare width.
+- **Text inside a flex box** is measured as text. Before, it was squeezed to nothing and wrapped one letter per line, as in itch.io's filters and menus.
+- **`white-space: nowrap`** keeps a line on one line.
+
+**SVG pictures** (`apps/web/svg.c`, Crimson's own).
+- **Inline `<svg>`** in a page is drawn like a picture at its laid-out size: icons, logos, QR codes.
+- **SVG picture files** (`.svg`, and `data:image/svg+xml`, plain or base64) are drawn too.
+- **What it draws:**
+  - paths with every command, including curves and arcs;
+  - rectangles (rounded too), circles, ellipses, lines, polylines and polygons;
+  - groups with transforms;
+  - `viewBox`;
+  - `<use>` of symbols;
+  - fill, stroke, opacity, `fill-rule` and `currentColor`.
+- **Edges** are smoothed: four samples per pixel row, with exact coverage.
+- **Not yet:** gradients (their first colour stands in), text, masks and filters.
+
+**Also:**
+- `<dialog>` boxes show only when opened. CNN's "Download the CNN app" boxes were showing empty.
+- `visibility: hidden` now hides a box's background and border too, not just its text.
+- A `max-height: 0` box (a folded-away menu or sheet) isn't shown.
+
+**For working on the page engine:** `about:set?layoutlog=1` writes the first screen's big pieces (where, how big, which element) to `about:console` after each layout.
+
+**Not yet:**
+- CNN's front page still starts with a large empty space, though smaller than before.
+- Background pictures, gradients, transforms and animations.
+- On Google's sign-in page, the language menu and the Help/Privacy/Terms links aren't shown: they're placed in a way Crimson can't follow yet, so they're left out rather than drawn over the page.

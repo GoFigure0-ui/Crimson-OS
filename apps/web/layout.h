@@ -13,6 +13,11 @@ struct web_image;
 
 enum { LI_RECT, LI_TEXT, LI_IMAGE, LI_CONTROL, LI_MARKER };
 enum { LF_BOLD = 1, LF_ITALIC = 2, LF_UNDERLINE = 4, LF_STRIKE = 8 };
+#define LF_FIXED 0x80                 /* (Ed9 V3.3) position: fixed: stays put when the page scrolls */
+
+/* (Ed9 V3.3) How tall the window onto the page is (for position: fixed
+   and bottom: of the first screen). */
+void layout_set_view_height(int h);
 
 struct layout_item {
     unsigned char kind, flags, scale;

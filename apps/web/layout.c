@@ -22,6 +22,8 @@
 #include "css.h"
 #include "image.h"
 #include "layout.h"
+#include "svg.h"
+static int is_picture(struct dom_node *n);
 
 struct layout_block { struct layout_block *next; int used, size; unsigned char data[]; };
 
@@ -106,7 +108,7 @@ static int block_level(int d) { return d == D_BLOCK || d == D_LIST_ITEM || d == 
 #define F_BLOCKISH 1
 static void mark_blockish(struct dom_node *root) {
     /* children before parents: walk the tree in order, then fix up parents going back up */
-    for (struct dom_node *n = root; n; n = dom_next(n, root)) n->flags &= ~F_BLOCKISH;
+    for (struct dom_node *n = root; n; n = dom_next(n, root)) { n->flags &= ~F_BLOCKISH; n->static_item = 0; }
     for (struct dom_node *n = root; n; n = dom_next(n, root)) {
         const struct css_style *st = style(n);
         if (!st || st->display == D_NONE) continue;
@@ -120,10 +122,22 @@ static int is_block(struct dom_node *n) {
     const struct css_style *st = style(n);
     if (!st) return 0;
     if (st->display == D_NONE) return 0;
-    if (is_control(n) || !strcmp(n->tag, "img")) return 0;
+    if (is_control(n) || is_picture(n)) return 0;
     return block_level(st->display) || (n->flags & F_BLOCKISH);
 }
-static int is_hidden(struct dom_node *n) { const struct css_style *st = style(n); return st && st->display == D_NONE; }
+/* (Ed9 V3.3) Absolute and fixed boxes are out of the flow: everything
+   that lays out a box's children skips them; place_out() puts them in
+   once their containing box is done. */
+static int out_of_flow(const struct css_style *st) { return st && (st->pos == POS_ABSOLUTE || st->pos == POS_FIXED); }
+/* (Ed9 V3.3) Pictures: <img>, and <svg> drawn into one (svg.c). */
+static int is_picture(struct dom_node *n) { return !strcmp(n->tag, "img") || !strcmp(n->tag, "svg"); }
+/* (Absolute pictures stay in the flow, as before V3.3: news sites pin their
+   photos inside boxes of a set shape, which aspect-ratio and object-fit
+   already handle, and a photo pinned against the wrong box covers the page.) */
+static int pinned(struct dom_node *n, const struct css_style *st) {
+    return out_of_flow(st) && !(st->pos == POS_ABSOLUTE && is_picture(n));
+}
+static int is_hidden(struct dom_node *n) { const struct css_style *st = style(n); return st && (st->display == D_NONE || pinned(n, st)); }
 
 /* ---------- Sizes of pictures and controls ---------- */
 static int attr_px(struct dom_node *n, const char *name) {
@@ -137,6 +151,7 @@ static int attr_px(struct dom_node *n, const char *name) {
 /* A picture's shape (width/height x 1000): its own once loaded, else what the
    page says (aspect-ratio, then width and height attributes), else 0. */
 static long image_ratio(struct dom_node *n) {
+    if (!strcmp(n->tag, "svg")) { int w, h; svg_natural_size(n, &w, &h); return (long)w * 1000 / h; }   /* (its own shape, not a drawing's) */
     if (n->image && n->image->width > 0 && n->image->height > 0) return (long)n->image->width * 1000 / n->image->height;
     if (n->style && n->style->aspect) return n->style->aspect;
     int aw = attr_px(n, "width"), ah = attr_px(n, "height");
@@ -146,6 +161,8 @@ static long image_ratio(struct dom_node *n) {
 static void image_size(struct dom_node *n, int avail, int *w, int *h) {
     const struct css_style *st = n->style;
     int aw = attr_px(n, "width"), ah = attr_px(n, "height");
+    int svg = !strcmp(n->tag, "svg");
+    if (svg) svg_natural_size(n, &aw, &ah);                       /* (width/height, else its viewBox) */
     int css_w = 0, css_h = 0;                                     /* (sizes from the styles win over the attributes) */
     if (st && st->width.unit == 'p' && st->width.v > 0) css_w = st->width.v;
     else if (st && st->width.unit == '%') css_w = avail * st->width.v / 100 / (zoom ? zoom : 1);
@@ -154,6 +171,7 @@ static void image_size(struct dom_node *n, int avail, int *w, int *h) {
         css_h = (int)((long)css_w * 1000 / n->parent->style->aspect);   /* (filling a box of a set shape) */
     long ratio = image_ratio(n);
     int nw = n->image ? n->image->width : 0, nh = n->image ? n->image->height : 0;
+    if (svg) { nw = aw; nh = ah; }
     if (css_w || css_h) {                                         /* one or both sizes from the styles; the other keeps the shape */
         aw = css_w; ah = css_h;
         if (aw && !ah) ah = ratio ? (int)((long)aw * 1000 / ratio) : aw * 3 / 4;
@@ -234,6 +252,14 @@ static int box_extra(const struct css_style *st) {                /* margins + b
 
 static void measure(struct dom_node *n, int *mn, int *mx, int depth);
 
+/* (Ed9 V3.3) Loose text in a flex box: it's laid out as ordinary lines. */
+static int has_text(struct dom_node *n) {
+    for (struct dom_node *c = n->first; c; c = c->next)
+        if (c->type == DOM_TEXT && c->text)
+            for (const char *t = c->text; *t; t++) if (*t != ' ' && *t != '\n' && *t != '\t' && *t != '\r') return 1;
+    return 0;
+}
+
 static void measure_text(const char *s, const struct css_style *st, int *mn, int *mx) {
     int c = cw(st), word = 0, total = 0, sp = 0, longest = 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
@@ -247,7 +273,7 @@ static void measure_text(const char *s, const struct css_style *st, int *mn, int
         word += c;
     }
     if (word) { if (word > longest) longest = word; total += word; }
-    if (st->pre) longest = total;
+    if (st->pre || st->nowrap) longest = total;               /* (nowrap: one line, Ed9 V3.3) */
     if (longest > *mn) *mn = longest;
     *mx += total + c;                                               /* (and a space after) */
 }
@@ -280,7 +306,7 @@ static void measure_now(struct dom_node *n, int *mn, int *mx, int depth) {
     const struct css_style *st = n->style;
     *mn = *mx = 0;
     if (!st || st->display == D_NONE || depth > 60) return;
-    if (!strcmp(n->tag, "img")) { int w, h; image_size(n, 2000, &w, &h); *mn = *mx = w; return; }
+    if (is_picture(n)) { int w, h; image_size(n, 2000, &w, &h); *mn = *mx = w; return; }
     if (is_control(n)) { int w, h; control_size(n, 2000, &w, &h); *mn = *mx = w; return; }
     if (st->display == D_TABLE || st->display == D_ROW_GROUP) {      /* rows: the widest row, cells side by side */
         for (struct dom_node *r = n->first; r; r = r->next) {
@@ -308,7 +334,7 @@ static void measure_now(struct dom_node *n, int *mn, int *mx, int depth) {
             else { *mn += imn; *mx += imx; }
         }
         *mn += gap; *mx += gap;
-    } else if (st->display == D_ROW || (st->display == D_FLEX && st->flex_row)) {
+    } else if (st->display == D_ROW || (st->display == D_FLEX && st->flex_row && !has_text(n))) {
         for (struct dom_node *c = n->first; c; c = c->next) {
             if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
             int a = 0, b = 0;
@@ -328,6 +354,8 @@ static void measure_now(struct dom_node *n, int *mn, int *mx, int depth) {
 /* ---------- Blocks ---------- */
 static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, int *margin_top, int *margin_bottom);
 static int layout_flow(struct dom_node *n, int x, int y, int w, int depth);
+static void place_out(struct dom_node *cb, int x0, int y0, int w0, int h0, int depth);
+static void place_fixed(struct dom_node *n, int depth);
 
 static void shift_range(int from, int to, int dx, int dy) {
     for (int i = from; i < to; i++) {
@@ -423,7 +451,7 @@ static int only_floats(struct dom_node *n) {
     for (struct dom_node *c = n->first; c; c = c->next) {
         if (c->type == DOM_TEXT) { for (const char *t = c->text; t && *t; t++) if (*t != ' ' && *t != '\n' && *t != '\t' && *t != '\r') return 0; continue; }
         if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
-        if (!c->style->floating || !strcmp(c->tag, "img")) return 0;
+        if (!c->style->floating || is_picture(c)) return 0;
         any = 1;
     }
     return any;
@@ -505,9 +533,16 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
     int bt = st->border[0] * zoom, bb = st->border[2] * zoom, bl = st->border[3] * zoom, br = st->border[1] * zoom;
     int pt = st->padding[0] * zoom, pb = st->padding[2] * zoom, pl = st->padding[3] * zoom, pr = st->padding[1] * zoom;
     int bg = -1;
-    if (st->has_background && !dark) bg = item(LI_RECT, x, y, bw, 0, st->background, n);
+    if (st->has_background && !dark && !st->hidden) bg = item(LI_RECT, x, y, bw, 0, st->background, n);   /* (visibility: hidden: not drawn, Ed9 V3.3) */
     int cx = x + bl + pl, cy = y + bt + pt, cw2 = bw - bl - br - pl - pr;
     if (cw2 < 8) cw2 = 8;
+    /* (Ed9 V3.3) Its absolute children: marked at its start for now (in a
+       flex row, a grid, a line...); block flow marks the exact place. */
+    for (struct dom_node *c = n->first; c; c = c->next)
+        if (c->type == DOM_ELEMENT && c->style && c->style->pos == POS_ABSOLUTE && c->style->display != D_NONE && !is_picture(c)) {
+            int k = item(LI_RECT, cx, cy, 0, 0, 0, c);
+            if (k >= 0) c->static_item = k + 1;
+        }
     int h;
     int began = 0;
     if (bfc) began = fc_begin();
@@ -539,8 +574,115 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
     }
     int total = bt + pt + h + pb + bb;
     if (bg >= 0) L->items[bg].h = total;
-    if (bt || bb || bl || br) borders(st, x, y, bw, total, n);
+    if ((bt || bb || bl || br) && !st->hidden) borders(st, x, y, bw, total, n);
+    /* (Ed9 V3.3) A positioned box holds its absolute descendants. */
+    if (st->pos != POS_STATIC && depth < 100) place_out(n, x + bl, y + bt, bw - bl - br, total - bt - bb, depth);
     return total;
+}
+
+/* ---------- Absolute and fixed boxes (Ed9 V3.3) ---------- */
+static int view_height = 600;
+/* (placing boxes with no positioned ancestor at all: on real pages that's
+   nearly always a container Crimson didn't see as positioned, so such a
+   box stays where it would have been in the flow) */
+static int placing_initial;
+/* Its mark is still its own (a trial layout that was thrown away may have
+   handed that item number to something else). */
+static int has_mark(struct dom_node *c) {
+    if (!c->static_item || c->static_item > L->n) return 0;
+    const struct layout_item *m = &L->items[c->static_item - 1];
+    return m->node == c && m->kind == LI_RECT && m->w == 0 && m->h == 0;
+}
+void layout_set_view_height(int h) { view_height = h > 50 ? h : 50; }
+
+static int off_px(const struct css_len *l, int base) {
+    return l->unit == 'p' ? l->v * zoom : l->unit == '%' ? base * l->v / 100 : 0;
+}
+
+/* One absolute (or fixed) box, against the box (x0, y0, w0, h0). */
+static void place_one(struct dom_node *c, int x0, int y0, int w0, int h0, int depth) {
+    const struct css_style *st = c->style;
+    /* No positioned container, and no known place in the flow: on real
+       pages that's an overlay Crimson can't tell is closed. Left out,
+       rather than covering the page. */
+    if (placing_initial && !has_mark(c)) return;
+    int has_t = st->off[0].unit, has_r = st->off[1].unit, has_b = st->off[2].unit, has_l = st->off[3].unit;
+    int t = off_px(&st->off[0], h0), r = off_px(&st->off[1], w0), b = off_px(&st->off[2], h0), l = off_px(&st->off[3], w0);
+    if (is_picture(c) || is_control(c)) {
+        /* A picture (or a control): its own size, or stretched between its
+           sides (CNN's photos: inset 0, width and height 100%, filling a
+           16:9 box). */
+        int w, h;
+        if (is_picture(c)) image_size(c, w0, &w, &h); else control_size(c, w0, &w, &h);
+        if (st->width.unit == '%') w = w0 * st->width.v / 100;
+        else if (!st->width.unit && has_l && has_r) w = w0 - l - r;
+        if (st->height.unit == '%') h = h0 * st->height.v / 100;
+        else if (!st->height.unit && has_t && has_b) h = h0 - t - b;
+        if (w < 1) w = 1;
+        if (h < 1) h = 1;
+        int x = has_l ? x0 + l : has_r ? x0 + w0 - r - w : x0;
+        int y = has_t ? y0 + t : has_b ? y0 + h0 - b - h : y0;
+        if (has_mark(c)) {                                       /* (no offsets: where it would have been) */
+            if ((!has_l && !has_r) || placing_initial) x = L->items[c->static_item - 1].x;
+            if ((!has_t && !has_b) || placing_initial) y = L->items[c->static_item - 1].y;
+        }
+        if (!st->hidden) item(is_picture(c) ? LI_IMAGE : LI_CONTROL, x, y, w, h, 0, c);
+        return;
+    }
+    int avail;
+    if (st->width.unit) avail = w0;                           /* (its width is given) */
+    else if (has_l && has_r) avail = w0 - l - r;               /* stretched between left and right */
+    else {                                                     /* as wide as it needs, up to the box */
+        int mn = 0, mx = 0;
+        measure(c, &mn, &mx, depth + 1);
+        avail = mx < w0 ? mx : w0;
+        if (avail < mn) avail = mn;
+    }
+    if (avail < 8) avail = 8;
+    int first = L->n, mt, mb;
+    want_bfc = 1;
+    int h = layout_block(c, 0, 0, avail, depth + 1, &mt, &mb) + mt + mb;
+    int bx, bw;
+    box_width(c, avail, &bx, &bw, 0);
+    int boxw = bx + bw + st->margin[1] * zoom;
+    int x = has_l ? x0 + l : has_r ? x0 + w0 - r - boxw : x0;
+    int y = has_t ? y0 + t : has_b ? y0 + h0 - b - h : y0;
+    if (has_mark(c) && c->static_item <= first) {              /* (no offsets: where it would have been) */
+        if ((!has_l && !has_r) || placing_initial) x = L->items[c->static_item - 1].x;
+        if ((!has_t && !has_b) || placing_initial) y = L->items[c->static_item - 1].y;
+    }
+    shift_items(first, x, y + mt);
+}
+
+/* The absolute boxes whose nearest positioned ancestor is `cb`. */
+static void place_in(struct dom_node *n, int x0, int y0, int w0, int h0, int depth) {
+    if (depth > 200) return;
+    for (struct dom_node *c = n->first; c; c = c->next) {
+        if (c->type != DOM_ELEMENT || !c->style || c->style->display == D_NONE) continue;
+        if (c->style->pos == POS_ABSOLUTE && !is_picture(c)) { place_one(c, x0, y0, w0, h0, depth); continue; }
+        if (c->style->pos != POS_STATIC) continue;             /* (it holds its own; fixed ones: place_fixed) */
+        place_in(c, x0, y0, w0, h0, depth + 1);
+    }
+}
+static void place_out(struct dom_node *cb, int x0, int y0, int w0, int h0, int depth) {
+    if (h0 < 0) h0 = 0;
+    place_in(cb, x0, y0, w0, h0, depth);
+}
+
+/* Fixed boxes, against the window: marked so they don't scroll. */
+static void place_fixed(struct dom_node *n, int depth) {
+    if (depth > 200) return;
+    for (struct dom_node *c = n->first; c; c = c->next) {
+        if (c->type != DOM_ELEMENT || !c->style || c->style->display == D_NONE) continue;
+        if (c->style->pos == POS_FIXED) {
+            int first = L->n, save = L->height;
+            place_one(c, 0, 0, L->width, view_height, depth);
+            for (int i = first; i < L->n; i++) L->items[i].flags |= LF_FIXED;
+            L->height = save;                                  /* (it doesn't make the page longer) */
+            continue;
+        }
+        place_fixed(c, depth + 1);
+    }
 }
 
 /* ---------- Lines of text and inline things ---------- */
@@ -610,7 +752,7 @@ static void inline_atoms(struct dom_node *n, int avail, int depth);
 static void box_atom(struct dom_node *n, int avail, int depth) {
     const struct css_style *st = n->style;
     struct atom *a;
-    if (!strcmp(n->tag, "img")) {
+    if (is_picture(n)) {
         int w, h;
         image_size(n, avail, &w, &h);
         a = new_atom(A_BOX);
@@ -660,7 +802,7 @@ static void float_atom(struct dom_node *n, int avail, int depth) {
     if (natoms == before) return;
     struct atom *a = &atoms[natoms - 1];
     const struct css_style *st = n->style;
-    if (!strcmp(n->tag, "img") || is_control(n)) {                  /* (box_atom leaves out their margins) */
+    if (is_picture(n) || is_control(n)) {                  /* (box_atom leaves out their margins) */
         int ml = st->margin[3] * zoom, mt = st->margin[0] * zoom;
         shift_range(a->first_item, a->last_item, ml, mt);
         a->w += ml + st->margin[1] * zoom; a->h += mt + st->margin[2] * zoom;
@@ -679,7 +821,7 @@ static void inline_atoms(struct dom_node *n, int avail, int depth) {
         if (!strcmp(c->tag, "br")) { struct atom *a = new_atom(A_BREAK); if (a) { a->st = c->style; a->node = c; a->h = line_h(n->style ? n->style : c->style); } continue; }
         if (c->style->floating) { float_atom(c, avail, depth); continue; }
         int d = c->style->display;
-        if (!strcmp(c->tag, "img") || is_control(c) || d == D_INLINE_BLOCK || (block_level(d) && !(c->flags & F_BLOCKISH))) { box_atom(c, avail, depth); continue; }
+        if (is_picture(c) || is_control(c) || d == D_INLINE_BLOCK || (block_level(d) && !(c->flags & F_BLOCKISH))) { box_atom(c, avail, depth); continue; }
         int pl = c->style->padding[3] * zoom + c->style->margin[3] * zoom, pr = c->style->padding[1] * zoom + c->style->margin[1] * zoom;
         if (pl > 0) { struct atom *a = new_atom(A_SPACE); if (a) { a->st = c->style; a->node = c; a->w = pl; a->h = 0; a->flags = 1; } }
         inline_atoms(c, avail, depth + 1);
@@ -811,7 +953,7 @@ static int layout_inline_run(struct dom_node *parent, struct dom_node *first, st
         if (!strcmp(c->tag, "br")) { struct atom *a = new_atom(A_BREAK); if (a) { a->st = c->style; a->node = c; a->h = line_h(parent->style); } continue; }
         if (c->style->floating) { float_atom(c, w, depth); continue; }
         int d = c->style->display;
-        if (!strcmp(c->tag, "img") || is_control(c) || d == D_INLINE_BLOCK) { box_atom(c, w, depth); continue; }
+        if (is_picture(c) || is_control(c) || d == D_INLINE_BLOCK) { box_atom(c, w, depth); continue; }
         int pl = c->style->padding[3] * zoom + c->style->margin[3] * zoom, pr = c->style->padding[1] * zoom + c->style->margin[1] * zoom;
         if (pl > 0) { struct atom *a = new_atom(A_SPACE); if (a) { a->st = c->style; a->node = c; a->w = pl; a->flags = 1; } }
         inline_atoms(c, w, depth + 1);
@@ -832,7 +974,16 @@ static int layout_flow(struct dom_node *n, int x, int y, int w, int depth) {
     int cy = y, pending = 0, first = 1;
     struct dom_node *c = n->first;
     while (c) {
-        if (c->type == DOM_ELEMENT && is_hidden(c)) { c = c->next; continue; }
+        if (c->type == DOM_ELEMENT && is_hidden(c)) {
+            /* (Ed9 V3.3) An absolute box leaves a mark where it would have
+               been: with no top/left of its own, that's where it goes. */
+            if (c->style && c->style->pos == POS_ABSOLUTE && c->style->display != D_NONE) {
+                int k = item(LI_RECT, x, cy, 0, 0, 0, c);
+                if (k >= 0) c->static_item = k + 1;
+            }
+            c = c->next;
+            continue;
+        }
         if (flow_block(c)) {
             /* (laid out where it stays, so floats' places mean the same inside it) */
             const struct css_style *cs = c->style;
@@ -1023,6 +1174,21 @@ static int layout_flex_in(struct dom_node *n, int x, int y, int w, int depth, st
     int align = n->style->align;
     int used = 0;
     for (int i = 0; i < nk; i++) used += widths[i];
+    {   /* (Ed9 V3.3) flex-grow: what's left over is shared out */
+        int grow = 0;
+        for (int i = 0; i < nk; i++) grow += kids[i]->style->grow;
+        if (grow && used < w) {
+            int left = w - used, given = 0;
+            for (int i = 0; i < nk; i++) {
+                int g = kids[i]->style->grow;
+                if (!g) continue;
+                int add = left * g / grow;
+                widths[i] += add; given += add;
+            }
+            for (int i = nk - 1; i >= 0 && given < left; i--) if (kids[i]->style->grow) { widths[i] += left - given; given = left; }
+            used = w;
+        }
+    }
     int cx = x + (align == TA_CENTER ? (w - used) / 2 : align == TA_RIGHT ? w - used : 0), maxh = 0;
     for (int i = 0; i < nk; i++) {
         int first = L->n, mt, mb, h;
@@ -1176,7 +1342,7 @@ static int layout_grid_in(struct dom_node *n, int x, int y, int w, int depth, st
             int c0 = pcol[i], s = pspan[i];
             int cx = colx[c0], cwid = colx[c0 + s - 1] + colw[c0 + s - 1] - cx;
             int first = L->n, h, mt = 0, mb = 0;
-            int block = strcmp(c->tag, "img") && !is_control(c);   /* (grid items are blocks, a <span> or <a> too) */
+            int block = !is_picture(c) && !is_control(c);   /* (grid items are blocks, a <span> or <a> too) */
             if (block) {
                 mt = c->style->margin[0] * zoom;
                 want_bfc = 1;
@@ -1226,4 +1392,12 @@ void layout_page(struct layout *l, struct dom_node *doc, int width, int dk, int 
     int h = layout_block(root, 0, 0, width, 0, &mt, &mb);
     fc_end(began);
     if (h + mt + mb > L->height) L->height = h + mt + mb;
+    /* (Ed9 V3.3) Absolute boxes with no positioned ancestor sit against the
+       first screen; fixed ones against the window, wherever it scrolls. */
+    if (!out_of_flow(root->style) && root->style->pos == POS_STATIC) {
+        placing_initial = 1;
+        place_out(doc, 0, 0, width, view_height, 0);
+        placing_initial = 0;
+    }
+    place_fixed(doc, 0);
 }

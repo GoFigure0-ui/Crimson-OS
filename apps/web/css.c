@@ -808,7 +808,7 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         else if (istarts(v, "right") || istarts(v, "end")) st->align = TA_RIGHT;
         else st->align = TA_LEFT;
     }
-    else if (!strcmp(p, "white-space")) st->pre = istarts(v, "pre") && !istarts(v, "pre-line");
+    else if (!strcmp(p, "white-space")) { st->pre = istarts(v, "pre") && !istarts(v, "pre-line"); st->nowrap = istarts(v, "nowrap"); }
     else if (!strcmp(p, "list-style-type") || !strcmp(p, "list-style")) {
         if (strstr(v, "none")) st->list = LS_NONE;
         else if (strstr(v, "decimal")) st->list = LS_DECIMAL;
@@ -881,7 +881,45 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         }
     }
     else if (!strcmp(p, "object-fit")) st->object_fit = istarts(v, "cover") ? 1 : istarts(v, "contain") || istarts(v, "scale-down") ? 2 : 0;
-    else if (!strcmp(p, "position")) st->fixed = istarts(v, "fixed") || istarts(v, "absolute") || istarts(v, "sticky") ? (istarts(v, "sticky") ? 0 : 1) : 0;
+    else if (!strcmp(p, "position")) {
+        st->pos = istarts(v, "absolute") ? POS_ABSOLUTE : istarts(v, "fixed") ? POS_FIXED : istarts(v, "relative") ? POS_RELATIVE :
+                  istarts(v, "sticky") ? POS_STICKY : POS_STATIC;
+        st->fixed = st->pos == POS_ABSOLUTE || st->pos == POS_FIXED;
+    }
+    /* (Ed9 V3.3) Where a positioned box goes. */
+    else if (!strcmp(p, "top") || !strcmp(p, "right") || !strcmp(p, "bottom") || !strcmp(p, "left")) {
+        int k = p[0] == 't' ? 0 : p[0] == 'r' ? 1 : p[0] == 'b' ? 2 : 3;
+        if (istarts(v, "auto")) st->off[k].unit = 0;
+        else if (parse_len(v, c, &l)) st->off[k] = l;
+    }
+    else if (!strcmp(p, "inset")) {                  /* inset: 1 to 4 lengths, like margin */
+        struct css_len q[4];
+        int nq = 0;
+        const char *s = v;
+        while (*s && nq < 4) {
+            while (*s == ' ') s++;
+            if (!*s) break;
+            char word[32];
+            int k = 0;
+            while (*s && *s != ' ' && k < 31) word[k++] = *s++;
+            word[k] = 0;
+            if (!strcmp(word, "auto")) { q[nq].unit = 0; q[nq].v = 0; nq++; }
+            else if (parse_len(word, c, &q[nq])) nq++;
+            else break;
+        }
+        if (nq == 1) { q[1] = q[2] = q[3] = q[0]; }
+        else if (nq == 2) { q[2] = q[0]; q[3] = q[1]; }
+        else if (nq == 3) { q[3] = q[1]; }
+        if (nq) for (int k = 0; k < 4; k++) st->off[k] = q[k];
+    }
+    /* (Ed9 V3.3) flex-grow, and the flex shorthand's first number ("flex: 1", "flex: 1 1 0%"; "none" 0, "auto" 1). */
+    else if (!strcmp(p, "max-height")) { if (parse_len(v, c, &l)) st->collapsed = l.v == 0 && l.unit != 0; else st->collapsed = 0; }
+    else if (!strcmp(p, "flex-grow")) { int g = atoi(v); st->grow = (unsigned char)(g < 0 ? 0 : g > 99 ? 99 : g); }
+    else if (!strcmp(p, "flex")) {
+        if (istarts(v, "none")) st->grow = 0;
+        else if (istarts(v, "auto")) st->grow = 1;
+        else if (*v >= '0' && *v <= '9') { int g = atoi(v); if (g == 0 && v[0] == '0' && v[1] == '.' && v[2] > '0') g = 1; st->grow = (unsigned char)(g > 99 ? 99 : g); }
+    }
 }
 
 /* ---------- Working it out ---------- */
@@ -889,7 +927,7 @@ static const char browser_sheet[] =
     "html,body,div,section,article,header,footer,nav,main,aside,address,blockquote,figure,figcaption,form,fieldset,"
     "details,summary,dl,dd,dt,center,hgroup,legend,menu,search,dialog{display:block}"
     "head,script,style,title,meta,link,base,noscript,template,datalist,param,source,track,area,map,iframe,object,embed,"
-    "svg,math,canvas,audio,video,select option,[hidden]{display:none}"
+    "math,canvas,audio,video,select option,[hidden]{display:none}"   /* (Ed9 V3.3: svg is drawn now) */
     "body{margin:8px}"
     "p{display:block;margin:1em 0}"
     "h1{display:block;font-size:2em;font-weight:bold;margin:.67em 0}"
@@ -970,7 +1008,7 @@ static void initial(struct css_style *st, const struct css_style *parent) {
     memset(st, 0, sizeof *st);
     if (parent) {                                                     /* what children take from their parent */
         st->color = parent->color; st->bold = parent->bold; st->italic = parent->italic; st->align = parent->align;
-        st->pre = parent->pre; st->list = parent->list; st->size = parent->size; st->hidden = parent->hidden;
+        st->pre = parent->pre; st->nowrap = parent->nowrap; st->list = parent->list; st->size = parent->size; st->hidden = parent->hidden;
         st->underline = parent->underline; st->strike = parent->strike; st->vars = parent->vars;
     } else { st->color = 0x000000; st->size = 16; }
     st->display = D_INLINE;
@@ -1061,6 +1099,11 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
             if (parse_len(wa, &cc2, &l)) st->width = l;
         }
         if (dom_attr(n, "hidden")) st->display = D_NONE;
+        if (!strcmp(n->tag, "dialog") && !dom_attr(n, "open")) st->display = D_NONE;   /* (Ed9 V3.3) a dialog shows only when opened */
+        if (st->collapsed) st->display = D_NONE;                    /* (Ed9 V3.3) max-height: 0: folded away */
+        /* (Ed9 V3.3) The page itself always scrolls: sites fix <body> in place while
+           a cookie banner or menu is open, which here would freeze the page. */
+        if (!strcmp(n->tag, "body") || !strcmp(n->tag, "html")) { st->pos = POS_STATIC; st->fixed = 0; }   /* (never a container either: see layout.c, placing_initial) */
         if (st->fixed && ((st->width.unit == 'p' && st->width.v <= 2) || (st->height.unit == 'p' && st->height.v <= 2))) st->display = D_NONE;
         /* What a list item's marker looks like is passed down from its list. */
         if (!strcmp(n->tag, "ul") && st->list == LS_DECIMAL) st->list = LS_DISC;
