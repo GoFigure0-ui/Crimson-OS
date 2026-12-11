@@ -171,6 +171,12 @@ static WINAPI BOOL VirtualProtect(void *addr, u64 size, DWORD flags, DWORD *old)
 static WINAPI void Sleep(DWORD ms) { sleep_ms(ms); }
 static WINAPI DWORD GetTickCount(void) { return (DWORD)uptime_ms(); }
 static WINAPI u64 GetTickCount64(void) { return (u64)uptime_ms(); }
+/* (Ed9 V5) A tone through Crimson's sound card (or the PC speaker). */
+static WINAPI BOOL Beep(DWORD hz, DWORD ms) {
+    if (hz < 37 || hz > 32767) { k32_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    beep((int)hz, (int)(ms > 10000 ? 10000 : ms));
+    return 1;
+}
 static WINAPI BOOL QueryPerformanceFrequency(i64 *f) { if (f) *f = 1000000; return 1; }
 static WINAPI BOOL QueryPerformanceCounter(i64 *c) { if (c) *c = (i64)uptime_ms() * 1000; return 1; }
 
@@ -191,6 +197,7 @@ static WINAPI void GetSystemTimeAsFileTime(u64 *ft) {
 }
 
 static const struct win_export k32_list[] = {
+    { "kernel32", "Beep",                      (void *)Beep },
     { "kernel32", "DeleteCriticalSection",     (void *)DeleteCriticalSection },
     { "kernel32", "EnterCriticalSection",      (void *)EnterCriticalSection },
     { "kernel32", "ExitProcess",               (void *)ExitProcess },

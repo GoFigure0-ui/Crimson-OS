@@ -32,6 +32,7 @@
 #include "scripts.h"
 #include "process.h"
 #include "programs.h"
+#include "soundcmds.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -432,6 +433,9 @@ static const struct command commands[] = {
     { "security", "what programs started, and what they were allowed or refused", cmd_security },
     { "NETWORK COMMANDS", NULL, NULL},
     { "net",     "the network: card, address, router, traffic", cmd_net },
+    { "sound",   "the sound card, and how to try it",           cmd_sound },
+    { "volume",  "volume [0-100]: how loud sound plays",        cmd_volume },
+    { "beep",    "beep [Hz] [ms]: play a tone",                 cmd_beep },
     { "ping",    "ping <name or address> [count]: is it there, and how long does an answer take?", cmd_ping },
     { "lookup",  "lookup <name>: the address a name like example.com stands for", cmd_lookup },
     { "dhcp",    "ask for a network address again", cmd_dhcp },

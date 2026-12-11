@@ -26,6 +26,7 @@
 #include "monitor.h"
 #include "net.h"
 #include "keyboard.h"
+#include "sound.h"
 
 /* magic and info_addr come from the bootloader (MyOS's own or GRUB), via boot.s. */
 void kernel_main(uint32_t magic, uint32_t info_addr) {
@@ -62,6 +63,8 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     pci_init();       /* find the devices on the PCI bus */
     usb_init();       /* USB controllers, hubs and keyboards */
     net_init();       /* (Edition 8) the network card, if there is one */
+    if (sound_init()) /* (Ed9 V5) the sound card, if there is one */
+        kprint("Sound card ready (Intel HD Audio).\n");
 
     if (usbkbd_count() > 0) {
         kprint("USB keyboard ready.\n\n");

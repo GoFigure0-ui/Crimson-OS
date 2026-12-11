@@ -638,3 +638,36 @@ Crimson OS shows a warning at start and logs an ALERT. The files are then signed
 - **`boxwin`** shows what a program can reach. Installed with the strict sandbox, it writes its C: drive freely, and Crimson's own files are out of reach.
 
 **Not yet:** file times (every file shows when the program started), read-only and hidden marks, and two programs sharing one file safely.
+
+## Sound (Edition 9 V5)
+
+Crimson OS can play sound now. It uses the Intel HD Audio sound card that UTM and QEMU offer (in UTM: Sound, "Intel HD Audio").
+
+**Try it:**
+- **`sound`** says which card and codec it found.
+- **`beep [Hz] [ms]`** plays a tone. `beep` alone is 880 Hz for 0.2 s.
+- **`tune`** plays a short tune. `tune 440` plays one 2-second note, handy for checking.
+- **`play <file.wav>`** plays a WAV file: plain PCM, 8 or 16 bits, mono or stereo, any rate. Space pauses, and Esc or q stops. Files opens `.wav` files with it.
+- **`volume [0-100]`** says or sets how loud sound plays. It starts at 70 each time Crimson OS starts.
+- **Windows programs** can call `Beep(Hz, ms)` (try `beepwin`).
+
+**How it works** (`sound.c`):
+- **Talking to the card.** The kernel resets the card and talks to its codec through two rings in memory (commands out, answers back). If a card doesn't answer that way, it falls back to sending one command at a time.
+- **Finding the outputs.** It finds each output socket that's really there (line out, speaker, headphones) and traces a path back to a converter. At each step it picks the right input and turns the amplifiers on at 0 dB.
+- **Playing.** Sound goes out as one stream at 48 kHz, 16-bit stereo. The card reads a 64 KB ring by DMA, over and over. A kernel thread keeps about 100 ms of that ring filled ahead of where the card is reading. No interrupts are needed: it looks at the card's position every tick.
+- **Mixing.** The thread mixes up to four voices and the beep tone at your volume. The volume is squared, so each step sounds about as big as the last. Each program gets up to two voices. A program's samples are converted to 48 kHz as it hands them over, smoothing between samples.
+- **Stopping.** When a program ends or is stopped, its sound stops with it.
+- **No sound card:** `beep` uses the PC speaker, and programs are told there's no card.
+
+**For programs** (`myos.h`):
+- `sound_open(rate, channels, bits)` gives a voice.
+- `sound_write` takes what fits, waiting at most 0.1 s, so a program can check for keys in between.
+- `sound_finish` waits until it has played, and `sound_close` stops it now.
+- `beep(Hz, ms)` plays a tone.
+
+**Tested** by having QEMU record its sound card to a file and measuring it:
+- **Pitch and length:** `beep 1000 500` came out at 1000 Hz for 0.5 s, `tune 440` at 440 Hz for 2 s, and a 44.1 kHz WAV of 660 Hz played at 660 Hz for its 1.5 s.
+- **Volume:** at 30%, a beep peaks at 0.18 times its level at 70%, as the volume curve says it should.
+- **Hardware:** tested on both the ICH6 and ICH9 controllers, with line-out and speaker codecs.
+
+**Not yet:** recording (the microphone), compressed sound (MP3, Ogg), sound in web pages, and remembering the volume across restarts.

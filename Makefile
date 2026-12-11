@@ -139,7 +139,7 @@ $(WIN_TEST_BINS): apps/build/%: tests/win/%.c apps/build/win/kernel32.dll
 # MinGW-w64 compiler (Homebrew: mingw-w64), with its own C runtime start-up.
 # Without that compiler they are left off the CD (with a note).
 MINGW_CC    := $(shell command -v x86_64-w64-mingw32-gcc 2>/dev/null)
-MINGW_TESTS  = hellowin wintls wcwin linewin filewin boxwin
+MINGW_TESTS  = hellowin wintls wcwin linewin filewin boxwin beepwin
 ifneq ($(MINGW_CC),)
 MINGW_TEST_BINS = $(MINGW_TESTS:%=apps/build/%)
 else

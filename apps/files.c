@@ -114,8 +114,8 @@ static char *put_size(char *o, long n) {
 }
 
 /* ---------- What things are ---------- */
-enum { K_FOLDER, K_PICTURE, K_SCRIPT, K_TEXT, K_FILE, K_PROGRAM, K_WINDOWS };
-static const char *const kind_names[] = { "Folder", "Picture", "Script", "Text", "File", "Program", "Windows program" };
+enum { K_FOLDER, K_PICTURE, K_SCRIPT, K_TEXT, K_FILE, K_PROGRAM, K_WINDOWS, K_SOUND };
+static const char *const kind_names[] = { "Folder", "Picture", "Script", "Text", "File", "Program", "Windows program", "Sound" };
 
 static int kind_of(const struct entry *e) {
     if (e->is_dir) return K_FOLDER;
@@ -124,6 +124,7 @@ static int kind_of(const struct entry *e) {
        file to look would count as opening it, and the watchdog counts). */
     if (ends_with(e->name, ".crimson")) return K_PROGRAM;
     if (ends_with(e->name, ".exe") || ends_with(e->name, ".EXE")) return K_WINDOWS;
+    if (ends_with(e->name, ".wav") || ends_with(e->name, ".WAV")) return K_SOUND;   /* (Ed9 V5) */
     if (str_eq(dir_of((int)(e - items)), "/scripts")) return K_SCRIPT;
     if (ends_with(e->name, ".txt") || ends_with(e->name, ".md") || !contains(e->name, '.')) return K_TEXT;
     return K_FILE;
@@ -621,6 +622,7 @@ static void open_item(int i) {
     }
     if (k == K_PICTURE) { r = launch("paint", p); o = put(msg, "Opening "); }
     else if (k == K_SCRIPT) { o = put(cmd, "run "); put(o, p); r = open_terminal(cmd); o = put(msg, "Running "); }
+    else if (k == K_SOUND) { o = put(cmd, "play "); put(o, p); r = open_terminal(cmd); o = put(msg, "Playing "); }   /* (Ed9 V5) */
     else { r = launch("editor", p); o = put(msg, "Opening "); }
     put(o, items[i].name);
     if (r < 0) put(msg, "Crimson OS couldn't open it (too many windows?)");

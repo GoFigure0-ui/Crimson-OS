@@ -16,6 +16,17 @@ int  getkey(void);                   /* waits for a key */
 int  key_waiting(void);              /* 1 if a key is waiting */
 int  read_line(char *buf, int max);  /* a line of text, with Backspace; returns its length */
 
+/* (Ed9 V5) Sound. A voice plays your samples: rate Hz (e.g. 44100),
+   1 or 2 channels, 8 bits (unsigned) or 16 (signed). sound_write takes
+   what fits (it waits up to 0.1 s when the voice is full), so write in
+   pieces and check for keys in between. */
+int  sound_open(int rate, int channels, int bits);   /* a voice >= 0, or negative */
+long sound_write(int voice, const void *data, long len);   /* bytes taken */
+int  sound_finish(int voice);                        /* waits until it has played, then closes */
+int  sound_close(int voice);                         /* stops it now */
+long sound_waiting(int voice);                       /* ms still to play */
+void beep(int hz, int ms);                           /* a tone; returns when it has played */
+
 /* Time */
 void sleep_ms(long ms);
 long uptime_ms(void);

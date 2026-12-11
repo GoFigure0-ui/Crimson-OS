@@ -42,6 +42,7 @@
 #include "signing.h"
 #include "net.h"
 #include "programs.h"
+#include "sound.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
 
@@ -93,6 +94,7 @@ struct process {
        the .exe's bytes (read-only) and room for its image. */
     bool     pe;
     bool     sealed;                 /* winrun has set the image's protections (once) */
+    bool     played_sound;           /* (Ed9 V5) noted once in its activity */
     uint64_t raw_lo, raw_hi;         /* the .exe file as it came */
     uint64_t pe_lo, pe_hi;           /* its image, laid out by winrun */
     uint64_t pe_code_lo, pe_code_hi; /* its code, once sealed */
@@ -210,6 +212,7 @@ void process_reap(void) {
         struct process *p = &procs[i];
         if (p->used && p->thread > 0 && !thread_alive(p->thread)) {
             net_release_owner(p->thread);        /* (Ed8 V3) its connections go too */
+            sound_release_owner(p->thread);      /* (Ed9 V5) and its sound stops */
             free_address_space(p->cr3);
             p->used = false;
         }
@@ -773,6 +776,7 @@ enum {
     SYS_WIN_INFO, SYS_WIN_SEAL,                      /* Ed9 V1: Windows programs (winrun only) */
     SYS_WIN_SET_TEB, SYS_WIN_PROTECT,                /* Ed9 V2 */
     SYS_FILE_WRITE_AT, SYS_FILE_TRUNCATE,            /* Ed9 V4: writing inside a file; cutting it short */
+    SYS_SOUND_OPEN, SYS_SOUND_WRITE, SYS_SOUND_CTL, SYS_BEEP,   /* Ed9 V5: sound */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -1550,6 +1554,22 @@ void syscall_handler(struct registers *r) {
             r->rax = (uint64_t)net_recv((int)r->rdi, (void *)(uintptr_t)r->rsi, r->rdx, (uint32_t)(r->r10 > 600000 ? 600000 : r->r10), p->thread);
             return;
         case SYS_NET_CLOSE: net_close((int)r->rdi, p->thread); r->rax = 0; return;
+        case SYS_SOUND_OPEN:                           /* (Ed9 V5) (rate, channels, bits) -> a voice */
+            r->rax = (uint64_t)(int64_t)sound_open((int)r->rdi, (int)r->rsi, (int)r->rdx, p->thread);
+            if ((int64_t)r->rax >= 0 && !p->played_sound) { p->played_sound = true; note(p, "play sound"); }
+            return;
+        case SYS_SOUND_WRITE:                          /* (voice, samples, bytes) -> bytes taken */
+            if (r->rdx > (1u << 20) || !user_range(p, r->rsi, r->rdx)) { r->rax = BAD; return; }
+            r->rax = (uint64_t)sound_write((int)r->rdi, (const void *)(uintptr_t)r->rsi, r->rdx, p->thread, 100);
+            return;
+        case SYS_SOUND_CTL:                            /* (voice, 0 close / 1 finish / 2 ms waiting) */
+            r->rax = (uint64_t)sound_control((int)r->rdi, (int)r->rsi, p->thread);
+            return;
+        case SYS_BEEP:                                 /* (Hz, ms): returns when it has played */
+            console_flush();
+            sound_beep((uint32_t)r->rdi, (uint32_t)(r->rsi > 10000 ? 10000 : r->rsi));
+            r->rax = 0;
+            return;
         case SYS_INSTALL: {                            /* (path): the kernel asks you */
             char path[FS_PATH_MAX], abs[FS_PATH_MAX];
             if (!get_path(p, r->rdi, path) || !security_absolute(path, abs, sizeof abs)) { r->rax = BAD; return; }

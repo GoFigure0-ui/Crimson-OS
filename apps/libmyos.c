@@ -14,6 +14,7 @@ enum {
     SYS_WIN_INFO, SYS_WIN_SEAL,                    /* Ed9 V1: for winrun only */
     SYS_WIN_SET_TEB, SYS_WIN_PROTECT,              /* Ed9 V2 */
     SYS_FILE_WRITE_AT, SYS_FILE_TRUNCATE,          /* Ed9 V4 */
+    SYS_SOUND_OPEN, SYS_SOUND_WRITE, SYS_SOUND_CTL, SYS_BEEP,   /* Ed9 V5 */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -25,6 +26,14 @@ static long syscall5(long n, long a, long b, long c, long d, long e) {
 }
 static long syscall4(long n, long a, long b, long c, long d) { return syscall5(n, a, b, c, d, 0); }
 static long syscall3(long n, long a, long b, long c) { return syscall5(n, a, b, c, 0, 0); }
+
+/* ---------- (Ed9 V5) Sound ---------- */
+int  sound_open(int rate, int channels, int bits) { return (int)syscall3(SYS_SOUND_OPEN, rate, channels, bits); }
+long sound_write(int voice, const void *data, long len) { return syscall3(SYS_SOUND_WRITE, voice, (long)data, len); }
+int  sound_finish(int voice)  { return (int)syscall3(SYS_SOUND_CTL, voice, 1, 0); }
+int  sound_close(int voice)   { return (int)syscall3(SYS_SOUND_CTL, voice, 0, 0); }
+long sound_waiting(int voice) { return syscall3(SYS_SOUND_CTL, voice, 2, 0); }
+void beep(int hz, int ms)     { syscall3(SYS_BEEP, hz, ms, 0); }
 
 /* ---------- Files ---------- */
 long file_read(const char *path, long offset, void *buf, long len) { return syscall4(SYS_FILE_READ, (long)path, (long)buf, len, offset); }
@@ -69,6 +78,10 @@ const char *error_text(long e) {
     if (e == -32) return "the connection was broken off";
     if (e == -33) return "there's no network address yet";
     if (e == -34) return "that name wasn't found";
+    if (e == -40) return "there's no sound card Crimson OS can use";
+    if (e == -41) return "a kind of sound Crimson OS can't play";
+    if (e == -42) return "every voice is in use";
+    if (e == -43) return "not one of this program's sounds";
     if (e == -35) return "too many connections are open";
     if (e == -36) return "no internet for this program (you said no, or it's sandboxed)";
     if (e == -37) return "this computer has no hardware random-number generator";
