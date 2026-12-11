@@ -572,13 +572,18 @@ static void close_window(int i) {
 }
 
 /* Each window's shell; starts in the top folder with the window's console. */
-struct start { struct console *con; char command[FS_PATH_MAX + 16]; };
+struct start { struct console *con; char command[FS_PATH_MAX + 16]; bool asked; };
 static struct start starts[MAX_WINDOWS];
+static bool next_terminal_asked;          /* (Ed9 V3.1) the next terminal is one a program asked for */
 
 static void terminal_thread(void *arg) {
     struct start *s = arg;
     thread_set_console(s->con);
     thread_set_cwd(0);
+    /* (Ed9 V3.1) A program asked for this terminal and its command: that
+       command runs "unattended" (nobody typed it), so it can't change
+       /scripts, /presets or /system. What you type afterwards is yours. */
+    if (s->asked) thread_set_unattended(true);
     for (const char *p = s->command; *p; p++) console_push_key(s->con, *p);
     shell_run();                      /* returns after 'exit' or the close box */
 }
@@ -589,6 +594,7 @@ static bool start_shell(int i, const char *command) {
     size_t k = 0;
     for (; command && command[k] && k < sizeof s->command - 1; k++) s->command[k] = command[k];
     s->command[k] = '\0';
+    s->asked = next_terminal_asked;
     char name[THREAD_NAME_MAX] = "shell: ";
     size_t n = 7;
     for (const char *p = wins[i].task; *p && n < sizeof name - 1; p++) name[n++] = *p;
@@ -737,7 +743,9 @@ static void answer_terminal_requests(void) {
         for (int k = 1; k < treq_n; k++) memcpy(treq[k - 1], treq[k], sizeof cmd);
         treq_n--;
         irq_restore(f);
+        next_terminal_asked = true;
         wm_new_terminal(80, 25, cmd);
+        next_terminal_asked = false;
     }
 }
 
@@ -1191,14 +1199,25 @@ void wm_raise(int id) {
 }
 static int desktop_tid = -1;
 
+#define ASK_WRAP 95                     /* characters per line (draw_ask's line[96]) */
+static uint32_t ask_opened;             /* (Ed9 V3.1) when it appeared: keys and clicks wait a moment */
+#define ASK_DELAY_MS 750
+
 static int ask_lines(int *widest) {
     int lines = 1, cur = 0;
     *widest = 0;
     for (const char *p = ask.text; *p; p++) {
         if (*p == '\n') { lines++; cur = 0; continue; }
+        if (cur == ASK_WRAP) { lines++; cur = 0; }        /* (Ed9 V3.1) counted as draw_ask wraps it */
         if (++cur > *widest) *widest = cur;
     }
     return lines;
+}
+
+/* (Ed9 V3.1) Keys already being typed, or a click meant for the window
+   underneath, mustn't answer a question that has only just appeared. */
+static bool ask_ready(void) {
+    return (timer_ticks() - ask_opened) * (1000 / TIMER_HZ) >= ASK_DELAY_MS;
 }
 
 static void ask_button_box(int k, int *bx, int *by, int *bw) {
@@ -1216,9 +1235,10 @@ static void draw_ask(void) {
     int tw = (int)strlen(ask.title) * FONT_W + 16;
     gfx_fill(ask_x + 12, ask_y - 8, tw, 16, C_RED);
     gfx_text(ask_x + 20, ask_y - 8, ask.title, C_BG, C_RED, 0);
-    char line[96];
+    char line[ASK_WRAP + 1];
     int y = ask_y + 18, n = 0;
-    for (const char *p = ask.text; ; p++) {
+    int last_y = ask_y + ask_h - 16 - 24 - 8 - FONT_H;      /* (Ed9 V3.1) text never covers the buttons */
+    for (const char *p = ask.text; y <= last_y; p++) {
         if (*p == '\n' || !*p || n == (int)sizeof line - 1) {
             line[n] = '\0';
             gfx_text(ask_x + 18, y, line, y == ask_y + 18 ? C_WHITE : C_FG, C_BG, 0);
@@ -1245,9 +1265,13 @@ static void show_ask(void) {
     if (ask_w < bw + 32) ask_w = bw + 32;
     if (ask_w < 420) ask_w = 420;
     if (ask_w > sw - 40) ask_w = sw - 40;
+    int most = (tb_y - 40 - 18 - 18 - 24 - 16) / (FONT_H + 2);   /* (Ed9 V3.1) it always fits on screen */
+    if (lines > most) lines = most;
     ask_h = 18 + lines * (FONT_H + 2) + 18 + 24 + 16;
     ask_x = (sw - ask_w) / 2;
     ask_y = (tb_y - ask_h) / 2;
+    if (ask_y < 16) ask_y = 16;
+    ask_opened = timer_ticks();
     if (sb_open) show_sidebar(false);
     ask_open = true;
     console_set_focus(ask_keys);
@@ -1265,6 +1289,7 @@ static void answer_ask(int k) {
 }
 
 static bool ask_press(int x, int y) {
+    if (!ask_ready()) return true;                    /* (swallowed: too soon) */
     for (int k = 0; k < ask.n; k++) {
         int bx, by, bw;
         ask_button_box(k, &bx, &by, &bw);
@@ -1274,10 +1299,13 @@ static bool ask_press(int x, int y) {
 }
 
 static void ask_key(char k) {
-    if (k == KEY_ESC) { answer_ask(ask.n - 1); return; }
+    if (!ask_ready()) return;                         /* (Ed9 V3.1) typed before it appeared: ignored */
+    if (k == KEY_ESC) { answer_ask(ask.n - 1); return; }  /* Esc = the last button: every question's "no" */
     if (k == '\n' || k == '\r') { answer_ask(ask.chosen); return; }
-    if (k == KEY_LEFT) ask.chosen = (ask.chosen + ask.n - 1) % ask.n;
-    else if (k == KEY_RIGHT || k == '\t') ask.chosen = (ask.chosen + 1) % ask.n;
+    /* (Ed9 V3.1) The choice stops at the ends: no wrapping round from
+       Deny to "Always allow". */
+    if (k == KEY_LEFT) { if (ask.chosen > 0) ask.chosen--; }
+    else if (k == KEY_RIGHT || k == '\t') { if (ask.chosen < ask.n - 1) ask.chosen++; }
     else return;
     compose(ask_x, ask_y, ask_w, ask_h);
 }

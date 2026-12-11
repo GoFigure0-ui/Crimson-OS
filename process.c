@@ -887,7 +887,7 @@ static bool may_change(struct process *p, const char *path) {
     for (const char *t = "change "; *t; t++) what[n++] = *t;
     for (const char *t = abs; *t && n < sizeof what - 1; t++) what[n++] = *t;
     what[n] = '\0';
-    int prot = security_protection(abs);
+    int prot = security_protection_program(abs);  /* (Ed9 V3.1: the startup script is 2 for programs) */
     if (prot == 0) return true;
     if (prot == 2) { security_log(p->name, what, false); return false; }   /* the kernel's own */
     return security_ask(p->name, PERM_PROTECTED, what,
@@ -993,10 +993,11 @@ static bool watchdog(struct process *p, const char *why) {
     for (const char *t = why; *t && n < sizeof line - 1; t++) line[n++] = *t;
     line[n] = '\0';
     security_alert(p->name, line);
-    static const char *const buttons[3] = { "Quit it", "Sandbox it", "Let it continue" };
-    int c = wm_ask("CRIMSON OS WATCHDOG", text, buttons, 3, 1);
-    if (c == 2) { p->trusted = true; security_log(p->name, "the watchdog was told to let it continue (by you)", true); return true; }
-    if (c == 0) {
+    /* (Ed9 V3.1) "Let it continue" first: Esc (the last button) sandboxes it. */
+    static const char *const buttons[3] = { "Let it continue", "Quit it", "Sandbox it" };
+    int c = wm_ask("CRIMSON OS WATCHDOG", text, buttons, 3, 2);
+    if (c == 0) { p->trusted = true; security_log(p->name, "the watchdog was told to let it continue (by you)", true); return true; }
+    if (c == 1) {
         security_log(p->name, "quit by the watchdog (your choice)", true);
         p->exit_code = 137;
         thread_exit();
@@ -1039,14 +1040,23 @@ static bool private_ok(struct process *p, const char *path) {
     return true;
 }
 
+/* (Ed9 V3.1) A file name a program gives is plain visible characters:
+   no spaces (myfs never allows them anyway), line breaks or control
+   codes, which could make a security question say something else. */
+static bool plain_path(const char *path) {
+    for (const char *c = path; *c; c++) if ((unsigned char)*c < 0x21 || (unsigned char)*c > 0x7E) return false;
+    return true;
+}
+
 static uint64_t sys_files_inner(struct process *p, struct registers *r) {
     char path[FS_PATH_MAX], path2[FS_PATH_MAX];
     if (!get_path(p, r->rdi, path)) return BAD;
+    if (!plain_path(path)) return fs_status(FS_ERR_BAD_NAME);   /* (myfs refuses these names anyway) */
     if (!private_ok(p, path)) { p->refused++; return DENIED; }
-    if (r->rax == SYS_RENAME) {
-        char other[FS_PATH_MAX];
-        if (!get_path(p, r->rsi, other)) return BAD;
-        if (!private_ok(p, other)) { p->refused++; return DENIED; }
+    if (r->rax == SYS_RENAME) {                    /* (Ed9 V3.1) the destination, read once */
+        if (!get_path(p, r->rsi, path2)) return BAD;
+        if (!plain_path(path2)) return fs_status(FS_ERR_BAD_NAME);
+        if (!private_ok(p, path2)) { p->refused++; return DENIED; }
     }
     {
         char abs[FS_PATH_MAX];
@@ -1084,16 +1094,27 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
         const char *verb = r->rax == SYS_FILE_READ || r->rax == SYS_FILE_INFO ? "read" :
                            listing ? "look in" : "change";
         if (!sandbox_allows(p, path[0] ? path : ".", verb, listing)) return refuse(p);
-        if (r->rax == SYS_RENAME) {
-            if (!get_path(p, r->rsi, path2)) return BAD;
-            if (!sandbox_allows(p, path2, "change", false)) return refuse(p);
-        }
+        if (r->rax == SYS_RENAME && !sandbox_allows(p, path2, "change", false)) return refuse(p);
     }
     bool change = r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_DELETE || r->rax == SYS_MKDIR || r->rax == SYS_RENAME;
     if (change && !may_change(p, path)) return refuse(p);
     if (r->rax == SYS_RENAME) {                    /* both ends of a move */
-        if (!get_path(p, r->rsi, path2)) return BAD;
         if (!may_change(p, path2)) return refuse(p);
+        /* (Ed9 V3.1) A program names the exact new place. Moving "into" a
+           folder that exists would put it somewhere the checks never
+           looked at (a folder moved into "/" became /scripts). Checked
+           only now, after the program was allowed to look there. */
+        struct fs_stat st;
+        if (fs_stat(path2, &st) == FS_OK) return fs_status(FS_ERR_EXISTS);
+        /* And a folder doesn't move into, or out of, a protected place:
+           whatever is inside it would change without being asked about. */
+        char a1[FS_PATH_MAX], a2[FS_PATH_MAX];
+        if (fs_stat(path, &st) == FS_OK && st.is_dir &&
+            security_absolute(path, a1, sizeof a1) && security_absolute(path2, a2, sizeof a2) &&
+            (security_protection_program(a1) || security_protection_program(a2))) {
+            security_log(p->name, "move a folder into or out of a protected place (refused)", false);
+            return refuse(p);
+        }
     }
     if (r->rax == SYS_FILE_WRITE) {                /* how much it writes */
         struct fs_info info;
@@ -1159,7 +1180,6 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
         }
         case SYS_MKDIR:  return fs_status(fs_mkdir(path));
         case SYS_RENAME:                           /* (old path, new path) */
-            if (!get_path(p, r->rsi, path2)) return BAD;
             return fs_status(fs_rename(path, path2));
     }
     return BAD;
@@ -1204,6 +1224,11 @@ static uint64_t sys_win_show(struct process *p, struct registers *r) {
 static uint64_t sys_launch(struct process *p, struct registers *r) {
     char name[FS_PATH_MAX], args[FS_PATH_MAX];
     if (!get_path(p, r->rdi, name) || !get_path(p, r->rsi, args)) return BAD;
+    /* (Ed9 V3.1) A command for a terminal is one line of plain characters:
+       a line break would run a second command the question never showed,
+       and key codes (arrows, Delete) could change it as it's typed. */
+    if (r->rdx == 1)
+        for (const char *c = name; *c; c++) if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7E) return BAD;
     char what[FS_PATH_MAX + 48];
     size_t n = 0;
     const char *head = r->rdx == 1 ? "type this into a new terminal: " : "start ";
@@ -1497,6 +1522,7 @@ void syscall_handler(struct registers *r) {
             char path[FS_PATH_MAX], abs[FS_PATH_MAX];
             if (!get_path(p, r->rdi, path) || !security_absolute(path, abs, sizeof abs)) { r->rax = BAD; return; }
             if (p->sandboxed || security_protection(abs) == 2) { security_log(p->name, "install a program", false); r->rax = (uint64_t)refuse(p); return; }
+            if (!private_ok(p, abs)) { p->refused++; r->rax = DENIED; return; }   /* (Ed9 V3.1) not another program's private files */
             r->rax = (uint64_t)(int64_t)programs_install(abs, p->name);
             return;
         }
@@ -1610,9 +1636,19 @@ void cmd_sandbox(const char *args) {
     }
     bool off = strncmp(args, "off ", 4) == 0;
     if (off) args += 4;
+    if (off && !security_shell_typed("sandbox off")) return;      /* (Ed9 V3.1) */
     mutex_lock(&proc_lock);
     struct process *q = find_program(args);
     if (!q) { mutex_unlock(&proc_lock); kprint("usage: sandbox <id or name>   or   sandbox off <id or name>   ('programs' lists them)\n"); return; }
+    if (off && q->level != L_NONE) {
+        /* (Ed9 V3.1) One you installed in a sandbox: the same question as
+           the Monitor's "Let out of sandbox". */
+        int id = q->thread;
+        mutex_unlock(&proc_lock);
+        if (!wm_running()) { kprint("Letting it out needs the desktop, to ask you there. It stays in its sandbox.\n"); return; }
+        kprint(process_action(id, PA_UNSANDBOX) ? "It's out of the sandbox for this run.\n" : "It stays in its sandbox.\n");
+        return;
+    }
     q->sandboxed = !off;
     if (off) q->level = L_NONE;
     q->nhanded = 0;
@@ -1712,7 +1748,7 @@ bool process_action(int id, int action) {
     if (action == PA_QUIT) ok = thread_kill(id);
     if (action == PA_SANDBOX) make_sandbox_folder(name);
     static const char *const said[] = { "quit (from the Monitor)", "sandboxed (from the Monitor)",
-                                        "let out of the sandbox (from the Monitor)", "trusted: the watchdog leaves it alone (from the Monitor)" };
+                                        "let out of the sandbox (by you, after asking)", "trusted: the watchdog leaves it alone (from the Monitor)" };
     if (ok) security_log(name, said[action], true);
     return ok;
 }

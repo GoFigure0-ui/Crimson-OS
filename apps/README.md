@@ -485,3 +485,43 @@ They're built on the Mac by the same x86_64-elf tools in Windows (PE) mode (`tes
 **Uninstalling** also forgets that program's "Always allow" answers, so a different program installed later under the same name starts afresh. Its folder in `/sandbox` still stays.
 
 **Not yet:** files (V4), windows (V5).
+
+## Security fixes after a friend's test (Edition 9 V3.1)
+
+A friend tested Ed8 V9 and built a working attack. A program wrote a startup script, with one "Allow?" click. At the next start, that script ran as the shell and forged a "fully trusted" entry in the installed programs list. The program then ran outside its sandbox at every start. Checking the code against the report found the same weaknesses in Ed9 V3, plus a worse route the report didn't mention: on a disk with no `/scripts` folder, a program could make `/scripts/startup` with no click at all. The analysis and plan are in `plans/security-ed9-v3.1.md`.
+
+Two of the report's findings didn't hold:
+- "The destination of a rename isn't checked": it is, and has been since Ed7 V8. The one click in the attack *was* that check.
+- "A rename hangs forever": no hang was found. Most likely a question was waiting for an answer.
+
+**The startup script.**
+- **Programs can never change it**, not even with your OK. Only you can, typing at the shell or saving it in `edit`.
+- **It's checked at every start.** Crimson keeps the fingerprint of the version you approved (or changed yourself) in `/system/startup.approved`. If the script is different, it isn't run: you see what it says first, and "Don't run it" is the default.
+- **Your first start with V3.1:** any startup script you already have is shown once, because nothing has been approved yet.
+
+**The shell.**
+- **`/system` belongs to Crimson OS.** No shell command changes it, even when typed. Installed programs, permissions and the security log live there.
+- **Commands nobody typed are "unattended".** That means the lines of a script, the startup script, a preset (also when run from the sidebar), and the command a program asks a terminal to run. They can't change `/scripts` or `/presets`, and they can't use `trust`, `install`, `uninstall`, `sandbox off`, `permissions forget`, `format` or `writesec`. Anything a script starts with `bg` stays unattended.
+- **`run name` looks only in `/scripts`.** A file of the same name in the current folder can no longer stand in for your script. To run a script elsewhere, give its path: `run ./name`.
+- **History:** a command a program asked for isn't added to your history, so Up and Enter can't run it again as if you'd typed it.
+
+**Programs.**
+- **No moves "into" folders.** A rename must name the exact new place: moving into a folder that exists is refused. The folder trick that made `/scripts` no longer works, and Crimson OS now makes `/system` and `/scripts` itself at start.
+- **Folders don't move into or out of** `/scripts`, `/presets` or `/system`.
+- **File names are plain characters only.** That rules out line breaks, which could have faked the text of a security question. Commands a program asks a terminal to run are one plain line, with no hidden second line or key codes.
+- **Installed programs are checked again** every time they start:
+  - the file must be the program it was installed as;
+  - an unsigned Windows program is never let out of its sandbox, whatever the list says.
+
+  Installing a new program under an old name forgets the old one's "Always allow" answers.
+
+**The security question.**
+- **No "Always allow"** for changing scripts and presets, or for a program typing into a terminal: you're asked every time. Old "Always allow" answers for these no longer count, and `permissions` doesn't list them.
+- **Keys and clicks wait 0.75 s** after a question appears, so typing that was already going on can't answer it.
+- **The arrow keys stop at the ends**, instead of wrapping round from Deny to Allow. Esc always means the last button, which is every question's "no".
+- **The question always fits on the screen.** Its buttons can't be pushed off it.
+- **The watchdog's question** now has "Sandbox it" as its last button, so Esc sandboxes the program instead of letting it continue.
+
+**Tests:** `attack rename`, `attack startup`, `attack sneaky` and `attack ask` try these ways in and should be refused, or, for `attack ask`, show a question with only "Allow once" and "Deny".
+
+**Not yet:** the programs list itself isn't signed with a key only the kernel holds. Programs and the shell can no longer write it, but a disk changed on another computer could. That's planned for later. Safe mode (hold S at start) skips the startup script and unsigned programs, so it's the way to look at and clean up a system you're unsure about.

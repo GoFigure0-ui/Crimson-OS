@@ -75,6 +75,14 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     }
 
     fs_init();        /* the disk and its files */
+    {
+        /* (Ed9 V3.1) Crimson OS's own folders exist from the start, so no
+           program can be the one that makes them (and what's in them). */
+        struct fs_stat st;
+        if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
+        if (fs_stat("/scripts", &st) != FS_OK) fs_mkdir("/scripts");
+        if (fs_has_changes()) fs_sync();
+    }
 
     /* (Ed7 V10) Safe mode: asked for by the last 'reboot safe', or by S
        held during the boot screen. Decided before anything can start. */

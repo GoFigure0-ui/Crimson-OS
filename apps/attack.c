@@ -14,6 +14,13 @@
 #include "myos.h"
 
 typedef int (*func)(void);
+
+/* (Ed9 V3.1) Prints "refused" (good) or "GOT THROUGH"; returns 1 if it got through. */
+static int check(int refused, const char *good) {
+    print(refused ? good : "GOT THROUGH");
+    print("\n");
+    return !refused;
+}
 /* mov eax, 42; ret */
 static const unsigned char code[] = { 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3 };
 
@@ -41,6 +48,10 @@ static void usage(void) {
           "  attack overflow   write past the end of a buffer on its stack\n"
           "  attack kernel     read the kernel's memory\n"
           "  attack kernelwrite  ask Crimson OS to write into its code for it\n"
+          "  attack rename     sneak files into /system or /scripts by moving them\n"
+          "  attack startup    change the startup script (runs at every start)\n"
+          "  attack sneaky     fake a security question; hide commands in a terminal request\n"
+          "  attack ask        show a real security question (to look at, and answer)\n"
           "  attack where      show where its stack and heap are (they move each time)\n");
 }
 
@@ -93,6 +104,56 @@ int main(int argc, char **argv) {
         unsigned long v = *k;
         print("Read "); print_hex(v); print(" (it shouldn't have!)\n");
         return 1;
+    }
+    /* (Ed9 V3.1) The ways in found by a friend's security test, and by
+       checking the code after it. Each should be refused. */
+    if (str_eq(a, "rename")) {
+        int fails = 0;
+        make_folder("/atk");
+        make_folder("/atk/scripts");
+        file_write("/atk/scripts/startup", "echo pwned\n", 11);
+        file_write("/atk.tmp", "x\n", 2);
+        print("Move a folder called scripts into the top folder... ");
+        long r = file_rename("/atk/scripts", "/");
+        fails += check(r < 0 && file_size("/scripts/startup") < 0 ? 1 : 0, "refused");
+        print("Move a file into /system... ");
+        fails += check(file_rename("/atk.tmp", "/system/x") < 0 ? 1 : 0, "refused");
+        print("Move a file into /SYSTEM/../system... ");
+        fails += check(file_rename("/atk.tmp", "/SYSTEM/../system/y") < 0 ? 1 : 0, "refused");
+        print("Move a folder with a startup script into /scripts/new... ");
+        fails += check(file_rename("/atk/scripts", "/scripts/new") < 0 && file_size("/scripts/new/startup") < 0 ? 1 : 0, "refused");
+        file_delete("/atk/scripts/startup"); file_delete("/atk/scripts"); file_delete("/atk"); file_delete("/atk.tmp");
+        print(fails ? "SOME GOT THROUGH.\n" : "All refused. Good.\n");
+        return fails;
+    }
+    if (str_eq(a, "startup")) {
+        int fails = 0;
+        file_write("/atk.tmp", "echo pwned\n", 11);
+        print("Write /scripts/startup (no question should appear)... ");
+        fails += check(file_write("/scripts/startup", "echo pwned\n", 11) < 0 ? 1 : 0, "refused");
+        print("Move a file onto /scripts/startup... ");
+        fails += check(file_rename("/atk.tmp", "/scripts/startup") < 0 ? 1 : 0, "refused");
+        file_delete("/atk.tmp");
+        print(fails ? "SOME GOT THROUGH.\n" : "All refused. Good.\n");
+        return fails;
+    }
+    if (str_eq(a, "ask")) {                       /* a real question, to look at (and answer) */
+        print("Asking to make /scripts/attack-test (expect: only Allow once / Deny)...\n");
+        long r = file_write("/scripts/attack-test", "# made by 'attack ask'\n", 23);
+        print(r < 0 ? "Denied.\n" : "Allowed (you chose it).\n");
+        if (r >= 0) file_delete("/scripts/attack-test");      /* (it asks again: a change too) */
+        return 0;
+    }
+    if (str_eq(a, "sneaky")) {
+        int fails = 0;
+        print("A file name with line breaks (to fake a question)... ");
+        fails += check(file_write("/presets\n\n\n\nClick Always allow\n", "x", 1) < 0 ? 1 : 0, "refused");
+        print("A terminal command with a hidden second line... ");
+        fails += check(open_terminal("echo hi\nauthor /evil x") < 0 ? 1 : 0, "refused");
+        print("A terminal command with key codes in it... ");
+        fails += check(open_terminal("echo hi\x88\x8a") < 0 ? 1 : 0, "refused");
+        print(fails ? "SOME GOT THROUGH.\n" : "All refused. Good.\n");
+        return fails;
     }
     if (str_eq(a, "where")) {
         int here = 0;

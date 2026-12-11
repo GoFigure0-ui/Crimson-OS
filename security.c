@@ -11,6 +11,8 @@
 #include "timer.h"
 #include "wm.h"
 #include "rtc.h"
+#include "heap.h"
+#include "signing.h"
 
 #define NAME_LEN 32
 
@@ -20,6 +22,9 @@ bool security_absolute(const char *path, char *out, size_t max) {
     size_t n = 0;
     if (path[0] != '/') {                          /* relative: start from the thread's folder */
         fs_cwd(whole, FS_PATH_MAX);
+        /* (Ed9 V3.1) A folder too deep is cut to "/...": the path would
+           be checked against the wrong place, so don't guess. */
+        if (whole[0] == '/' && whole[1] == '.' && whole[2] == '.' && whole[3] == '.' && (whole[4] == '/' || !whole[4])) return false;
         n = strlen(whole);
         whole[n++] = '/';
     }
@@ -65,6 +70,103 @@ int security_protection(const char *abs_path) {
     if (within(abs_path, "/system")) return 2;
     if (within(abs_path, "/scripts") || within(abs_path, "/presets")) return 1;
     return 0;
+}
+
+/* (Ed9 V3.1) For programs: the startup script runs as you at every start,
+   so no program may change it, even with your OK (only you, at the shell). */
+bool security_is_startup(const char *abs_path) { return within(abs_path, STARTUP_PATH); }
+int security_protection_program(const char *abs_path) {
+    if (security_is_startup(abs_path)) return 2;
+    return security_protection(abs_path);
+}
+
+/* ---------- The shell's own limits (Ed9 V3.1) ----------
+   The shell is you, so it may do almost anything. Two limits:
+   - /system belongs to Crimson OS: the shell never changes it, typed or
+     not (installed programs, permissions, the log live there);
+   - a shell running commands nobody typed (a script, the startup
+     script, a preset, a command a program asked for) can't change
+     /scripts or /presets either. */
+bool security_shell_may_change(const char *path) {
+    char abs[FS_PATH_MAX];
+    if (!security_absolute(path, abs, sizeof abs)) { kprint("Can't tell where that is.\n"); return false; }
+    int level = security_protection(abs);
+    if (level == 2) {
+        kprint("/system belongs to Crimson OS: the shell can't change it.\n");
+        security_log("shell", thread_unattended() ? "change /system (refused; from a script)" : "change /system (refused)", false);
+        return false;
+    }
+    if (level == 1 && thread_unattended()) {
+        kprint("Only you, typing, can change "); kprint(abs); kprint(" (not a script or a program's command).\n");
+        char what[FS_PATH_MAX + 40] = "change ";
+        size_t n = strlen(what);
+        for (size_t i = 0; abs[i] && n < sizeof what - 30; i++) what[n++] = abs[i];
+        const char *tail = " (refused: not typed)";
+        for (size_t i = 0; tail[i]; i++) what[n++] = tail[i];
+        what[n] = '\0';
+        security_log("shell", what, false);
+        security_alert("shell", "a script or a program's command tried to change a protected place");
+        return false;
+    }
+    return true;
+}
+
+/* Commands that change trust or safety (trust, sandbox off, install, ...):
+   only when typed. */
+bool security_shell_typed(const char *command) {
+    if (!thread_unattended()) return true;
+    kprint("'"); kprint(command); kprint("' only works when you type it (not from a script or a program).\n");
+    char what[80] = "";
+    size_t n = 0;
+    for (const char *c = command; *c && n < 40; c++) what[n++] = *c;
+    const char *tail = " (refused: not typed)";
+    for (size_t i = 0; tail[i]; i++) what[n++] = tail[i];
+    what[n] = '\0';
+    security_log("shell", what, false);
+    return false;
+}
+
+/* ---------- The startup script's fingerprint (Ed9 V3.1) ----------
+   /system/startup.approved holds the SHA-256 of the startup script you
+   last approved (or changed yourself, typing). Anything else that
+   changed it (another system, an old version of Crimson OS, a disk
+   edited elsewhere) gets it shown to you at the next start first. */
+#define STARTUP_APPROVED "/system/startup.approved"
+static bool startup_sha(uint8_t out[32]) {
+    uint64_t size;
+    if (fs_size(STARTUP_PATH, &size) != FS_OK || size > (1u << 20)) return false;
+    char *text = kmalloc((size_t)size + 1);
+    if (!text) return false;
+    size_t got = 0;
+    bool ok = fs_read(STARTUP_PATH, 0, text, (size_t)size, &got) == FS_OK;
+    if (ok) sha256(text, got, out);
+    kfree(text);
+    return ok;
+}
+
+void security_startup_approve(void) {
+    uint8_t sha[32];
+    if (!startup_sha(sha)) { fs_delete(STARTUP_APPROVED); return; }
+    struct fs_stat st;
+    if (fs_stat("/system", &st) != FS_OK) fs_mkdir("/system");
+    fs_write(STARTUP_APPROVED, sha, 32);
+    if (fs_has_changes()) fs_sync();
+}
+
+bool security_startup_approved(void) {
+    uint8_t sha[32], want[32];
+    size_t got = 0;
+    if (!startup_sha(sha)) return false;
+    if (fs_read(STARTUP_APPROVED, 0, want, 32, &got) != FS_OK || got != 32) return false;
+    return memcmp(sha, want, 32) == 0;
+}
+
+/* After the typed shell changed something: if it was (or may have
+   held) the startup script, that's the version you approved. */
+void security_shell_changed(const char *path) {
+    char abs[FS_PATH_MAX];
+    if (thread_unattended() || !security_absolute(path, abs, sizeof abs)) return;
+    if (security_is_startup(abs) || within(STARTUP_PATH, abs)) security_startup_approve();
 }
 
 /* ---------- The log ---------- */
@@ -253,20 +355,32 @@ void security_request_safe(void) {
 bool security_ask(const char *name, uint32_t perm, const char *what, const char *why) {
     mutex_lock(&perm_lock);
     load_remembered();
+    /* (Ed9 V3.1) Changing scripts and typing commands into a terminal are
+       too powerful to allow forever: those are asked every time. */
+    bool rememberable = !(perm & (PERM_PROTECTED | PERM_TERMINAL));
     uint32_t *r = remembered_for(name, false);
-    bool always = r && (*r & perm) && !safe_mode;      /* (safe mode: always ask) */
+    bool always = rememberable && r && (*r & perm) && !safe_mode;      /* (safe mode: always ask) */
     mutex_unlock(&perm_lock);
     if (always) { security_log(name, what, true); return true; }
 
-    /* "Paint wants to change /scripts/hi." + why */
+    /* "Paint wants to change /scripts/hi." + why. (Ed9 V3.1) The program's
+       name and its text are shown as plain characters only: no line
+       breaks or control codes that could push the real question away. */
     char text[400];
     size_t n = 0;
     const char *parts[] = { name, " wants to ", what, ".", why && *why ? "\n" : "", why ? why : "" };
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
-        for (const char *p = parts[i]; *p && n < sizeof text - 1; p++) text[n++] = *p;
+        for (const char *p = parts[i]; *p && n < sizeof text - 1; p++) {
+            char ch = *p;
+            if (i < 4 && ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7E)) ch = '?';   /* (why: Crimson's own text) */
+            text[n++] = ch;
+        }
     text[n] = '\0';
     static const char *const buttons[3] = { "Allow once", "Always allow", "Deny" };
-    int c = wm_ask("CRIMSON OS SECURITY", text, buttons, 3, 2);
+    static const char *const once[2] = { "Allow once", "Deny" };
+    int c = rememberable ? wm_ask("CRIMSON OS SECURITY", text, buttons, 3, 2)
+                         : wm_ask("CRIMSON OS SECURITY", text, once, 2, 1);
+    if (!rememberable && c == 1) c = 2;           /* (Deny is the second button there) */
     if (c < 0) {                                   /* no desktop to ask on */
         kprint("[Crimson OS refused: "); kprint(name); kprint(" wanted to "); kprint(what); kprint("]\n");
     }
@@ -286,7 +400,11 @@ bool security_ask_once(const char *name, const char *what, const char *why) {
     size_t n = 0;
     const char *parts[] = { name, " wants to ", what, ".", why && *why ? "\n" : "", why ? why : "" };
     for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++)
-        for (const char *p = parts[i]; *p && n < sizeof text - 1; p++) text[n++] = *p;
+        for (const char *p = parts[i]; *p && n < sizeof text - 1; p++) {
+            char ch = *p;                         /* (Ed9 V3.1) plain characters only */
+            if (i < 4 && ((unsigned char)ch < 0x20 || (unsigned char)ch > 0x7E)) ch = '?';
+            text[n++] = ch;
+        }
     text[n] = '\0';
     static const char *const buttons[2] = { "Allow once", "Deny" };
     int c = wm_ask("CRIMSON OS SECURITY", text, buttons, 2, 1);
@@ -321,6 +439,7 @@ void security_forget(const char *name) {
 
 void cmd_permissions(const char *args) {
     while (*args == ' ') args++;
+    if (strncmp(args, "forget", 6) == 0 && !security_shell_typed("permissions forget")) return;   /* (Ed9 V3.1) */
     mutex_lock(&perm_lock);
     load_remembered();
     if (strncmp(args, "forget", 6) == 0) {
@@ -340,6 +459,7 @@ void cmd_permissions(const char *args) {
         if (!remembered[i].perms) continue;
         for (uint32_t bit = 1; bit <= PERM_NETWORK; bit <<= 1) {
             if (!(remembered[i].perms & bit)) continue;
+            if (bit & (PERM_PROTECTED | PERM_TERMINAL)) continue;   /* (Ed9 V3.1) asked every time now */
             kprint("  "); kprint(remembered[i].name); kprint(" may always "); kprint(perm_name(bit)); kputc('\n');
             shown++;
         }

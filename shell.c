@@ -375,7 +375,7 @@ static const struct command commands[] = {
     { "clear",  "clear the screen",                  cmd_clear  },
     { "history", "recent commands, numbered (Up/Down arrows bring them back)", cmd_history },
     { "rerun",  "rerun <number or name>: run a past command or a preset", cmd_rerun },
-    { "run",    "run <script> [words]: run a text file of commands (from here or /scripts)", cmd_run },
+    { "run",    "run <script> [words]: run a script from /scripts (or one elsewhere by its path: ./x)", cmd_run },
     { "apps",   "list the programs on the CD (type a program's name to run it)", cmd_apps },
     { "echo",   "echo <text>: print the text back",  cmd_echo   },
     { "uptime", "time since boot",                   cmd_uptime },
@@ -532,7 +532,9 @@ void shell_preset_each(preset_fn fn, void *ctx) {
         while (b < end && d[b] != ' ') b++;
         size_t c = b;
         while (c < end && d[c] == ' ') c++;
-        if (b > a && !fn(d + a, b - a, d + c, end - c, ctx)) return;
+        bool plain = true;                 /* (Ed9 V3.1) the sidebar types the name: no key codes */
+        for (size_t k = a; k < b; k++) if ((unsigned char)d[k] < 0x21 || (unsigned char)d[k] > 0x7E) plain = false;
+        if (b > a && plain && !fn(d + a, b - a, d + c, end - c, ctx)) return;
         i = end + 1;
     }
 }
@@ -582,6 +584,7 @@ static void print_fs_error(enum fs_result r) {
 
 /* Adds or replaces a preset. */
 static bool preset_set(const char *name, const char *cmd) {
+    if (!security_shell_may_change(PRESET_FILE)) return false;     /* (Ed9 V3.1) not from a script */
     static char buf[PRESET_FILE_MAX];
     struct preset_rebuild r = { name, buf, 0, false };
     shell_preset_each(keep_one, &r);
@@ -602,6 +605,7 @@ static bool preset_set(const char *name, const char *cmd) {
 }
 
 static bool preset_delete(const char *name) {
+    if (!security_shell_may_change(PRESET_FILE)) return false;     /* (Ed9 V3.1) */
     static char buf[PRESET_FILE_MAX];
     struct preset_rebuild r = { name, buf, 0, false };
     shell_preset_each(keep_one, &r);
@@ -732,6 +736,7 @@ static void cmd_rerun(const char *args) {
     }
 
     /* A number from 'history', or a preset name. */
+    bool from_preset = false;
     char cmd[LINE_MAX];
     int32_t number = parse_uint(word);
     if (number >= 0) {
@@ -746,7 +751,7 @@ static void cmd_rerun(const char *args) {
             return;
         }
         memcpy(cmd, h, strlen(h) + 1);
-    } else if (!preset_get(word, cmd)) {
+    } else if (!(from_preset = preset_get(word, cmd))) {
         kprint("No preset called '"); kprint(word);
         kprint("'. (Type 'rerun' to list them.)\n");
         return;
@@ -758,7 +763,12 @@ static void cmd_rerun(const char *args) {
     }
     kprint("-> "); kprint(cmd); kputc('\n');
     rerun_depth++;
+    /* (Ed9 V3.1) A preset is a stored command a program may have changed
+       (with your OK): it runs unattended. One from history you typed. */
+    bool was = thread_unattended();
+    if (from_preset) thread_set_unattended(true);
     run_line(cmd);
+    thread_set_unattended(was);
     rerun_depth--;
 }
 
@@ -837,9 +847,11 @@ static size_t shell_complete(const char *before, const char *word, const char **
         }
         return 0;
     }
-    if (strcmp(words[0], "run") == 0 && count == 1) {      /* scripts in /scripts, then files here */
+    if (strcmp(words[0], "run") == 0 && count == 1) {      /* scripts in /scripts; paths only when given as paths */
         size_t n = scripts_complete(out, max);
-        return n + complete_paths(word, false, out + n, max - n);
+        bool path = false;
+        for (const char *c = word; *c; c++) if (*c == '/') path = true;
+        return path ? n + complete_paths(word, false, out + n, max - n) : n;
     }
     bool folders_only = strcmp(words[0], "cd") == 0 || strcmp(words[0], "rmdir") == 0 ||
                         strcmp(words[0], "list") == 0;
@@ -864,9 +876,10 @@ void shell_run(void) {
         /* Drop trailing spaces (Tab leaves one), so history stays tidy. */
         for (size_t n = strlen(line); n > 0 && line[n - 1] == ' '; n--) line[n - 1] = '\0';
         if (strcmp(line, "exit") == 0 && wm_running()) return;   /* the window closes */
-        history_add(line);
+        if (!thread_unattended()) history_add(line);   /* (Ed9 V3.1) not a program's command: Up+Enter would run it as typed */
         current_line = line;
         run_line(line);
+        thread_set_unattended(false);     /* (Ed9 V3.1) after a program's one command, it's you typing */
         /* Automatic saving: whatever the command changed goes to the disk now. */
         if (fs_has_changes()) save_files();
     }

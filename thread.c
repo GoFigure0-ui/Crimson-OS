@@ -32,6 +32,7 @@ struct thread {
     bool     system;              /* part of Crimson OS (desktop, Monitor): can't be stopped */
     void    *console;             /* where it prints (NULL: the main console) */
     uint32_t cwd;                 /* current folder (0: the top) */
+    bool     unattended;          /* (Ed9 V3.1) its shell runs commands nobody typed (a script, startup, a program's request) */
     /* The SSE (floating-point) registers while not running, saved with
        FXSAVE. Only the AI (llm.c) uses them; the rest of the kernel is
        built without floating point. */
@@ -115,6 +116,7 @@ int thread_create(const char *name, void (*fn)(void *), void *arg) {
     if (running) {                            /* inherit the creator's window and folder */
         t->console = threads[current].console;
         t->cwd = threads[current].cwd;
+        t->unattended = threads[current].unattended;   /* (Ed9 V3.1) "bg" inside a script stays unattended */
     }
 
     /* The made-up interrupted state, near the top of the new stack. */
@@ -181,6 +183,8 @@ static bool alive(const struct thread *t) {
 void    *thread_console(void)         { return running ? threads[current].console : NULL; }
 void     thread_set_console(void *c)  { threads[current].console = c; }
 uint32_t thread_cwd(void)             { return threads[current].cwd; }
+bool thread_unattended(void)         { return threads[current].unattended; }
+void thread_set_unattended(bool on)  { threads[current].unattended = on; }
 void     thread_set_cwd(uint32_t d)   { threads[current].cwd = d; }
 void     thread_set_name(const char *n) { copy_name(threads[current].name, n); }
 

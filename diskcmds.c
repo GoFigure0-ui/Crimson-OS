@@ -8,6 +8,8 @@
 #include "ata.h"
 #include "console.h"
 #include "string.h"
+#include "security.h"
+#include "thread.h"
 
 /* Parses a decimal number at *s and advances past it and any spaces after. */
 static bool parse_number(const char **s, uint32_t *out) {
@@ -89,6 +91,7 @@ void cmd_disk_read(const char *args) {
 
 /* Replaces a whole sector with the given text followed by zeros. */
 void cmd_disk_write(const char *args) {
+    if (!security_shell_typed("writesec")) return;        /* (Ed9 V3.1) raw writes get round every check */
     uint32_t lba;
     const char *text = args;
     if (!parse_number(&text, &lba) || *text == '\0') {

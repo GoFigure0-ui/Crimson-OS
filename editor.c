@@ -24,6 +24,7 @@
 #include "string.h"
 #include "ui.h"
 #include "thread.h"
+#include "security.h"
 
 /* The screen's size depends on the mode (80x25 in text mode). */
 #define TEXT_ROWS   ((int)console_rows() - 3)   /* screen rows 1 .. rows-3 */
@@ -368,10 +369,18 @@ static bool ask(const char *question, char *answer, size_t max) {
 /* ---------- Commands ---------- */
 static bool save(void) {
     move_gap(length());                     /* make the text one piece */
+    /* (Ed9 V3.1) The editor is you typing, but /system is Crimson's. */
+    char abs[FS_PATH_MAX];
+    if (!security_absolute(path, abs, sizeof abs) || security_protection(abs) == 2 ||
+        (security_protection(abs) == 1 && thread_unattended())) {
+        set_message("Couldn't save: ", "that place is Crimson OS's own (or this isn't you typing)");
+        return false;
+    }
     enum fs_result r = fs_write(path, buf, length());
     if (r == FS_OK) r = fs_sync();
     if (r != FS_OK) { set_message("Couldn't save: ", fs_error_string(r)); return false; }
     modified = false;
+    security_shell_changed(path);           /* (Ed9 V3.1) you saved the startup script: approved */
     char m[64];
     size_t n = 0;
     const char *a = "Saved ";

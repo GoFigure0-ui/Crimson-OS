@@ -11,6 +11,8 @@
 #include "string.h"
 #include "timer.h"
 #include "heap.h"
+#include "security.h"
+#include "thread.h"
 
 /* Copies the first word of args into out and points *rest at what follows.
    Returns false if there is no word or it's too long to be a file name. */
@@ -134,8 +136,9 @@ static void write_or_append(const char *args, bool append, const char *usage) {
     memcpy(line, text, len);
     line[len++] = '\n';
 
+    if (!security_shell_may_change(name)) return;          /* (Ed9 V3.1) */
     enum fs_result r = append ? fs_append(name, line, len) : fs_write(name, line, len);
-    if (r == FS_OK) kprint(append ? "Appended.\n" : "Saved.\n");
+    if (r == FS_OK) { kprint(append ? "Appended.\n" : "Saved.\n"); security_shell_changed(name); }
     else report(r);
 }
 
@@ -153,8 +156,9 @@ void cmd_fs_delete(const char *args) {
         kprint("usage: delete <file>\n");
         return;
     }
+    if (!security_shell_may_change(name)) return;          /* (Ed9 V3.1) */
     enum fs_result r = fs_delete(name);
-    if (r == FS_OK) kprint("Deleted.\n");
+    if (r == FS_OK) { kprint("Deleted.\n"); security_shell_changed(name); }
     else report(r);
 }
 
@@ -166,8 +170,22 @@ void cmd_fs_rename(const char *args) {
         kprint("usage: rename <old name> <new name or folder>\n");
         return;
     }
+    /* (Ed9 V3.1) Both ends, and where it really ends up: moving into a
+       folder puts it inside, under its own name. */
+    char final[FS_PATH_MAX];
+    struct fs_stat st;
+    size_t nl = strlen(new_name);
+    memcpy(final, new_name, nl + 1);
+    if (fs_stat(new_name, &st) == FS_OK && st.is_dir) {
+        const char *base = old_name;
+        for (const char *p = old_name; *p; p++) if (*p == '/' && p[1]) base = p + 1;
+        size_t bl = strlen(base);
+        if (nl + 1 + bl < sizeof final) { final[nl] = '/'; memcpy(final + nl + 1, base, bl + 1); }
+    }
+    if (!security_shell_may_change(old_name) || !security_shell_may_change(new_name) ||
+        !security_shell_may_change(final)) return;
     enum fs_result r = fs_rename(old_name, new_name);
-    if (r == FS_OK) kprint("Renamed.\n");
+    if (r == FS_OK) { kprint("Renamed.\n"); security_shell_changed(old_name); security_shell_changed(final); }
     else report(r);
 }
 
@@ -198,6 +216,7 @@ static void copy_file(const char *args, uint8_t *copy_buf) {
         if (fs_stat(to, &st) == FS_OK) { report(FS_ERR_EXISTS); return; }
     }
 
+    if (!security_shell_may_change(to)) return;            /* (Ed9 V3.1) where it really goes */
     struct fs_info info;
     fs_get_info(&info);
     if (size > info.free_bytes) { report(FS_ERR_NO_SPACE); return; }
@@ -212,6 +231,7 @@ static void copy_file(const char *args, uint8_t *copy_buf) {
     }
     if (r != FS_OK) { report(r); fs_delete(to); return; }
     kprint("Copied ("); print_size(size); kprint(").\n");
+    security_shell_changed(to);
 }
 
 void cmd_fs_save(const char *args) {
@@ -225,6 +245,7 @@ void cmd_fs_save(const char *args) {
 }
 
 void cmd_fs_format(const char *args) {
+    if (!security_shell_typed("format")) return;          /* (Ed9 V3.1) never from a script */
     if (strcmp(args, "yes") != 0) {
         kprint("This erases every file on the disk. Type 'format yes' to go ahead.\n");
         return;
@@ -255,6 +276,7 @@ static uint8_t pattern_byte(uint64_t pos) {
 
 static void self_test(uint8_t *copy_buf) {
     const char *name = "fstest.tmp";
+    if (!security_shell_may_change(name)) return;          /* (Ed9 V3.1: it writes in the current folder) */
     struct fs_info info;
     fs_get_info(&info);
     if (!info.ready) { report(FS_ERR_NOT_READY); return; }
@@ -299,12 +321,14 @@ static void self_test(uint8_t *copy_buf) {
 void cmd_fs_mkdir(const char *args) {
     char path[FS_PATH_MAX];
     if (!first_word(args, path, sizeof(path), NULL)) { kprint("usage: mkdir <folder>\n"); return; }
+    if (!security_shell_may_change(path)) return;          /* (Ed9 V3.1) */
     report(fs_mkdir(path));
 }
 
 void cmd_fs_rmdir(const char *args) {
     char path[FS_PATH_MAX];
     if (!first_word(args, path, sizeof(path), NULL)) { kprint("usage: rmdir <folder>   (it must be empty)\n"); return; }
+    if (!security_shell_may_change(path)) return;          /* (Ed9 V3.1) */
     report(fs_rmdir(path));
 }
 

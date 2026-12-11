@@ -456,6 +456,7 @@ static bool valid_name(const char *name) {
     size_t len = strlen(name);
     if (len == 0 || len >= FS_NAME_MAX) return false;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    if (strcmp(name, "...") == 0) return false;   /* (Ed9 V3.1) "/..." means "too deep to show" */
     for (size_t i = 0; i < len; i++) {
         char c = name[i];
         if (c <= ' ' || c > '~' || c == '/') return false;  /* printable, no spaces or '/' */

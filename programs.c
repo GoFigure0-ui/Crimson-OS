@@ -408,6 +408,9 @@ int programs_install(const char *path, const char *asked_by) {
     sha256(k.data, k.size, e.sha);
     pkg_free(&k);
 
+    /* (Ed9 V3.1) A new program under an old name starts afresh: none of
+       the old one's "Always allow" answers. */
+    if (replacing) security_forget(name);
     mutex_lock(&lock);
     at = find(name);
     if (at < 0) at = count++;
@@ -470,11 +473,22 @@ const char *programs_load(const char *name, struct loaded_program *out) {
     int kind = pkg_check(&k);
     if (kind == P_BROKEN || kind == P_BAD) { pkg_free(&k); return "its signature no longer matches: it has been changed"; }
     if (kind != P_SIGNED && memcmp(sha, e.sha, 32)) { pkg_free(&k); return "it has changed since you installed it"; }
+    /* (Ed9 V3.1) The package must be the one this name was installed as. */
+    char inside[32];
+    clean(inside, k.h.name, sizeof inside);
+    if (strcmp(inside, name) != 0) { pkg_free(&k); return "its file belongs to a different program"; }
     out->pages = k.pages;
     out->npages = k.npages;
     out->elf = k.data + PACKAGE_HEADER;
     out->elf_size = k.h.program_size;
     out->trust = kind == P_SIGNED ? TRUST_SIGNED : (e.trust == TRUST_SIGNED ? TRUST_STRICT : e.trust);   /* (signed once, not now: careful) */
+    /* (Ed9 V3.1) The rules are checked again here, where they count, not
+       only when installing: an unsigned Windows program is never out of a
+       sandbox, whatever the list says. */
+    if (kind != P_SIGNED && k.h.format == PKG_WINDOWS && out->trust == TRUST_FULL) {
+        out->trust = TRUST_MILD;
+        security_log(name, "listed as fully trusted, but an unsigned Windows program: run in the mild sandbox", false);
+    }
     return NULL;
 }
 
@@ -488,6 +502,7 @@ static void say_result(const char *name, int r) {
 
 void cmd_install(const char *args) {
     while (*args == ' ') args++;
+    if (!security_shell_typed("install")) return;          /* (Ed9 V3.1) */
     if (!*args) { kprint("usage: install <file.crimson or file.exe>   (installs a downloaded program; you'll be asked)\n"); return; }
     char abs[FS_PATH_MAX];
     if (!security_absolute(args, abs, sizeof abs) || security_protection(abs) == 2) { kprint("Can't use that file.\n"); return; }
@@ -502,6 +517,7 @@ void cmd_install(const char *args) {
 
 void cmd_uninstall(const char *args) {
     while (*args == ' ') args++;
+    if (!security_shell_typed("uninstall")) return;        /* (Ed9 V3.1) */
     if (!*args) { kprint("usage: uninstall <name>   ('installed' lists them)\n"); return; }
     int r = programs_uninstall(args, true);
     if (r) say_result(args, r); else kprint("Removed.\n");
@@ -529,6 +545,7 @@ void cmd_installed(const char *args) {
 
 void cmd_trust(const char *args) {
     while (*args == ' ') args++;
+    if (!security_shell_typed("trust")) return;            /* (Ed9 V3.1) */
     char name[32];
     size_t n = 0;
     while (args[n] && args[n] != ' ' && n < sizeof name - 1) { name[n] = args[n]; n++; }

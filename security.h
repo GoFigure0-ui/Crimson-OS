@@ -35,6 +35,22 @@ bool security_absolute(const char *path, char *out, size_t max);
 /* 0 = anyone may change it, 1 = protected (ask), 2 = the kernel's alone. */
 int security_protection(const char *abs_path);
 
+/* ---------- Ed9 V3.1 (after a friend's security test) ---------- */
+#define STARTUP_PATH "/scripts/startup"
+bool security_is_startup(const char *abs_path);
+/* For programs: as security_protection, but the startup script is 2. */
+int  security_protection_program(const char *abs_path);
+/* The shell: never /system; /scripts and /presets only when typed (not
+   from a script, startup, a preset or a program's command). Says why if not. */
+bool security_shell_may_change(const char *path);
+/* Commands that change trust or safety work only when typed. */
+bool security_shell_typed(const char *command);
+/* After the typed shell changed `path`: if that's the startup script, it's approved. */
+void security_shell_changed(const char *path);
+/* The startup script's fingerprint, as last approved by you. */
+void security_startup_approve(void);
+bool security_startup_approved(void);
+
 /* Asks the user whether program `name` may do `what` (one line, shown in
    the question). True = allowed. `perm` is the PERM_ bit; if the user
    picked "Always allow" before, it's allowed without asking. */

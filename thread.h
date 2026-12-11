@@ -59,6 +59,11 @@ void thread_protect(void);
 void    *thread_console(void);
 void     thread_set_console(void *console);
 uint32_t thread_cwd(void);
+/* (Ed9 V3.1) Is this thread's shell running commands nobody typed? Set
+   while a script, the startup script, a preset or a program-requested
+   command runs; such a shell may not change protected places or trust. */
+bool     thread_unattended(void);
+void     thread_set_unattended(bool on);
 void     thread_set_cwd(uint32_t folder);
 void     thread_reset_all_cwd(void);                 /* after a format */
 bool     thread_cwd_in_use(uint32_t folder);         /* someone is "in" it */
