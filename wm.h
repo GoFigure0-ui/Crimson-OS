@@ -36,6 +36,12 @@ void      wm_window_changed(int id, int x, int y, int w, int h);   /* redraw tha
    and h are 0); 1 if the window has another size by now, -1 if it's gone. */
 int       wm_window_put(int id, const uint32_t *src, int pw, int ph, int x, int y, int w, int h);
 void      wm_close_seen(int id);                         /* the program got its close event */
+/* (Ed9 V10) A program's extra windows: opened without moving its threads
+   to them, and kept until the program closes them (or ends). */
+int       wm_open_extra_window(int w, int h, const char *title, bool resizable);
+void      wm_close_window(int id);
+void     *wm_window_console(int id);                     /* its keys */
+void      wm_set_window_title(int id, const char *title);
 /* A program asks for a new terminal with `command` typed into it. */
 bool      wm_request_terminal(const char *command);
 

@@ -864,3 +864,61 @@ When a Windows program does something the CPU stops (touches memory that isn't t
 - **Faults in a function's epilogue:** these are unwound as if they were in its body.
 - **Debuggers:** there's no debugger, so a breakpoint is just reported.
 - **A saved compatibility log** (the plan's idea) isn't there yet.
+
+## A wider GUI for Windows programs (Edition 9 V10)
+
+Windows programs can now have several windows, dialogs, and Windows' standard controls: buttons, text boxes, labels and lists. That's enough for a small Notepad, a calculator dialog or a settings window.
+
+**In the kernel** (`process.c`, `wm.c`, `keyboard.c`):
+- **Several windows per program.** A program may have up to 8 windows, by number. Number 0 is its first, as before: its threads' keys go there.
+- **Extra windows** (dialogs, a second window) are real Crimson windows, with their own title, close box and taskbar entry, and their own keyboard focus. They stay until the program closes them, or ends.
+- **New system calls:** `SYS_WIN_NEW`, `SYS_WIN_SIZE`, `SYS_WIN_PUT`, `SYS_WIN_RETITLE` and `SYS_WIN_CLOSE` (`window_new`, `window_put` and friends in libmyos).
+- **Events say which window they came from** (`EVENT_WINDOW(e)`). For a program with one window nothing changes.
+- **Modifier keys.** Both keyboard drivers now track Shift, Ctrl and Alt, and `SYS_KEY_MODS` says which are held.
+
+**In winrun:**
+- **user32 is rewritten** (`apps/winrun/user32.c`) for any number of windows:
+  - top-level windows, each a Crimson window, and child windows, each drawn in its own rectangle of its top-level window's picture;
+  - messages go to the window under the pointer, or to the one that captured the mouse (`SetCapture`);
+  - keys go to the control with the keyboard focus (`SetFocus`, `WM_SETFOCUS`/`WM_KILLFOCUS`);
+  - `EnableWindow`, `GetWindow`, `EnumChildWindows`, `MapWindowPoints` and the rest of the family;
+  - text in the A and W functions is converted when a program talks to a window made the other way;
+  - `GetKeyState` answers as of the key being handled, so Shift+8 is `*`.
+- **gdi32:** a control draws through a "view" of its window's picture, so it can't draw outside its rectangle. Each window has its own DCs.
+- **The standard controls** (`apps/winrun/controls.c`):
+  - **BUTTON:** push buttons, the default button, check boxes, radio buttons that clear each other in a group, and group boxes;
+  - **STATIC:** text, wrapped, left, centred or right;
+  - **EDIT:** one line or many. Typing, the arrow keys, Home/End, Page Up/Down, selecting with the mouse or Shift, and cut, copy and paste through Crimson's clipboard. Also read-only, password and number-only boxes, right-aligned ones, and the usual `EM_` messages.
+  - **LISTBOX:** sorted or not, picking with the mouse, the keys or a letter, scrolling with the wheel, and the usual `LB_` messages.
+  
+  They tell their parent what happened with `WM_COMMAND`, as on Windows, and can be subclassed.
+- **Dialogs and resources** (`apps/winrun/dialog.c`):
+  - **Resources:** the program's own resources (`.rsrc`): `FindResource`/`LoadResource`, and `LoadString` for string tables.
+  - **Dialog templates,** both kinds (`DLGTEMPLATE` and `DLGTEMPLATEEX`), for `DialogBoxParam`, `CreateDialogParam` and their Indirect forms.
+  - **The dialog keys:** `EndDialog` and `IsDialogMessage`. Tab and Shift+Tab move between controls, the arrow keys between buttons, Enter presses the default button, and Esc is Cancel.
+  - **Helpers:** `GetDlgItem`, `Get/SetDlgItemText`, `Get/SetDlgItemInt`, `CheckDlgButton`, `CheckRadioButton` and their family.
+- **MessageBox is a real dialog** now, in a window of its own, with every set of buttons and the default button chosen.
+- **The clipboard:** `OpenClipboard`, `SetClipboardData` and `GetClipboardData` for `CF_TEXT` and `CF_UNICODETEXT`, on Crimson's own clipboard.
+- **comdlg32's Open and Save As boxes** (`GetOpenFileName`, `GetSaveFileName`):
+  - a folder, its folders and the files matching the program's filter, and a name;
+  - the default extension added;
+  - "replace it?" for Save, and "must exist" for Open.
+  
+  The box shows only what the program may see. In a sandbox, opening a file elsewhere asks you first, as always.
+
+**Try it** (built unchanged by MinGW-w64):
+- **`ctlwin`** has every kind of control, a second window that closes by itself, and an About box.
+- **`notewin`** is a small Notepad:
+  - Ctrl+S saves (Save As the first time);
+  - Ctrl+O opens;
+  - Ctrl+N starts again;
+  - cut, copy and paste work;
+  - closing with unsaved changes asks first.
+- **`calcwin`** is a calculator made of a dialog from its own resource file (`calcwin.rc`). Click the buttons, or type: Shift+8 is ×, Shift+= is +, Enter is =, Esc clears.
+
+**Not yet:**
+- **Menus:** `CreateMenu`, menu bars and accelerators aren't there yet.
+- **Other controls:** combo boxes, scroll bars and the common controls (comctl32: list views, tree views, toolbars) aren't there.
+- **Fonts:** Crimson's 8x16 font is used for everything, whatever font a dialog asks for.
+- **Window placement:** Crimson places top-level windows itself. A program asking to move or resize one is noted, but the window stays where you put it.
+- **Undo** in text boxes.

@@ -92,6 +92,8 @@ DWORD win_thread_id(void);
 extern const struct win_module pthread_module;
 /* (Ed9 V9) exc.c: exceptions and crash reports. */
 extern const struct win_module exc_module, ucrt_more_module;
+extern const struct win_module dialog_module;            /* (Ed9 V10) dialog.c */
+void win_rsrc_setup(u64 rva, u64 size);
 extern int win_gui;                     /* a Windows GUI program (subsystem 2) */
 void win_exc_setup(u64 pdata_rva, u64 pdata_size);
 void win_exc_start(void);
@@ -187,10 +189,22 @@ extern unsigned k32_output_cp;                                  /* console outpu
 extern int k32_eof_typed;                                       /* Ctrl+Z/Ctrl+D ended the console's input */
 
 /* ---------- (Ed9 V6) gdi32.c, for user32.c ---------- */
-struct gpic { int w, h; unsigned *px; int bottom_up; };   /* bottom_up: rows stored bottom first (DIBs) */
-void   gdi_set_window(unsigned *px, int w, int h);        /* the window's picture (its client area) */
-int    gdi_take_dirty(int *x, int *y, int *w, int *h);    /* what was drawn on it since the last time */
-HANDLE gdi_window_dc(void);
+/* A picture GDI draws on: a bitmap's, a window's client area, or (Ed9
+   V10) a view into a window's picture: one of its controls, drawn in
+   place and kept inside its rectangle (px points at its corner, rows are
+   `stride` pixels apart). A window's picture notes what was drawn on it
+   (`track`); a view notes it on its root. */
+struct gpic {
+    int w, h; unsigned *px; int bottom_up;               /* bottom_up: rows stored bottom first (DIBs) */
+    int stride;                                          /* 0: w */
+    struct gpic *root; int rx, ry;                       /* a view: where it is in its root */
+    int track, dirty, dx0, dy0, dx1, dy1;                /* a window's: the part drawn since last taken */
+};
+HANDLE gdi_dc_for(struct gpic *view);                    /* a DC drawing on it (GetDC, BeginPaint) */
+void   gdi_dc_free(HANDLE dc);                           /* (ReleaseDC, EndPaint) */
+int    gdi_take_dirty(struct gpic *win, int *x, int *y, int *w, int *h);
+int    gdi_text(HANDLE dc, int x, int y, const char *s, int n, unsigned rgb);   /* (n < 0: all of it) characters drawn */
+void   gdi_frame(HANDLE dc, int l, int t, int r, int b, unsigned rgb);
 int    gdi_brush_color(HANDLE brush, unsigned *rgb);      /* 0 = no brush (or a null one) */
 int    gdi_fill(HANDLE dc, const LONG *rc, unsigned rgb);
 

@@ -1,0 +1,37 @@
+// calcwin.rc — (Ed9 V10) the calculator's dialog and its strings, as
+// resources (compiled by windres into the .exe's .rsrc section).
+#include <windows.h>
+
+#define IDD_CALC 100
+#define IDC_SHOW 150
+
+IDD_CALC DIALOGEX 0, 0, 160, 166
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Calculator"
+FONT 9, "Segoe UI"
+BEGIN
+    EDITTEXT        IDC_SHOW, 8, 8, 144, 16, ES_RIGHT | ES_READONLY
+    PUSHBUTTON      "7", 207, 8, 32, 32, 24
+    PUSHBUTTON      "8", 208, 45, 32, 32, 24
+    PUSHBUTTON      "9", 209, 82, 32, 32, 24
+    PUSHBUTTON      "/", 304, 120, 32, 32, 24
+    PUSHBUTTON      "4", 204, 8, 60, 32, 24
+    PUSHBUTTON      "5", 205, 45, 60, 32, 24
+    PUSHBUTTON      "6", 206, 82, 60, 32, 24
+    PUSHBUTTON      "*", 303, 120, 60, 32, 24
+    PUSHBUTTON      "1", 201, 8, 88, 32, 24
+    PUSHBUTTON      "2", 202, 45, 88, 32, 24
+    PUSHBUTTON      "3", 203, 82, 88, 32, 24
+    PUSHBUTTON      "-", 302, 120, 88, 32, 24
+    PUSHBUTTON      "0", 200, 8, 116, 32, 24
+    PUSHBUTTON      "C", 310, 45, 116, 32, 24
+    DEFPUSHBUTTON   "=", IDOK, 82, 116, 32, 24
+    PUSHBUTTON      "+", 301, 120, 116, 32, 24
+    LTEXT           "Type digits; Shift+8 is *, Shift+= is +", -1, 8, 146, 150, 16
+END
+
+STRINGTABLE
+BEGIN
+    1   "Crimson Calculator"
+    2   "Error"
+END

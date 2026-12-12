@@ -402,7 +402,39 @@ static WINAPI int rand_s_(unsigned *v) {
     if (random_bytes(v, sizeof *v) < 0) *v = random_number() ^ (unsigned)uptime_ms() * 2654435761u;
     return 0;
 }
+/* (Ed9 V10) strtod and atof: decimal numbers (with an exponent), "inf"
+   and "nan". Close, though not always to the last bit. */
+static WINAPI double strtod_(const char *s, char **end) {
+    const char *p = s;
+    while (*p == ' ' || (*p >= 9 && *p <= 13)) p++;
+    int neg = 0;
+    if (*p == '+' || *p == '-') neg = *p++ == '-';
+    if ((p[0] | 32) == 'i' && (p[1] | 32) == 'n' && (p[2] | 32) == 'f') { if (end) *end = (char *)p + 3; return neg ? -__builtin_inf() : __builtin_inf(); }
+    if ((p[0] | 32) == 'n' && (p[1] | 32) == 'a' && (p[2] | 32) == 'n') { if (end) *end = (char *)p + 3; return __builtin_nan(""); }
+    double v = 0;
+    int digits = 0, exp10 = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p++ - '0'); digits++; }
+    if (*p == '.') { p++; while (*p >= '0' && *p <= '9') { v = v * 10 + (*p++ - '0'); exp10--; digits++; } }
+    if (!digits) { if (end) *end = (char *)s; return 0; }
+    if ((*p | 32) == 'e') {
+        const char *q = p + 1;
+        int eneg = 0, e = 0, any = 0;
+        if (*q == '+' || *q == '-') eneg = *q++ == '-';
+        while (*q >= '0' && *q <= '9') { if (e < 10000) e = e * 10 + (*q - '0'); q++; any = 1; }
+        if (any) { exp10 += eneg ? -e : e; p = q; }
+    }
+    double scale = 1, ten = 10;
+    int e = exp10 < 0 ? -exp10 : exp10;
+    while (e) { if (e & 1) scale *= ten; ten *= ten; e >>= 1; }
+    v = exp10 < 0 ? v / scale : v * scale;
+    if (end) *end = (char *)p;
+    return neg ? -v : v;
+}
+static WINAPI double atof_(const char *s) { return strtod_(s, 0); }
+
 static const struct win_export ucrt_more_list[] = {
+    { "crt", "atof",                            (void *)atof_ },
+    { "crt", "strtod",                          (void *)strtod_ },
     { "crt", "localeconv",                      (void *)localeconv_ },
     { "crt", "mbrtowc",                         (void *)mbrtowc_ },
     { "crt", "rand_s",                          (void *)rand_s_ },

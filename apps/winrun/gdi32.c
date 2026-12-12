@@ -15,34 +15,28 @@ static unsigned rgb(DWORD colorref) { return (colorref & 0xFF) << 16 | (colorref
 static DWORD colorref(unsigned c) { return (c >> 16 & 0xFF) | (c & 0xFF00) | (c & 0xFF) << 16; }
 
 /* ---------- Pictures ---------- */
-static struct gpic window_pic;            /* the window's client area (user32.c sets it) */
-static int dirty_x0, dirty_y0, dirty_x1, dirty_y1, dirty;
-
-void gdi_set_window(unsigned *px, int w, int h) {
-    window_pic.px = px; window_pic.w = w; window_pic.h = h; window_pic.bottom_up = 0;
-    dirty = 0;
-}
-int gdi_take_dirty(int *x, int *y, int *w, int *h) {
-    if (!dirty) return 0;
-    *x = dirty_x0; *y = dirty_y0; *w = dirty_x1 - dirty_x0; *h = dirty_y1 - dirty_y0;
-    dirty = 0;
+int gdi_take_dirty(struct gpic *g, int *x, int *y, int *w, int *h) {
+    if (!g->dirty) return 0;
+    *x = g->dx0; *y = g->dy0; *w = g->dx1 - g->dx0; *h = g->dy1 - g->dy0;
+    g->dirty = 0;
     return *w > 0 && *h > 0;
 }
 static void touched(struct gpic *g, int x0, int y0, int x1, int y1) {
-    if (g != &window_pic) return;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > g->w) x1 = g->w;
     if (y1 > g->h) y1 = g->h;
     if (x0 >= x1 || y0 >= y1) return;
-    if (!dirty) { dirty_x0 = x0; dirty_y0 = y0; dirty_x1 = x1; dirty_y1 = y1; dirty = 1; return; }
-    if (x0 < dirty_x0) dirty_x0 = x0;
-    if (y0 < dirty_y0) dirty_y0 = y0;
-    if (x1 > dirty_x1) dirty_x1 = x1;
-    if (y1 > dirty_y1) dirty_y1 = y1;
+    if (g->root) { x0 += g->rx; x1 += g->rx; y0 += g->ry; y1 += g->ry; g = g->root; }
+    if (!g->track) return;
+    if (!g->dirty) { g->dx0 = x0; g->dy0 = y0; g->dx1 = x1; g->dy1 = y1; g->dirty = 1; return; }
+    if (x0 < g->dx0) g->dx0 = x0;
+    if (y0 < g->dy0) g->dy0 = y0;
+    if (x1 > g->dx1) g->dx1 = x1;
+    if (y1 > g->dy1) g->dy1 = y1;
 }
 static inline unsigned *at(struct gpic *g, int x, int y) {
-    return g->px + (long)(g->bottom_up ? g->h - 1 - y : y) * g->w + x;
+    return g->px + (long)(g->bottom_up ? g->h - 1 - y : y) * (g->stride ? g->stride : g->w) + x;
 }
 static void put(struct gpic *g, int x, int y, unsigned c) {
     if (!g->px || x < 0 || y < 0 || x >= g->w || y >= g->h) return;
@@ -202,11 +196,12 @@ static WINAPI HANDLE CreateFontIndirectW(const LONG *lf) { return lf ? make_font
 /* ---------- Device contexts ---------- */
 struct gdc {
     int used, window;
+    struct gpic *wpic;                    /* (Ed9 V10) a window DC's picture (or view) */
     HANDLE pen, brush, font, bitmap;
     unsigned text, bk;
     int bkmode, align, x, y, ox, oy;
 };
-#define MAX_DC 32
+#define MAX_DC 128
 #define DC_BASE 0x40000
 static struct gdc dcs[MAX_DC];
 
@@ -231,21 +226,21 @@ static HANDLE new_dc(int window) {
         }
     return 0;
 }
-/* The window's DC: one, kept (GetDC and BeginPaint hand it out, set back
-   to its starting state each time). */
-static HANDLE window_dc;
-HANDLE gdi_window_dc(void) {
-    if (!window_dc) window_dc = new_dc(1);
-    struct gdc *d = dc_of(window_dc);
-    if (d) {
-        d->pen = obj_handle(7); d->brush = obj_handle(0); d->font = obj_handle(13);
-        d->text = 0x000000; d->bk = 0xFFFFFF; d->bkmode = 2; d->align = 0; d->ox = d->oy = 0;
-    }
-    return window_dc;
+/* (Ed9 V10) A window's (or a control's) DC: one per GetDC or BeginPaint,
+   given back by ReleaseDC or EndPaint. */
+HANDLE gdi_dc_for(struct gpic *view) {
+    HANDLE h = new_dc(1);
+    struct gdc *d = dc_of(h);
+    if (d) d->wpic = view;
+    return h;
+}
+void gdi_dc_free(HANDLE h) {
+    struct gdc *d = dc_of(h);
+    if (d && d->window) d->used = 0;
 }
 
 static struct gpic *target(struct gdc *d) {
-    if (d->window) return &window_pic;
+    if (d->window) return d->wpic;
     struct gobj *b = obj_of(d->bitmap);
     return b ? &b->pic : 0;
 }
@@ -487,6 +482,29 @@ static void text_out(struct gdc *d, int x, int y, const BYTE *s, int n) {
     text_at(d, g, x + d->ox, y + d->oy, s, n);
     if (d->align & 1) d->x = (h == 2) ? d->x - w : d->x + w;
 }
+/* (Ed9 V10) For controls (controls.c, dialog.c): UTF-8 text in a colour,
+   on whatever is behind it; and a 1-pixel frame. */
+int gdi_text(HANDLE hdc, int x, int y, const char *s, int n, unsigned rgb_colour) {
+    struct gdc *d = dc_of(hdc);
+    struct gpic *g = d ? target(d) : 0;
+    if (!g || !s) return 0;
+    BYTE buf[1024];
+    int k = to_screen(s, n < 0 ? (int)slen(s) : n, buf, sizeof buf);
+    unsigned t = d->text; int bm = d->bkmode;
+    d->text = rgb_colour; d->bkmode = 1;
+    text_at(d, g, x + d->ox, y + d->oy, buf, k);
+    d->text = t; d->bkmode = bm;
+    return k;
+}
+void gdi_frame(HANDLE hdc, int l, int t, int r, int b, unsigned rgb_colour) {
+    struct gdc *d = dc_of(hdc);
+    struct gpic *g = d ? target(d) : 0;
+    if (!g || r <= l || b <= t) return;
+    l += d->ox; r += d->ox; t += d->oy; b += d->oy;
+    box(g, l, t, r, t + 1, rgb_colour); box(g, l, b - 1, r, b, rgb_colour);
+    box(g, l, t, l + 1, b, rgb_colour); box(g, r - 1, t, r, b, rgb_colour);
+}
+
 static WINAPI BOOL TextOutA(HANDLE hdc, int x, int y, const char *s, int n) {
     struct gdc *d = dc_of(hdc);
     if (!d || !s || n < 0) return 0;

@@ -74,12 +74,13 @@ static int dll_is(const char *group, const char *dll) {
     if (same(group, "gdi32")) return same_nocase(dll, "gdi32.dll") || same_nocase(dll, "gdi32");
     if (same(group, "psapi")) return same_nocase(dll, "psapi.dll") || same_nocase(dll, "psapi");     /* (Ed9 V7) */
     if (same(group, "winpthread")) return same_nocase(dll, "libwinpthread-1.dll");                    /* (Ed9 V8) */
+    if (same(group, "comdlg32")) return same_nocase(dll, "comdlg32.dll") || same_nocase(dll, "comdlg32");   /* (Ed9 V10) */
     if (same(group, "crt"))
         return same_nocase(dll, "ucrtbase.dll") || same_nocase(dll, "msvcrt.dll") || starts_nocase(dll, "api-ms-win-crt-") ||
                starts_nocase(dll, "vcruntime140");    /* (Ed9 V9) MSVC programs' half of it */
     return 0;
 }
-static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &mem_module, &thread_module, &pthread_module, &exc_module, &ucrt_module, &ucrt_more_module, &crt_io_module, &user32_module, &gdi_module };
+static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &mem_module, &thread_module, &pthread_module, &exc_module, &ucrt_module, &ucrt_more_module, &dialog_module, &crt_io_module, &user32_module, &gdi_module };
 
 #define MISSING_MAX 256
 extern const BYTE win_missing_stubs[];
@@ -322,6 +323,7 @@ int main(int argc, char **argv) {
     if (ndirs > 3) win_exc_setup(rd32(dirs + 3 * 8), rd32(dirs + 3 * 8 + 4));
     else win_exc_setup(0, 0);
     win_gui = rd16(opt + 68) == 2;
+    if (ndirs > 2) win_rsrc_setup(rd32(dirs + 2 * 8), rd32(dirs + 2 * 8 + 4));   /* (Ed9 V10) its resources */
     u64 tls_callbacks = 0, img = (u64)image;
     if (ndirs > 9 && rd32(dirs + 9 * 8 + 4)) {
         DWORD at = rd32(dirs + 9 * 8);

@@ -145,6 +145,23 @@ enum { EVENT_NONE, EVENT_KEY, EVENT_MOUSE_DOWN, EVENT_MOUSE_UP, EVENT_MOUSE_MOVE
    passing over the window; with the left one, it's a drag. */
 struct event { int type, x, y, key; };
 int  wait_event(struct event *e, long wait_ms);
+/* (Ed9 V10) Several windows: a program may open up to 8, by number (0 is
+   its first). Each event says which: EVENT_WINDOW(e), and its kind is
+   EVENT_KIND(e) (with one window, type is the kind as before). */
+#define EVENT_WINDOW(e) ((e)->type >> 16)
+#define EVENT_KIND(e)   ((e)->type & 0xFFFF)
+#define WINDOW_RESIZABLE 1
+#define WINDOW_EXTRA     2                   /* not the first even if it comes first (it can be closed) */
+int  window_new(int width, int height, const char *title, int flags, struct picture *pic);   /* its number, or negative */
+int  window_new_size(int n, struct picture *pic);    /* after EVENT_RESIZE: a new (black) picture of its new size */
+void window_put(int n, struct picture *pic, int x, int y, int w, int h);   /* (w = h = 0: all of it) */
+void window_retitle(int n, const char *title);
+int  window_close(int n);                            /* an extra one (not 0) */
+/* (Ed9 V10) Modifier keys held now: 1 Shift, 2 Ctrl, 4 Alt. */
+#define MOD_SHIFT_KEY 1
+#define MOD_CTRL_KEY  2
+#define MOD_ALT_KEY   4
+int  key_mods(void);
 
 /* Starting other programs (Edition 7 V4): launch() starts a program from
    the CD, with arguments; open_terminal() opens a terminal window and

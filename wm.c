@@ -82,6 +82,8 @@ struct window {
     struct wm_event ev[32];      /* mouse events waiting for the program */
     int      ev_head, ev_tail;
     bool     resizable;          /* (Ed7 V4) the program can take a new size */
+    bool     owned;              /* (Ed9 V10) a program's second, third... window: no threads of its own */
+    volatile bool remove_req;    /* (Ed9 V10) its program closed it (or ended) */
 };
 #define EV_MAX 32
 #define CV_SIDE   6              /* a program window's picture: border + gap around it */
@@ -770,13 +772,18 @@ void wm_window_changed(int id, int x, int y, int w, int h) {
 static struct {
     volatile int state;                  /* 0 idle, 1 asked, 2 answered */
     int w, h, owner, result;
-    bool resizable;
+    bool resizable, owned;
     char title[TITLE_MAX];
     struct console *con;
 } oreq;
 static struct mutex oreq_lock = MUTEX_INIT;
 
-int wm_open_window(int w, int h, const char *title, bool resizable) {
+static int open_window(int w, int h, const char *title, bool resizable, bool owned);
+int wm_open_window(int w, int h, const char *title, bool resizable) { return open_window(w, h, title, resizable, false); }
+/* (Ed9 V10) A program's next window: its own keys (a console of its own),
+   but the program's threads stay with its first. */
+int wm_open_extra_window(int w, int h, const char *title, bool resizable) { return open_window(w, h, title, resizable, true); }
+static int open_window(int w, int h, const char *title, bool resizable, bool owned) {
     if (!running) return -1;
     int max_w = sw - 2 * CV_SIDE - 8, max_h = tb_y - CV_TOP - CV_BOTTOM - TITLE_UP - 8;
     if (resizable) {                     /* it copes with any size: make it fit */
@@ -790,8 +797,8 @@ int wm_open_window(int w, int h, const char *title, bool resizable) {
     if (!c) return -1;
     mutex_lock(&oreq_lock);
     void *old = thread_console();
-    thread_set_console(c);               /* first, so the window never looks empty of threads */
-    oreq.w = w; oreq.h = h; oreq.con = c; oreq.owner = thread_id(); oreq.resizable = resizable;
+    if (!owned) thread_set_console(c);   /* first, so the window never looks empty of threads */
+    oreq.w = w; oreq.h = h; oreq.con = c; oreq.owner = thread_id(); oreq.resizable = resizable; oreq.owned = owned;
     size_t k;
     for (k = 0; title[k] && k < TITLE_MAX - 1; k++) oreq.title[k] = title[k];
     oreq.title[k] = '\0';
@@ -807,8 +814,36 @@ int wm_open_window(int w, int h, const char *title, bool resizable) {
     int id = oreq.result;
     oreq.state = 0;
     mutex_unlock(&oreq_lock);
-    if (id < 0) { thread_set_console(old); console_destroy(c); }
+    if (id < 0) { if (!owned) thread_set_console(old); console_destroy(c); }
     return id;
+}
+
+/* (Ed9 V10) Closing a program's extra window (only the desktop thread
+   changes the window list: it's marked, and goes on the next round). */
+void wm_close_window(int id) {
+    if (id < 0 || id >= MAX_WINDOWS || !wins[id].used || !wins[id].owned) return;
+    wins[id].remove_req = true;
+    pending = true;
+    thread_wake(&wake_obj);
+}
+void *wm_window_console(int id) {
+    return id >= 0 && id < MAX_WINDOWS && wins[id].used ? wins[id].con : NULL;
+}
+/* A window's title and taskbar name, by window (wm_set_title: the caller's). */
+void wm_set_window_title(int id, const char *title) {
+    if (id < 0 || id >= MAX_WINDOWS || !wins[id].used || !title) return;
+    struct window *w = &wins[id];
+    size_t k;
+    for (k = 0; title[k] && k < TITLE_MAX - 1; k++) {
+        char ch = title[k];
+        w->title[k] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 32) : ch;
+    }
+    w->title[k] = '\0';
+    for (k = 0; title[k] && k < TASK_MAX - 1; k++) w->task[k] = title[k];
+    w->task[k] = '\0';
+    w->retitle = true;
+    pending = true;
+    thread_wake(&wake_obj);
 }
 
 static int add_program_window(void) {
@@ -826,6 +861,7 @@ static int add_program_window(void) {
     w->con = oreq.con;
     w->shell = oreq.owner;
     w->resizable = oreq.resizable;
+    w->owned = oreq.owned;
     w->w = w->cw + 2 * CV_SIDE;
     w->h = w->ch + CV_TOP + CV_BOTTOM;
     static int opened = 0;                   /* each one a little further along */
@@ -1586,6 +1622,10 @@ static void check_closing(void) {
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &wins[i];
         if (!w->used) continue;
+        if (w->owned) {                       /* (Ed9 V10) goes only when its program says, or ends */
+            if (w->remove_req) remove_window(i);
+            continue;
+        }
         if (thread_count_on_console(w->con) == 0) {
             bool program = w->canvas != NULL;
             remove_window(i);

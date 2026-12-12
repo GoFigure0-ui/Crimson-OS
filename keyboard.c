@@ -50,9 +50,13 @@ static const char keymap_shift[58] = {
 
 static bool shift = false;
 static bool ctrl = false;
+static bool alt = false;                 /* (Ed9 V10) for programs that ask (GetKeyState) */
+#define SC_ALT 0x38
 static bool extended = false;
 extern bool usbkbd_ctrl_held(void);
 bool kbd_ctrl_held(void) { return ctrl || usbkbd_ctrl_held(); }
+extern int usbkbd_mods(void);
+int kbd_mods(void) { return (shift ? KBD_SHIFT : 0) | (ctrl ? KBD_CTRL : 0) | (alt ? KBD_ALT : 0) | usbkbd_mods(); }
 
 /* Keys go to the console that has the focus (the active window). */
 void kbd_push(char c) {
@@ -68,6 +72,7 @@ static void keyboard_irq(struct registers *regs) {
     if (extended) {
         extended = false;
         if ((sc & 0x7F) == SC_CTRL) { ctrl = !(sc & 0x80); return; }   /* right Ctrl */
+        if ((sc & 0x7F) == SC_ALT) { alt = !(sc & 0x80); return; }     /* right Alt */
         if (sc & 0x80) return;   /* key released */
         switch (sc) {
             case SC_EXT_PAGE_UP:   kbd_push(KEY_PAGE_UP);   break;
@@ -89,6 +94,7 @@ static void keyboard_irq(struct registers *regs) {
 
     if (key == SC_LSHIFT || key == SC_RSHIFT) { shift = !released; return; }
     if (key == SC_CTRL) { ctrl = !released; return; }
+    if (key == SC_ALT) { alt = !released; return; }
     if (released || key >= sizeof(keymap)) return;
 
     char c = shift ? keymap_shift[key] : keymap[key];

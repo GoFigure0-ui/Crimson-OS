@@ -19,6 +19,7 @@ enum {
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_WAIT, SYS_THREAD_SELF,   /* Ed9 V8 */
     SYS_WAIT_ADDR, SYS_WAKE_ADDR,
     SYS_WIN_SET_EXC, SYS_WIN_RESUME,               /* Ed9 V9 */
+    SYS_WIN_NEW, SYS_WIN_SIZE, SYS_WIN_PUT, SYS_WIN_RETITLE, SYS_WIN_CLOSE, SYS_KEY_MODS,   /* Ed9 V10 */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -349,6 +350,36 @@ void window_show_part(struct picture *pic, int x, int y, int w, int h) {
     syscall5(SYS_WIN_SHOW, (long)pic->pixels, x, y, ((long)w << 32) | (unsigned)h, picture_size(pic));
 }
 void window_title(const char *title, const char *task) { syscall3(SYS_WIN_TITLE, (long)title, (long)(task ? task : title), 0); }
+
+/* (Ed9 V10) Several windows. */
+static int new_picture(struct picture *pic, long size) {
+    int w = (int)(size >> 32), h = (int)(size & 0xFFFFFFFF);
+    unsigned *px = malloc((long)w * h * 4);
+    if (!px) return -1;
+    for (long i = 0; i < (long)w * h; i++) px[i] = 0;
+    if (pic->pixels) free(pic->pixels);
+    pic->pixels = px; pic->width = w; pic->height = h;
+    return 0;
+}
+int window_new(int width, int height, const char *title, int flags, struct picture *pic) {
+    long n = syscall4(SYS_WIN_NEW, width, height, (long)title, flags & 3);
+    if (n < 0) return (int)n;
+    long size = syscall3(SYS_WIN_SIZE, n, 0, 0);
+    pic->pixels = 0;
+    if (size < 0 || new_picture(pic, size) < 0) { if (n) syscall3(SYS_WIN_CLOSE, n, 0, 0); return -2; }
+    return (int)n;
+}
+int window_new_size(int n, struct picture *pic) {
+    long size = syscall3(SYS_WIN_SIZE, n, 0, 0);
+    return size < 0 ? -1 : new_picture(pic, size);
+}
+void window_put(int n, struct picture *pic, int x, int y, int w, int h) {
+    syscall5(SYS_WIN_PUT, n, (long)pic->pixels, ((long)x << 32) | (unsigned)y, ((long)w << 32) | (unsigned)h,
+             ((long)pic->width << 32) | (unsigned)pic->height);
+}
+void window_retitle(int n, const char *title) { syscall3(SYS_WIN_RETITLE, n, (long)title, 0); }
+int  window_close(int n) { return (int)syscall3(SYS_WIN_CLOSE, n, 0, 0); }
+int  key_mods(void) { return (int)syscall3(SYS_KEY_MODS, 0, 0, 0); }
 int  net_connect(const char *host, int port)           { return (int)syscall3(SYS_NET_CONNECT, (long)host, port, 0); }
 long net_send(int h, const void *data, long len)         { return syscall3(SYS_NET_SEND, h, (long)data, len); }
 long net_recv(int h, void *buf, long max, long wait_ms)  { return syscall4(SYS_NET_RECV, h, (long)buf, max, wait_ms); }

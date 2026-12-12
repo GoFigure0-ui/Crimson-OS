@@ -59,6 +59,16 @@ struct keyboard {
 
 static struct keyboard keyboards[MAX_KEYBOARDS];
 
+int usbkbd_mods(void) {                 /* (Ed9 V10) 1 Shift, 2 Ctrl, 4 Alt */
+    int m = 0;
+    for (int i = 0; i < MAX_KEYBOARDS; i++) {
+        if (!keyboards[i].dev) continue;
+        if (keyboards[i].mods & MOD_SHIFT) m |= 1;
+        if (keyboards[i].mods & MOD_CTRL) m |= 2;
+        if (keyboards[i].mods & 0x44) m |= 4;            /* left or right Alt */
+    }
+    return m;
+}
 bool usbkbd_ctrl_held(void) {
     for (int i = 0; i < MAX_KEYBOARDS; i++) if (keyboards[i].dev && (keyboards[i].mods & MOD_CTRL)) return true;
     return false;

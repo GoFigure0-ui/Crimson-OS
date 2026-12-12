@@ -51,5 +51,10 @@ bool kbd_key_waiting(void);    /* a key is in the buffer (doesn't take it) */
 
 /* (Ed8 V5) Ctrl is being held, on any keyboard (for Ctrl+click). */
 bool kbd_ctrl_held(void);
+/* (Ed9 V10) The modifier keys held now (either keyboard). */
+#define KBD_SHIFT 1
+#define KBD_CTRL  2
+#define KBD_ALT   4
+int kbd_mods(void);
 
 #endif

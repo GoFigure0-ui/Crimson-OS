@@ -112,7 +112,11 @@ struct process {
     int      ntids;
     struct mutex lock;               /* its memory, for one thread at a time */
     uint64_t exc_handler;            /* (Ed9 V9) winrun's handler for its faults, or 0 */
+    /* (Ed9 V10) Its windows, by number: 0 is `window` (its first); the
+       others are extra (dialogs, second windows). -1: none. */
+    int      wins[8];
 };
+#define PROC_WINS 8
 #define PROC_THREADS 16
 
 /* (Ed9 V7) One reservation: `pages` pages from `base` (64 KiB-aligned; it
@@ -244,6 +248,7 @@ void process_reap(void) {
     for (int i = 0; i < MAX_PROCS; i++) {
         struct process *p = &procs[i];
         if (p->used && p->thread > 0 && !proc_alive(p)) {
+            for (int k = 1; k < PROC_WINS; k++) if (p->wins[k] >= 0) wm_close_window(p->wins[k]);   /* (Ed9 V10) */
             net_release_owner(p->thread);        /* (Ed8 V3) its connections go too */
             sound_release_owner(p->thread);      /* (Ed9 V5) and its sound stops */
             free_address_space(p->cr3);
@@ -674,6 +679,7 @@ static struct process *start_program(const char *name, const char *args, const v
     }
     p->colour = console_get_color();
     p->window = -1;
+    for (int k = 0; k < PROC_WINS; k++) p->wins[k] = -1;   /* (Ed9 V10) */
     struct process *by = current_process();
     p->parent = by ? by->thread : -1;
     if (sandbox_next == thread_id()) { p->sandboxed = true; sandbox_next = -1; }   /* `sandbox run` */
@@ -848,6 +854,7 @@ enum {
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_WAIT, SYS_THREAD_SELF,   /* Ed9 V8: threads */
     SYS_WAIT_ADDR, SYS_WAKE_ADDR,
     SYS_WIN_SET_EXC, SYS_WIN_RESUME,                 /* Ed9 V9: Windows programs' exceptions */
+    SYS_WIN_NEW, SYS_WIN_SIZE, SYS_WIN_PUT, SYS_WIN_RETITLE, SYS_WIN_CLOSE, SYS_KEY_MODS,   /* Ed9 V10 */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -1578,6 +1585,7 @@ static uint64_t sys_win_open(struct process *p, struct registers *r) {
     int id = wm_open_window((int)r->rdi, (int)r->rsi, title, r->r10 & 1);
     if (id < 0) return BAD;
     p->window = id;
+    p->wins[0] = id;
     p->windowed = true;
     int cw, ch;
     wm_window_pixels(id, &cw, &ch);
@@ -1594,6 +1602,58 @@ static uint64_t sys_win_show(struct process *p, struct registers *r) {
     int put = wm_window_put(p->window, (const uint32_t *)(uintptr_t)r->rdi, pw, ph,
                             (int)r->rsi, (int)r->rdx, (int)(r->r10 >> 32), (int)(r->r10 & 0xFFFFFFFF));
     return put < 0 ? BAD : (uint64_t)put;
+}
+
+/* ---------- Several windows (Ed9 V10) ----------
+   A program may have up to PROC_WINS windows, by number: 0 is its first
+   (SYS_WIN_OPEN, or the first SYS_WIN_NEW), the rest are extra. */
+static int win_id(struct process *p, uint64_t k) { return k < PROC_WINS ? (k == 0 ? p->window : p->wins[k]) : -1; }
+
+/* (w, h, title, flags: 1 resizable, 2 extra) -> its number. */
+static uint64_t sys_win_new(struct process *p, struct registers *r) {
+    if (p->window < 0 && !(r->r10 & 2)) {          /* the first: as SYS_WIN_OPEN (flag 2: an extra one even so) */
+        uint64_t got = sys_win_open(p, r);
+        return got == BAD ? BAD : 0;
+    }
+    char title[FS_PATH_MAX];
+    if (!get_path(p, r->rdx, title)) return BAD;
+    int k = 1;
+    while (k < PROC_WINS && p->wins[k] >= 0) k++;
+    if (k == PROC_WINS) return (uint64_t)-3;
+    int id = wm_open_extra_window((int)r->rdi, (int)r->rsi, title, r->r10 & 1);
+    if (id < 0) return BAD;
+    p->wins[k] = id;
+    return (uint64_t)k;
+}
+/* (number) -> its picture's size, w << 32 | h. */
+static uint64_t sys_win_size(struct process *p, struct registers *r) {
+    int id = win_id(p, r->rdi), cw, ch;
+    if (id < 0 || !wm_window_pixels(id, &cw, &ch)) return BAD;
+    return (uint64_t)cw << 32 | (uint32_t)ch;
+}
+/* (number, pixels, x << 32 | y, w << 32 | h, picture w << 32 | h): as SYS_WIN_SHOW. */
+static uint64_t sys_win_put(struct process *p, struct registers *r) {
+    int id = win_id(p, r->rdi);
+    int pw = (int)(r->r8 >> 32), ph = (int)(r->r8 & 0xFFFFFFFF);
+    if (id < 0 || pw <= 0 || ph <= 0 || pw > 8192 || ph > 8192 ||
+        !user_range(p, r->rsi, (uint64_t)pw * ph * 4)) return BAD;
+    int put = wm_window_put(id, (const uint32_t *)(uintptr_t)r->rsi, pw, ph,
+                            (int)(int32_t)(r->rdx >> 32), (int)(int32_t)r->rdx, (int)(r->r10 >> 32), (int)(r->r10 & 0xFFFFFFFF));
+    return put < 0 ? BAD : (uint64_t)put;
+}
+static uint64_t sys_win_retitle(struct process *p, struct registers *r) {
+    char title[FS_PATH_MAX];
+    int id = win_id(p, r->rdi);
+    if (id < 0 || !get_path(p, r->rsi, title)) return BAD;
+    wm_set_window_title(id, title);
+    return 0;
+}
+/* (number): closes an extra window (the first goes with the program). */
+static uint64_t sys_win_close(struct process *p, struct registers *r) {
+    if (r->rdi == 0 || r->rdi >= PROC_WINS || p->wins[r->rdi] < 0) return BAD;
+    wm_close_window(p->wins[r->rdi]);
+    p->wins[r->rdi] = -1;
+    return 0;
 }
 
 /* (name, arguments, how): starts another program (how = 0), or opens a
@@ -1639,21 +1699,36 @@ static uint64_t sys_event(struct process *p, struct registers *r) {
     uint32_t end = timer_ticks() + (uint32_t)((ms * TIMER_HZ + 999) / 1000);
     struct wm_event e;
     console_flush();
+    /* (Ed9 V10) From any of its windows; the window's number is in the
+       type's upper 16 bits (0 for the first, so one-window programs see
+       nothing new). */
+    int from = 0;
     for (;;) {
-        if (p->window >= 0 && wm_take_event(p->window, &e)) break;
-        char k = console_take_key(console_current());
-        if (k) {
-            e.type = k == KEY_CLOSE ? WM_EV_CLOSE : WM_EV_KEY;
-            if (k == KEY_CLOSE) wm_close_seen(p->window);
-            e.x = e.y = 0;
-            e.value = (uint8_t)k;
-            break;
+        bool got = false;
+        for (int k = 0; k < PROC_WINS && !got; k++) {
+            if (p->wins[k] < 0 && !(k == 0 && p->window >= 0)) continue;
+            int id = k == 0 ? p->window : p->wins[k];
+            if (id >= 0 && wm_take_event(id, &e)) { from = k; got = true; break; }
+            void *con = k == 0 ? console_current() : wm_window_console(id);
+            char c = con ? console_take_key(con) : 0;
+            if (c) {
+                e.type = c == KEY_CLOSE ? WM_EV_CLOSE : WM_EV_KEY;
+                if (c == KEY_CLOSE) wm_close_seen(id);
+                e.x = e.y = 0;
+                e.value = (uint8_t)c;
+                from = k; got = true;
+            }
         }
+        if (!got && p->window < 0) {               /* (no window yet: the terminal's keys) */
+            char c = console_take_key(console_current());
+            if (c) { e.type = c == KEY_CLOSE ? WM_EV_CLOSE : WM_EV_KEY; e.x = e.y = 0; e.value = (uint8_t)c; got = true; }
+        }
+        if (got) break;
         if ((int32_t)(timer_ticks() - end) >= 0) return 0;
         thread_sleep_ticks(1);
     }
     struct user_event *ue = (struct user_event *)(uintptr_t)r->rdi;
-    ue->type = e.type; ue->x = e.x; ue->y = e.y; ue->key = e.value;
+    ue->type = e.type | from << 16; ue->x = e.x; ue->y = e.y; ue->key = e.value;
     return 1;
 }
 
@@ -2123,6 +2198,12 @@ void syscall_handler(struct registers *r) {
             r->rax = sys_files(p, r);
             return;
         case SYS_WIN_OPEN:  r->rax = sys_win_open(p, r); return;
+        case SYS_WIN_NEW:     r->rax = sys_win_new(p, r); return;
+        case SYS_WIN_SIZE:    r->rax = sys_win_size(p, r); return;
+        case SYS_WIN_PUT:     r->rax = sys_win_put(p, r); return;
+        case SYS_WIN_RETITLE: r->rax = sys_win_retitle(p, r); return;
+        case SYS_WIN_CLOSE:   r->rax = sys_win_close(p, r); return;
+        case SYS_KEY_MODS:    r->rax = (uint64_t)kbd_mods(); return;
         case SYS_WIN_SHOW:  r->rax = sys_win_show(p, r); return;
         case SYS_EVENT:     r->rax = sys_event(p, r); return;
         case SYS_DATE_TIME: r->rax = sys_date_time(p, r); return;
