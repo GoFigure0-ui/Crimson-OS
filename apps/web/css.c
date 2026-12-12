@@ -20,7 +20,13 @@ static int istarts(const char *s, const char *p) { while (*p) if (lc(*s++) != lc
 
 /* ---------- Memory: one arena per sheet ---------- */
 struct block { struct block *next; long used, size; char data[]; };
-struct css_var { const char *name, *value; struct css_var *up; };
+struct var_index;
+struct css_var {
+    const char *name, *value; struct css_var *up;
+    unsigned h; int len;                                   /* (Ed10 V2) the name's hash and length */
+    struct var_index *idx; unsigned hits;                  /* (an index of this one and all above it, once looked through often) */
+};
+struct var_index { int mask; struct css_var *slot[]; };
 
 struct attrsel { const char *name, *value; char op; };     /* op: 0 has, '=' '~' '^' '$' '*' '|' */
 struct compound {
@@ -30,8 +36,9 @@ struct compound {
     char comb;                                             /* how it relates to the part on its left: ' ' '>' '+' '~' */
     unsigned char first_child, last_child, root, link;
 };
-struct decl { const char *prop, *value; unsigned char important, noted; };
-struct rule { struct compound *parts; short nparts; int spec, order; struct decl *decls; short ndecls; };
+struct decl { const char *prop, *value; unsigned char important, noted, unknown, pid; };   /* unknown: (Ed10 V2) a property not understood: skipped */
+struct rule { struct compound *parts; short nparts; int spec, order; struct decl *decls; short ndecls;
+              unsigned anc[4]; unsigned char nanc; };     /* (Ed10 V2) what must be among the element's ancestors */
 
 #define BUCKETS 2048
 struct bucket { int *rules; int n, room; };
@@ -44,6 +51,17 @@ struct css_sheet {
 };
 
 /* (Ed10 V1) Notes something not understood ("kind" then a name). */
+static inline unsigned long long cycles(void) {
+#if defined(__x86_64__)
+    unsigned lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((unsigned long long)hi << 32) | lo;
+#elif defined(__clang__)
+    return __builtin_readcyclecounter();                 /* (for testing on other machines) */
+#else
+    return 0;
+#endif
+}
 static void note(struct css_sheet *s, const char *kind, const char *nm, long l) {
     if (!s) return;
     char what[40];
@@ -99,6 +117,33 @@ void css_free(struct css_sheet *s) {
 
 int css_rule_count(const struct css_sheet *s) { return s ? s->nrules : 0; }
 
+/* (Ed10 V2) The ancestor filter. While styles are worked out, it holds
+   the tags, ids and classes of the element's ancestors (counted, so they
+   can be taken out again). A rule like ".nav li > a" needs a ".nav" and
+   an "li" above the element: if the filter has never seen them, the rule
+   can't match and isn't tried. (It can say "maybe" wrongly, never "no".) */
+#define ANC_SIZE 8192
+static unsigned short anc_count[ANC_SIZE];
+static int anc_on;                                       /* 1 while css_compute keeps it */
+static unsigned hash32(const char *k, char kind) { unsigned h = 2166136261u ^ (unsigned char)kind; while (*k) { h ^= (unsigned char)lc(*k++); h *= 16777619u; } return h ? h : 1; }
+static unsigned hash32n(const char *k, long n, char kind) { unsigned h = 2166136261u ^ (unsigned char)kind; for (long i = 0; i < n; i++) { h ^= (unsigned char)lc(k[i]); h *= 16777619u; } return h ? h : 1; }
+static void anc_add(unsigned h, int d) {
+    anc_count[h % ANC_SIZE] += (unsigned short)d;
+    anc_count[(h >> 13) % ANC_SIZE] += (unsigned short)d;
+}
+static int anc_has(unsigned h) { return anc_count[h % ANC_SIZE] && anc_count[(h >> 13) % ANC_SIZE]; }
+static void anc_element(const struct dom_node *n, int d) {      /* d = 1 in, -1 out */
+    anc_add(hash32(n->tag, 't'), d);
+    const char *id = dom_attr(n, "id");
+    if (id && *id) anc_add(hash32(id, '#'), d);
+    const char *c = dom_attr(n, "class");
+    while (c && *c) {
+        while (sp(*c)) c++;
+        const char *w = c;
+        while (*c && !sp(*c)) c++;
+        if (c > w) anc_add(hash32n(w, c - w, '.'), d);
+    }
+}
 static unsigned hash(const char *k) { unsigned h = 5381; while (*k) h = h * 33 + (unsigned char)lc(*k++); return h % BUCKETS; }
 static void file(struct bucket *b, int rule) {
     if (b->n == b->room) {
@@ -243,6 +288,7 @@ static int parse_decls(struct css_sheet *s, const char *a, const char *end, stru
             tmp[n].prop = keep(s, name, pl);
             tmp[n].value = keep(s, v, ve - v);
             tmp[n].important = (unsigned char)important;
+            tmp[n].noted = tmp[n].unknown = tmp[n].pid = 0;
             n++;
         }
     }
@@ -294,6 +340,17 @@ static void add_rule(struct css_sheet *s, struct rule *r) {
         struct rule *m = realloc(s->rules, (size_t)room * sizeof *m);
         if (!m) return;
         s->rules = m; s->rules_room = room;
+    }
+    /* (Ed10 V2) What the ancestor filter needs: every part joined to the one
+       on its right by " " or ">" is an ancestor (the parts left of "+" or
+       "~" are brothers, but their own ancestors are the element's too). */
+    r->nanc = 0;
+    for (int j = r->nparts - 2; j >= 0; j--) {
+        if (r->parts[j + 1].comb != ' ' && r->parts[j + 1].comb != '>') continue;
+        const struct compound *c = &r->parts[j];
+        if (c->id && r->nanc < 4) r->anc[r->nanc++] = hash32(c->id, '#');
+        for (int k = 0; k < c->ncls && r->nanc < 4; k++) r->anc[r->nanc++] = hash32(c->cls[k], '.');
+        if (c->tag && r->nanc < 4) r->anc[r->nanc++] = hash32(c->tag, 't');
     }
     int i = s->nrules++;
     s->rules[i] = *r;
@@ -406,6 +463,7 @@ static int compound_match(const struct dom_node *n, const struct compound *c) {
 /* Does part i of the selector (and everything left of it) match n? A
    budget of steps per element stops selectors built to take forever. */
 static long match_budget;
+static long tried;                                       /* (Ed10 V2) rules tried, for the report */
 static int match_from(struct dom_node *n, const struct rule *r, int i) {
     if (--match_budget < 0) return 0;
     const struct compound *c = &r->parts[i];
@@ -528,7 +586,8 @@ int css_parse_color(const char *v, unsigned *out) {
     int n = 0;
     while (v[n] && !sp(v[n]) && v[n] != ';' && n < 23) { w[n] = lc(v[n]); n++; }
     w[n] = 0;
-    for (unsigned i = 0; i < sizeof named / sizeof named[0]; i++) if (!strcmp(w, named[i].name)) { *out = named[i].rgb; return 1; }
+    if (w[0] < 'a' || w[0] > 'z') return 0;                          /* (Ed10 V2) "1px", "0": not a name, so no need to look */
+    for (unsigned i = 0; i < sizeof named / sizeof named[0]; i++) if (named[i].name[0] == w[0] && !strcmp(w, named[i].name)) { *out = named[i].rgb; return 1; }
     return 0;
 }
 
@@ -564,12 +623,49 @@ static short px_of(const struct css_len *l, const struct ctx *c) {
 }
 
 /* var(--x, fallback): substituted, into out. */
+/* (Ed10 V2) Finding a custom property. An element's are a list: its own,
+   then its parent's, and so on to the top; a page may have hundreds. The
+   list is read for the first few; past that, a part of the list that many
+   elements share gets an index (nearest of the same name first). */
+static struct css_sheet *vars_sheet;                     /* where the indexes are kept (css_compute's sheet) */
+static struct var_index *index_vars(struct css_var *from) {
+    int m = 0;
+    for (struct css_var *k = from; k; k = k->up) m++;
+    int size = 16;
+    while (size < m * 2) size *= 2;
+    struct var_index *x = vars_sheet ? arena(vars_sheet, (long)sizeof *x + (long)size * (long)sizeof x->slot[0]) : 0;
+    if (!x) return 0;
+    memset(x->slot, 0, (size_t)size * sizeof x->slot[0]);
+    x->mask = size - 1;
+    for (struct css_var *k = from; k; k = k->up) {
+        int i = (int)(k->h & (unsigned)x->mask);
+        while (x->slot[i] && !(x->slot[i]->len == k->len && !memcmp(x->slot[i]->name, k->name, (size_t)k->len))) i = (i + 1) & x->mask;
+        if (!x->slot[i]) x->slot[i] = k;                    /* (the nearer one, already there, wins) */
+    }
+    return x;
+}
+static const char *var_find(struct css_var *vars, const char *name, long nl) {
+    unsigned h = hash32n(name, nl, '-');
+    int steps = 0;
+    for (struct css_var *k = vars; k; k = k->up) {
+        if (!k->idx && ++steps % 16 == 0 && ++k->hits >= 32) k->idx = index_vars(k);
+        if (k->idx) {
+            const struct var_index *x = k->idx;
+            for (int i = (int)(h & (unsigned)x->mask); x->slot[i]; i = (i + 1) & x->mask)
+                if (x->slot[i]->len == nl && !memcmp(x->slot[i]->name, name, (size_t)nl)) return x->slot[i]->value;
+            return 0;
+        }
+        if (k->h == h && k->len == nl && !memcmp(k->name, name, (size_t)nl)) return k->value;
+    }
+    return 0;
+}
+
 static long var_budget;
 static void substitute(const char *v, struct css_var *vars, char *out, int max, int depth) {
     int n = 0;
     if (depth == 0) var_budget = 2000;
     while (*v && n < max - 1) {
-        if (istarts(v, "var(") && depth < 8 && --var_budget > 0) {
+        if ((*v == 'v' || *v == 'V') && istarts(v, "var(") && depth < 8 && --var_budget > 0) {
             const char *s = v + 4;
             while (sp(*s)) s++;
             const char *name = s;
@@ -581,9 +677,7 @@ static void substitute(const char *v, struct css_var *vars, char *out, int max, 
             int d = 1;
             const char *e = s;
             while (*e && d) { if (*e == '(') d++; else if (*e == ')') d--; if (d) e++; }
-            const char *val = 0;
-            for (struct css_var *k = vars; k; k = k->up)
-                if ((long)strlen(k->name) == nl && !strncmp(k->name, name, (size_t)nl)) { val = k->value; break; }
+            const char *val = var_find(vars, name, nl);
             char tmp[512];
             if (val) substitute(val, vars, tmp, sizeof tmp, depth + 1);
             else if (fb) {
@@ -753,17 +847,29 @@ static void gap_len(const char *w, const struct ctx *c, short *out) {
 static struct css_sheet *report_sheet;                   /* (Ed10 V1) the page's, while working out styles */
 static struct decl *cur_decl;                            /* (and the declaration being applied) */
 static int page_decls;                                   /* (1 while applying the page's own rules) */
+/* (Ed10 V2) The properties apply() understands, by number, so a
+   declaration's property is looked up once, not compared name by name
+   every time (P_OTHER: anything else). */
+enum { P_NONE, P_color, P_background_color, P_background, P_display, P_visibility, P_font_weight, P_font_style, P_font_size, P_font, P_text_decoration, P_text_decoration_line, P_text_align, P_white_space, P_list_style_type, P_list_style, P_margin, P_padding, P_border, P_border_top, P_border_right, P_border_bottom, P_border_left, P_border_width, P_border_color, P_border_style, P_width, P_max_width, P_min_width, P_height, P_flex_direction, P_float, P_clear, P_overflow, P_overflow_y, P_grid_template_columns, P_grid_column, P_gap, P_grid_gap, P_column_gap, P_grid_column_gap, P_row_gap, P_grid_row_gap, P_clip, P_clip_path, P_aspect_ratio, P_object_fit, P_position, P_top, P_right, P_bottom, P_left, P_inset, P_max_height, P_flex_grow, P_flex, P_OTHER };
+static const char *const prop_names[] = { "", "color", "background-color", "background", "display", "visibility", "font-weight", "font-style", "font-size", "font", "text-decoration", "text-decoration-line", "text-align", "white-space", "list-style-type", "list-style", "margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-color", "border-style", "width", "max-width", "min-width", "height", "flex-direction", "float", "clear", "overflow", "overflow-y", "grid-template-columns", "grid-column", "gap", "grid-gap", "column-gap", "grid-column-gap", "row-gap", "grid-row-gap", "clip", "clip-path", "aspect-ratio", "object-fit", "position", "top", "right", "bottom", "left", "inset", "max-height", "flex-grow", "flex" };
+static int prop_id(const char *p) {
+    for (int i = 1; i < P_OTHER; i++) if (!strcmp(p, prop_names[i])) return i;
+    return P_OTHER;
+}
+
 static void apply(struct css_style *st, const char *prop, const char *raw, struct ctx *c) {
     if (prop[0] == '-' && prop[1] == '-') return;                    /* custom properties: handled earlier */
     char v[512];
     if (strstr(raw, "var(")) substitute(raw, st->vars, v, sizeof v, 0);
-    else { strncpy(v, raw, sizeof v - 1); v[sizeof v - 1] = 0; }
+    else { size_t rl = strlen(raw); if (rl > sizeof v - 1) rl = sizeof v - 1; memcpy(v, raw, rl); v[rl] = 0; }
     const char *p = prop;
+    /* (Ed10 V2) The property by number: worked out once for each declaration. */
+    int pid = cur_decl ? (cur_decl->pid ? cur_decl->pid : (cur_decl->pid = (unsigned char)prop_id(p))) : prop_id(p);
     unsigned col;
     struct css_len l;
-    if (!strcmp(p, "color")) { if (css_parse_color(v, &col) == 1) st->color = col; }
-    else if (!strcmp(p, "background-color") || !strcmp(p, "background")) {
-        if (!strcmp(p, "background") && (istarts(v, "none") || strstr(v, "url(") || strstr(v, "gradient"))) {
+    if (pid == P_color) { if (css_parse_color(v, &col) == 1) st->color = col; }
+    else if (pid == P_background_color || pid == P_background) {
+        if (pid == P_background && (istarts(v, "none") || strstr(v, "url(") || strstr(v, "gradient"))) {
             int r = 0;
             char w[64];
             const char *s = v;
@@ -779,7 +885,7 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         if (r == 1) { st->background = col; st->has_background = 1; }
         else if (r == 2) st->has_background = 0;
     }
-    else if (!strcmp(p, "display")) {
+    else if (pid == P_display) {
         st->grid = istarts(v, "grid") || istarts(v, "inline-grid");
         st->bfc = (unsigned char)((st->bfc & ~2) | (istarts(v, "flow-root") ? 2 : 0));
         if (istarts(v, "none")) st->display = D_NONE;
@@ -793,14 +899,14 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         else if (istarts(v, "flex")) st->display = D_FLEX;
         else if (istarts(v, "block") || istarts(v, "grid") || istarts(v, "flow-root") || istarts(v, "contents")) st->display = D_BLOCK;
     }
-    else if (!strcmp(p, "visibility")) st->hidden = istarts(v, "hidden") || istarts(v, "collapse");
-    else if (!strcmp(p, "font-weight")) {
+    else if (pid == P_visibility) st->hidden = istarts(v, "hidden") || istarts(v, "collapse");
+    else if (pid == P_font_weight) {
         if (istarts(v, "bold") || istarts(v, "bolder")) st->bold = 1;
         else if (istarts(v, "normal") || istarts(v, "lighter")) st->bold = 0;
         else { const char *s = v; double n = num(&s); if (s != v) st->bold = n >= 600; }
     }
-    else if (!strcmp(p, "font-style")) st->italic = istarts(v, "italic") || istarts(v, "oblique");
-    else if (!strcmp(p, "font-size")) {
+    else if (pid == P_font_style) st->italic = istarts(v, "italic") || istarts(v, "oblique");
+    else if (pid == P_font_size) {
         static const struct { const char *k; short px; } kw[] = { { "xx-small", 9 }, { "x-small", 10 }, { "small", 13 }, { "medium", 16 },
             { "large", 18 }, { "x-large", 24 }, { "xx-large", 32 }, { "xxx-large", 48 }, { "smaller", 0 }, { "larger", 0 } };
         for (unsigned i = 0; i < sizeof kw / sizeof kw[0]; i++)
@@ -813,7 +919,7 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
             c->em = st->size;
         }
     }
-    else if (!strcmp(p, "font")) {                                    /* the parts we use: weight, style, size */
+    else if (pid == P_font) {                                    /* the parts we use: weight, style, size */
         char w[64];
         const char *s = v;
         while (*s) {
@@ -829,25 +935,25 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
             }
         }
     }
-    else if (!strcmp(p, "text-decoration") || !strcmp(p, "text-decoration-line")) {
+    else if (pid == P_text_decoration || pid == P_text_decoration_line) {
         st->underline = strstr(v, "underline") != 0;
         st->strike = strstr(v, "line-through") != 0;
     }
-    else if (!strcmp(p, "text-align")) {
+    else if (pid == P_text_align) {
         if (istarts(v, "center")) st->align = TA_CENTER;
         else if (istarts(v, "right") || istarts(v, "end")) st->align = TA_RIGHT;
         else st->align = TA_LEFT;
     }
-    else if (!strcmp(p, "white-space")) { st->pre = istarts(v, "pre") && !istarts(v, "pre-line"); st->nowrap = istarts(v, "nowrap"); }
-    else if (!strcmp(p, "list-style-type") || !strcmp(p, "list-style")) {
+    else if (pid == P_white_space) { st->pre = istarts(v, "pre") && !istarts(v, "pre-line"); st->nowrap = istarts(v, "nowrap"); }
+    else if (pid == P_list_style_type || pid == P_list_style) {
         if (strstr(v, "none")) st->list = LS_NONE;
         else if (strstr(v, "decimal")) st->list = LS_DECIMAL;
         else if (strstr(v, "square")) st->list = LS_SQUARE;
         else if (strstr(v, "circle")) st->list = LS_CIRCLE;
         else if (strstr(v, "disc")) st->list = LS_DISC;
     }
-    else if (!strcmp(p, "margin")) box4(v, c, st->margin, &st->margin_auto);
-    else if (!strcmp(p, "padding")) box4(v, c, st->padding, 0);
+    else if (pid == P_margin) box4(v, c, st->margin, &st->margin_auto);
+    else if (pid == P_padding) box4(v, c, st->padding, 0);
     else if (!strncmp(p, "margin-", 7) || !strncmp(p, "padding-", 8)) {
         int pad = p[0] == 'p';
         const char *side = p + (pad ? 8 : 7);
@@ -867,25 +973,25 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         if (!pad && istarts(v, "auto")) { if (i == 1) st->margin_auto |= 2; if (i == 3) st->margin_auto |= 1; return; }
         if (parse_len(v, c, &l)) (pad ? st->padding : st->margin)[i] = px_of(&l, c);
     }
-    else if (!strcmp(p, "border")) { for (int i = 0; i < 4; i++) border_side(st, i, v, c); }
-    else if (!strcmp(p, "border-top")) border_side(st, 0, v, c);
-    else if (!strcmp(p, "border-right")) border_side(st, 1, v, c);
-    else if (!strcmp(p, "border-bottom")) border_side(st, 2, v, c);
-    else if (!strcmp(p, "border-left")) border_side(st, 3, v, c);
-    else if (!strcmp(p, "border-width")) { short w[4] = { -1, -1, -1, -1 }; box4(v, c, w, 0); for (int i = 0; i < 4; i++) if (w[i] >= 0) st->border[i] = (unsigned char)(w[i] > 8 ? 8 : w[i]); }
-    else if (!strcmp(p, "border-color")) { if (css_parse_color(v, &col) == 1) for (int i = 0; i < 4; i++) st->border_color[i] = col; }
-    else if (!strcmp(p, "border-style")) { if (istarts(v, "none")) for (int i = 0; i < 4; i++) st->border[i] = 0; }
-    else if (!strcmp(p, "width")) { if (parse_len(v, c, &l)) st->width = l; }
-    else if (!strcmp(p, "max-width")) { if (parse_len(v, c, &l)) st->max_width = l; }
-    else if (!strcmp(p, "min-width")) { if (parse_len(v, c, &l)) st->min_width = l; }
-    else if (!strcmp(p, "height")) { if (parse_len(v, c, &l)) st->height = l; }
-    else if (!strcmp(p, "flex-direction")) st->flex_row = !istarts(v, "column");
-    else if (!strcmp(p, "float")) st->floating = istarts(v, "left") ? 1 : istarts(v, "right") ? 2 : 0;
-    else if (!strcmp(p, "clear")) st->clear = istarts(v, "left") ? 1 : istarts(v, "right") ? 2 : istarts(v, "both") ? 3 : 0;
-    else if (!strcmp(p, "overflow") || !strcmp(p, "overflow-y")) st->bfc = (unsigned char)((st->bfc & ~1) | (istarts(v, "visible") ? 0 : 1));
-    else if (!strcmp(p, "grid-template-columns")) grid_columns(st, v, c);
-    else if (!strcmp(p, "grid-column")) grid_column(st, v);
-    else if (!strcmp(p, "gap") || !strcmp(p, "grid-gap")) {
+    else if (pid == P_border) { for (int i = 0; i < 4; i++) border_side(st, i, v, c); }
+    else if (pid == P_border_top) border_side(st, 0, v, c);
+    else if (pid == P_border_right) border_side(st, 1, v, c);
+    else if (pid == P_border_bottom) border_side(st, 2, v, c);
+    else if (pid == P_border_left) border_side(st, 3, v, c);
+    else if (pid == P_border_width) { short w[4] = { -1, -1, -1, -1 }; box4(v, c, w, 0); for (int i = 0; i < 4; i++) if (w[i] >= 0) st->border[i] = (unsigned char)(w[i] > 8 ? 8 : w[i]); }
+    else if (pid == P_border_color) { if (css_parse_color(v, &col) == 1) for (int i = 0; i < 4; i++) st->border_color[i] = col; }
+    else if (pid == P_border_style) { if (istarts(v, "none")) for (int i = 0; i < 4; i++) st->border[i] = 0; }
+    else if (pid == P_width) { if (parse_len(v, c, &l)) st->width = l; }
+    else if (pid == P_max_width) { if (parse_len(v, c, &l)) st->max_width = l; }
+    else if (pid == P_min_width) { if (parse_len(v, c, &l)) st->min_width = l; }
+    else if (pid == P_height) { if (parse_len(v, c, &l)) st->height = l; }
+    else if (pid == P_flex_direction) st->flex_row = !istarts(v, "column");
+    else if (pid == P_float) st->floating = istarts(v, "left") ? 1 : istarts(v, "right") ? 2 : 0;
+    else if (pid == P_clear) st->clear = istarts(v, "left") ? 1 : istarts(v, "right") ? 2 : istarts(v, "both") ? 3 : 0;
+    else if (pid == P_overflow || pid == P_overflow_y) st->bfc = (unsigned char)((st->bfc & ~1) | (istarts(v, "visible") ? 0 : 1));
+    else if (pid == P_grid_template_columns) grid_columns(st, v, c);
+    else if (pid == P_grid_column) grid_column(st, v);
+    else if (pid == P_gap || pid == P_grid_gap) {
         char w[64];
         const char *s = word(v, w, 64);
         gap_len(w, c, &st->row_gap);
@@ -893,12 +999,12 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         word(s, w, 64);
         if (w[0]) gap_len(w, c, &st->col_gap);
     }
-    else if (!strcmp(p, "column-gap") || !strcmp(p, "grid-column-gap")) { char w[64]; word(v, w, 64); gap_len(w, c, &st->col_gap); }
-    else if (!strcmp(p, "row-gap") || !strcmp(p, "grid-row-gap")) { char w[64]; word(v, w, 64); gap_len(w, c, &st->row_gap); }
-    else if (!strcmp(p, "clip") || !strcmp(p, "clip-path")) {
+    else if (pid == P_column_gap || pid == P_grid_column_gap) { char w[64]; word(v, w, 64); gap_len(w, c, &st->col_gap); }
+    else if (pid == P_row_gap || pid == P_grid_row_gap) { char w[64]; word(v, w, 64); gap_len(w, c, &st->row_gap); }
+    else if (pid == P_clip || pid == P_clip_path) {
         if (strstr(v, "rect(0") || strstr(v, "rect(1px") || strstr(v, "inset(50%") || strstr(v, "inset(100%")) st->display = D_NONE;
     }
-    else if (!strcmp(p, "aspect-ratio")) {
+    else if (pid == P_aspect_ratio) {
         const char *s = v;
         while (sp(*s)) s++;
         if (istarts(s, "auto")) { st->aspect = 0; s += 4; while (sp(*s)) s++; }
@@ -910,19 +1016,19 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
             if (a > 0 && b > 0 && a / b > 0.01 && a / b < 60) st->aspect = (unsigned short)(a / b * 1000 + 0.5);
         }
     }
-    else if (!strcmp(p, "object-fit")) st->object_fit = istarts(v, "cover") ? 1 : istarts(v, "contain") || istarts(v, "scale-down") ? 2 : 0;
-    else if (!strcmp(p, "position")) {
+    else if (pid == P_object_fit) st->object_fit = istarts(v, "cover") ? 1 : istarts(v, "contain") || istarts(v, "scale-down") ? 2 : 0;
+    else if (pid == P_position) {
         st->pos = istarts(v, "absolute") ? POS_ABSOLUTE : istarts(v, "fixed") ? POS_FIXED : istarts(v, "relative") ? POS_RELATIVE :
                   istarts(v, "sticky") ? POS_STICKY : POS_STATIC;
         st->fixed = st->pos == POS_ABSOLUTE || st->pos == POS_FIXED;
     }
     /* (Ed9 V3.3) Where a positioned box goes. */
-    else if (!strcmp(p, "top") || !strcmp(p, "right") || !strcmp(p, "bottom") || !strcmp(p, "left")) {
+    else if (pid == P_top || pid == P_right || pid == P_bottom || pid == P_left) {
         int k = p[0] == 't' ? 0 : p[0] == 'r' ? 1 : p[0] == 'b' ? 2 : 3;
         if (istarts(v, "auto")) st->off[k].unit = 0;
         else if (parse_len(v, c, &l)) st->off[k] = l;
     }
-    else if (!strcmp(p, "inset")) {                  /* inset: 1 to 4 lengths, like margin */
+    else if (pid == P_inset) {                  /* inset: 1 to 4 lengths, like margin */
         struct css_len q[4];
         int nq = 0;
         const char *s = v;
@@ -943,14 +1049,17 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         if (nq) for (int k = 0; k < 4; k++) st->off[k] = q[k];
     }
     /* (Ed9 V3.3) flex-grow, and the flex shorthand's first number ("flex: 1", "flex: 1 1 0%"; "none" 0, "auto" 1). */
-    else if (!strcmp(p, "max-height")) { if (parse_len(v, c, &l)) st->collapsed = l.v == 0 && l.unit != 0; else st->collapsed = 0; }
-    else if (!strcmp(p, "flex-grow")) { int g = atoi(v); st->grow = (unsigned char)(g < 0 ? 0 : g > 99 ? 99 : g); }
-    else if (!strcmp(p, "flex")) {
+    else if (pid == P_max_height) { if (parse_len(v, c, &l)) st->collapsed = l.v == 0 && l.unit != 0; else st->collapsed = 0; }
+    else if (pid == P_flex_grow) { int g = atoi(v); st->grow = (unsigned char)(g < 0 ? 0 : g > 99 ? 99 : g); }
+    else if (pid == P_flex) {
         if (istarts(v, "none")) st->grow = 0;
         else if (istarts(v, "auto")) st->grow = 1;
         else if (*v >= '0' && *v <= '9') { int g = atoi(v); if (g == 0 && v[0] == '0' && v[1] == '.' && v[2] > '0') g = 1; st->grow = (unsigned char)(g > 99 ? 99 : g); }
     }
-    else if (cur_decl && !cur_decl->noted) { cur_decl->noted = 1; note(report_sheet, "property ", p, (long)strlen(p)); }   /* (Ed10 V1) not understood: once a rule */
+    else if (cur_decl) {                                                /* not understood: */
+        cur_decl->unknown = 1;                                          /* (Ed10 V2) skipped from now on */
+        if (page_decls && !cur_decl->noted) { cur_decl->noted = 1; note(report_sheet, "property ", p, (long)strlen(p)); }   /* (Ed10 V1) the report: once a rule */
+    }
 }
 
 /* ---------- Working it out ---------- */
@@ -1024,6 +1133,12 @@ static void match_rules(struct css_sheet *s, struct dom_node *n, int *found, int
         for (int j = 0; j < lists[i]->n && *nfound < max; j++) {
             int ri = lists[i]->rules[j];
             struct rule *r = &s->rules[ri];
+            if (anc_on && r->nanc) {                                 /* (Ed10 V2) can't match: skip */
+                int ok = 1;
+                for (int k = 0; k < r->nanc && ok; k++) ok = anc_has(r->anc[k]);
+                if (!ok) continue;
+            }
+            tried++;
             if (match_from(n, r, r->nparts - 1)) found[(*nfound)++] = ri;
         }
 }
@@ -1051,8 +1166,9 @@ static void apply_decls(struct css_sheet *s, struct css_style *st, struct decl *
     (void)s;
     /* font-size first: em lengths in the same rule depend on it */
     for (int i = 0; i < n; i++) if (d[i].important == important && !strcmp(d[i].prop, "font-size")) apply(st, d[i].prop, d[i].value, c);
-    for (int i = 0; i < n; i++) if (d[i].important == important && strcmp(d[i].prop, "font-size")) {
-        cur_decl = page_decls ? &d[i] : 0;                     /* (Ed10 V1) only the page's own go in its report */
+    for (int i = 0; i < n; i++) if (d[i].important == important && !d[i].unknown && strcmp(d[i].prop, "font-size")) {
+        if (d[i].prop[0] == '-' && d[i].prop[1] == '-') continue;   /* (custom properties: done before) */
+        cur_decl = &d[i];                                      /* (Ed10 V2) to mark one not understood */
         apply(st, d[i].prop, d[i].value, c);
     }
     cur_decl = 0;
@@ -1065,6 +1181,9 @@ static void add_vars(struct css_sheet *keep_in, struct css_style *st, struct dec
         if (!v) return;
         v->name = d[i].prop;
         v->value = d[i].value;
+        v->len = (int)strlen(v->name);
+        v->h = hash32n(v->name, v->len, '-');
+        v->idx = 0; v->hits = 0;
         v->up = st->vars;
         st->vars = v;
     }
@@ -1078,17 +1197,40 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
     static int found[2][512];
     static struct hit hits[1024];
     report_sheet = s;
-    if (s) { s->rep.elements = 0; s->rep.hidden = 0; }
+    vars_sheet = s ? s : defaults;
+    unsigned long long T[6] = { 0 }, t0 = cycles(), t1, tstart = t0;
+    tried = 0;
+    long matched = 0;
+    if (s) { s->rep.elements = 0; s->rep.hidden = 0; memset(s->rep.hid_why, 0, sizeof s->rep.hid_why); }
+    /* (Ed10 V2) The ancestor filter follows the walk: the path from the top
+       to the element being styled. */
+    static struct dom_node **path;
+    static int path_room;
+    int depth = 0;
+    memset(anc_count, 0, sizeof anc_count);
+    anc_on = 1;
     for (struct dom_node *n = doc; n; n = dom_next(n, doc)) {
         if (n->type != DOM_ELEMENT) continue;
-        if (!n->style && !(n->style = malloc(sizeof *n->style))) continue;
+        if (anc_on) {
+            while (depth > 0 && path[depth - 1] != n->parent) anc_element(path[--depth], -1);
+            if (depth == path_room) {
+                int room = path_room ? path_room * 2 : 256;
+                struct dom_node **m = realloc(path, (size_t)room * sizeof *m);
+                if (m) { path = m; path_room = room; }
+                else anc_on = 0;                                    /* (no memory: every rule is tried, as before) */
+            }
+        }
+        if (!n->style && !(n->style = malloc(sizeof *n->style))) { if (anc_on) { path[depth++] = n; anc_element(n, 1); } continue; }
         const struct css_style *parent = n->parent && n->parent->type == DOM_ELEMENT ? n->parent->style : 0;
         struct css_style *st = n->style;
         initial(st, parent);
         struct ctx c = { vw, vh, parent ? parent->size : 16, 16, vw };
         int nf0 = 0, nf1 = 0;
+        t0 = cycles();
         match_rules(defaults, n, found[0], &nf0, 512);
         if (s) match_rules(s, n, found[1], &nf1, 512);
+        matched += nf0 + nf1;
+        t1 = cycles(); T[CSS_T_MATCH] += t1 - t0; t0 = t1;
         int nh = 0;
         for (int i = 0; i < nf0 && nh < 1024; i++) hits[nh++] = (struct hit){ &defaults->rules[found[0][i]], 0 };
         for (int i = 0; i < nf1 && nh < 1024; i++) hits[nh++] = (struct hit){ &s->rules[found[1][i]], 1 };
@@ -1098,14 +1240,17 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
             while (j > 0 && hit_before(&h, &hits[j - 1])) { hits[j] = hits[j - 1]; j--; }
             hits[j] = h;
         }
+        t1 = cycles(); T[CSS_T_SORT] += t1 - t0; t0 = t1;
         /* style="": parsed for this element only (kept in the page's sheet's memory) */
         struct decl *inl = 0;
         int ninl = 0;
         const char *sa = dom_attr(n, "style");
         if (sa && s) ninl = parse_decls(s, sa, sa + strlen(sa), &inl);
+        t1 = cycles(); T[CSS_T_INLINE] += t1 - t0; t0 = t1;
         /* Custom properties first: everything else may use them. */
         for (int i = 0; i < nh; i++) add_vars(s ? s : defaults, st, hits[i].r->decls, hits[i].r->ndecls);
         if (ninl) add_vars(s, st, inl, ninl);
+        t1 = cycles(); T[CSS_T_VARS] += t1 - t0; t0 = t1;
         for (int i = 0; i < nh; i++) { page_decls = hits[i].sheet; apply_decls(s, st, hits[i].r->decls, hits[i].r->ndecls, 0, &c); }
         page_decls = 1;
         if (ninl) apply_decls(s, st, inl, ninl, 0, &c);
@@ -1113,6 +1258,7 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
         page_decls = 1;
         if (ninl) apply_decls(s, st, inl, ninl, 1, &c);
         page_decls = 0;
+        t1 = cycles(); T[CSS_T_APPLY] += t1 - t0; t0 = t1;
         int why = st->display == D_NONE ? CSS_HID_DISPLAY : -1;  /* (Ed10 V1) what hid it, for the report */
         /* Attributes that are really style. */
         if (!strcmp(n->tag, "font")) {
@@ -1152,6 +1298,7 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
         (void)px_of;
         /* (Ed10 V1) The report counts the outermost of each hidden part of
            the page (not <head>, scripts and the like, which are never shown). */
+        if (anc_on) { path[depth++] = n; anc_element(n, 1); }       /* (Ed10 V2) its children have it above them */
         if (s) {
             s->rep.elements++;
             static const char *never[] = { "head", "script", "style", "template", "noscript", "meta", "link", "title", "base", 0 };
@@ -1161,6 +1308,13 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
         }
     }
     report_sheet = 0;
+    anc_on = 0;
+    if (s) {
+        unsigned long long all = cycles() - tstart, known = 0;
+        for (int i = 0; i < CSS_T_REST; i++) { s->rep.t[i] = T[i]; known += T[i]; }
+        s->rep.t[CSS_T_REST] = all > known ? all - known : 0;
+        s->rep.tried = tried; s->rep.matched = matched;
+    }
 }
 
 /* ---------- (Ed8 V8) Selectors for JavaScript: matches(), querySelector() ---------- */

@@ -876,6 +876,18 @@ static void page_report(void) {
              "<li>Styles: %ld ms (%d rules)</li><li>Layout: %ld ms</li></ul>",
              rep.net_ms, rep.kb, rep.parse_ms, rep.script_ms, rep.js_errors, rep.style_ms, rep.rules, rep.layout_ms);
     ab_add(line);
+    {                                                                /* (Ed10 V2) where the styles' time went */
+        unsigned long long all = 0;
+        for (int i = 0; i < 6; i++) all += rep.css.t[i];
+        if (all) {
+            static const char *tn[] = { "finding the rules", "putting them in order", "style=\"\" attributes", "custom properties (--x)", "applying declarations", "the rest" };
+            snprintf(line, sizeof line, "<p class=dim>Styles, the last time they were worked out (%ld rules tried, %ld matched, %ld styles shared):</p><ul>",
+                     rep.css.tried, rep.css.matched, rep.css.shared);
+            ab_add(line);
+            for (int i = 0; i < 6; i++) { snprintf(line, sizeof line, "<li>%s: %d%%</li>", tn[i], (int)(rep.css.t[i] * 100 / all)); ab_add(line); }
+            ab_add("</ul>");
+        }
+    }
     snprintf(line, sizeof line, "<h2>Elements</h2><ul><li>%d elements; %d part%s of the page %s hidden (each with everything in it)%s</li><ul>",
              rep.css.elements, rep.css.hidden, rep.css.hidden == 1 ? "" : "s", rep.css.hidden == 1 ? "is" : "are", rep.css.hidden ? ":" : ".");
     ab_add(line);

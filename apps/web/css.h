@@ -84,7 +84,14 @@ struct css_report {
     int hid_why[5];                       /* what hid them: CSS_HID_... (only the outermost of each hidden part) */
     struct { char what[40]; int n; } item[CSS_REPORT_ITEMS];
     int nitems, others;                   /* others: different things past the list's end */
+    /* (Ed10 V2) Where the last css_compute's time went, in processor cycles:
+       CSS_T_MATCH finding the rules, _SORT putting them in order, _INLINE
+       style="" attributes, _VARS custom properties, _APPLY declarations,
+       _REST everything else. And how many rules were tried and matched. */
+    unsigned long long t[6];
+    long tried, matched, shared;
 };
+enum { CSS_T_MATCH, CSS_T_SORT, CSS_T_INLINE, CSS_T_VARS, CSS_T_APPLY, CSS_T_REST };
 enum { CSS_HID_DISPLAY, CSS_HID_ATTR, CSS_HID_DIALOG, CSS_HID_FOLDED, CSS_HID_TINY };
 const struct css_report *css_report_of(const struct css_sheet *s);
 

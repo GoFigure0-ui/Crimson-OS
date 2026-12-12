@@ -967,3 +967,36 @@ The test pages, before (what passes and what fails):
 - **Pictures:**
   - pass: PNG, SVG, `<picture>`, and `srcset` with `1x`;
   - fail: `srcset` with widths, WebP, and CSS background pictures.
+
+## The Browser edition, V2: styles fast (Edition 10 V2)
+
+Working out every element's style was the slowest part of opening a big page. It took 1.8 s on Wikipedia and 3.7 s on CNN. V2 makes it about ten times faster, and pages look exactly as before.
+
+**What changed** (`apps/web/css.c`):
+- **The ancestor filter.** While styles are worked out, the Browser keeps a small table of the tags, ids and classes above the current element. A rule like `.nav li > a` needs a `.nav` and an `li` above the element. If the table has never seen them, the rule isn't tried. This is the same trick real browsers use. On `many.html` it cut the rules tried from 2 million to under 10,000.
+- **Custom properties are indexed.** `var(--x)` used to read through every custom property in scope, often hundreds on big sites. Now a list that many elements share gets an index the first time it is read often.
+- **Properties by number.** Each declaration's property is looked up once and kept as a number. Properties the Browser doesn't understand are marked once and skipped after that.
+- **Smaller savings:**
+  - colour names are only looked up for words that could be colour names;
+  - `var(` is only checked where a value has a "v";
+  - values are copied without padding.
+- **A bug fixed on the way:** the V1 report's "not understood" mark wasn't cleared when a declaration was read, so some properties could be left out of `about:page`.
+
+**`about:page` now shows where the styles' time went:** finding the rules, putting them in order, `style=""` attributes, custom properties, applying declarations, and the rest. It also shows how many rules were tried and how many matched.
+
+**Checked:** a test program built for the Mac works out every style on a page and takes a fingerprint of the results. The fingerprints are the same before and after each change, on `many.html` (with and without `test.css`) and on a 13,000-element page shaped like Wikipedia. In QEMU, the test pages look as they did in V1.
+
+**Before and after** (QEMU, Styles time in `about:page`):
+
+| Page | Rules | V1 | V2 |
+|---|---|---|---|
+| Wikipedia, Cat | 1228 | 1820 ms | 210 ms |
+| CNN front page | 11692 | 3720 ms | 220 ms |
+| GitHub repository | 10245 | 1350 ms | 120 ms |
+| `many.html` | 5007 | 920 ms | 70 ms |
+
+**Not done yet:**
+- **Style sharing:** identical brothers still each get their style worked out.
+- **Partial restyling:** a script's changes to the page restyle the whole page.
+
+With styles ten times faster, both matter less. They can come back if a page shows they're needed.
