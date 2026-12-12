@@ -66,7 +66,33 @@ extern BYTE *win_page_prot;
 #define PEB_PROCESS_HEAP   0x30
 #define TLS_SLOTS          64
 extern BYTE *win_teb, *win_peb;
-static inline u64 *teb_u64(int off) { return (u64 *)(win_teb + off); }
+/* (Ed9 V8) The running thread's own block: gs:[0x30] once the first one
+   is set up (win_teb_ready), the main thread's before that. */
+extern int win_teb_ready;
+static inline BYTE *cur_teb(void) {
+    if (!win_teb_ready) return win_teb;
+    u64 t;
+    __asm__ volatile ("mov %%gs:0x30, %0" : "=r"(t));
+    return (BYTE *)t;
+}
+static inline u64 *teb_u64(int off) { return (u64 *)(cur_teb() + off); }
+#define TEB_ERRNO   0x1F00              /* (Ed9 V8) the C runtime's errno, per thread */
+#define TEB_WTHREAD 0x1F08              /* (Ed9 V8) its thread object (threads.c) */
+int *win_errno_ptr(void);
+#define errno_ (*win_errno_ptr())
+/* (Ed9 V8) One lock for winrun's own short tables (handles, fds, FILEs). */
+extern struct lock win_lock;
+/* threads.c */
+extern const struct win_module thread_module;
+int  win_sync_close(HANDLE h);          /* 1: it was a thread/event/... handle (closed) */
+void win_threads_clear_slot(int i);     /* TlsAlloc/TlsFree: that slot is 0 in every thread */
+void win_threads_main(void);            /* the main thread's own object (main.c) */
+void win_threads_setup(u64 tls_start, u64 tls_end, u64 tls_zero, const u64 *callbacks, int ncallbacks, u64 stack_reserve);
+DWORD win_thread_id(void);
+extern const struct win_module pthread_module;
+int  win_tls_slot_used(int i);
+void win_tls_slot_take(int i);
+void win_tls_slot_give(int i);
 
 /* ---------- Shared helpers ---------- */
 void k32_set_last_error(DWORD e);

@@ -16,6 +16,8 @@ enum {
     SYS_FILE_WRITE_AT, SYS_FILE_TRUNCATE,          /* Ed9 V4 */
     SYS_SOUND_OPEN, SYS_SOUND_WRITE, SYS_SOUND_CTL, SYS_BEEP,   /* Ed9 V5 */
     SYS_VMEM_ALLOC, SYS_VMEM_PROTECT, SYS_VMEM_FREE, SYS_VMEM_QUERY,   /* Ed9 V7 */
+    SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_WAIT, SYS_THREAD_SELF,   /* Ed9 V8 */
+    SYS_WAIT_ADDR, SYS_WAKE_ADDR,
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -40,6 +42,45 @@ long vm_protect(unsigned long addr, unsigned long size, int prot) { return sysca
 long vm_decommit(unsigned long addr, unsigned long size) { return syscall3(SYS_VMEM_FREE, (long)addr, (long)size, 1); }
 long vm_release(unsigned long base) { return syscall3(SYS_VMEM_FREE, (long)base, 0, 2); }
 long vm_query(unsigned long addr, struct vm_info *out) { return syscall3(SYS_VMEM_QUERY, (long)addr, (long)out, 0); }
+
+/* ---------- Threads (Ed9 V8) ---------- */
+long thread_create_raw(void *rip, unsigned long rsp, void *arg) { return syscall3(SYS_THREAD_CREATE, (long)rip, (long)rsp, (long)arg); }
+void thread_end(int code) { syscall3(SYS_THREAD_EXIT, code, 0, 0); for (;;) {} }
+int  thread_join(long id, unsigned long ms) { return (int)syscall3(SYS_THREAD_WAIT, id, (long)ms, 0); }
+long thread_self(void) { return syscall3(SYS_THREAD_SELF, 0, 0, 0); }
+int  wait_addr(volatile unsigned *addr, unsigned expected, unsigned long ms) { return (int)syscall3(SYS_WAIT_ADDR, (long)addr, expected, (long)ms); }
+void wake_addr(volatile unsigned *addr) { syscall3(SYS_WAKE_ADDR, (long)addr, 0, 0); }
+
+/* 0 free, 1 taken, 2 taken and someone may be waiting (only then does
+   giving it back need a system call). */
+void lock_take(struct lock *l) {
+    unsigned c = __sync_val_compare_and_swap(&l->v, 0, 1);
+    if (!c) return;
+    do {
+        if (c == 2 || __sync_val_compare_and_swap(&l->v, 1, 2) != 0) wait_addr(&l->v, 2, 0xFFFFFFFFul);
+    } while ((c = __sync_val_compare_and_swap(&l->v, 0, 2)) != 0);
+}
+void lock_give(struct lock *l) {
+    if (__sync_fetch_and_sub(&l->v, 1) != 1) { l->v = 0; wake_addr(&l->v); }
+}
+
+/* A new thread starts here, its function and argument at its stack's top. */
+struct thread_rec { void (*fn)(void *); void *arg; };
+static void thread_entry(struct thread_rec *r) {
+    r->fn(r->arg);
+    thread_end(0);
+}
+long thread_new(void (*fn)(void *), void *arg) {
+    unsigned long size = 256 << 10;
+    long base = vm_alloc(0, size, VM_RESERVE | VM_STACK_REGION, VM_READ_WRITE);
+    if (base < 0) return base;
+    if (vm_alloc((unsigned long)base + size - 16384, 16384, VM_COMMIT, VM_READ_WRITE) < 0) { vm_release((unsigned long)base); return -2; }
+    struct thread_rec *r = (struct thread_rec *)(base + size - 64);
+    r->fn = fn; r->arg = arg;
+    long id = thread_create_raw((void *)thread_entry, (unsigned long)r, r);
+    if (id < 0) vm_release((unsigned long)base);
+    return id;
+}
 
 /* ---------- Files ---------- */
 long file_read(const char *path, long offset, void *buf, long len) { return syscall4(SYS_FILE_READ, (long)path, (long)buf, len, offset); }
@@ -123,7 +164,15 @@ static void *more(long n) {                               /* fresh memory from M
     return got == -1 ? 0 : (void *)got;
 }
 
+static struct lock heap_lock = LOCK_INIT;            /* (Ed9 V8) for programs with threads */
+static void *malloc_unlocked(long size);
 void *malloc(long size) {
+    lock_take(&heap_lock);
+    void *p = malloc_unlocked(size);
+    lock_give(&heap_lock);
+    return p;
+}
+static void *malloc_unlocked(long size) {
     if (size <= 0) size = 1;
     if (size <= (16L << (SMALL_CLASSES - 1))) {
         int c = 0;
@@ -158,6 +207,7 @@ void *malloc(long size) {
 
 void free(void *ptr) {
     if (!ptr) return;
+    lock_take(&heap_lock);
     struct block *b = (struct block *)ptr - 1;
     if (b->size <= (16L << (SMALL_CLASSES - 1))) {
         int c = 0;
@@ -168,6 +218,7 @@ void free(void *ptr) {
         b->next = free_large;
         free_large = b;
     }
+    lock_give(&heap_lock);
 }
 long malloc_size(void *ptr) { return ptr ? ((struct block *)ptr - 1)->size : 0; }   /* (Ed8 V4: for realloc) */
 

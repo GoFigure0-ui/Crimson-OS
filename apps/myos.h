@@ -49,6 +49,31 @@ long vm_decommit(unsigned long addr, unsigned long size);
 long vm_release(unsigned long base);
 long vm_query(unsigned long addr, struct vm_info *out);
 
+/* (Ed9 V8) Threads: a program may run up to 16 at once, all sharing its
+   memory. thread_new() starts fn(arg) on a stack of its own (256 KB that
+   grows as it's used) and returns its id (negative: refused). A thread
+   ends when fn returns, or with thread_end(); the program ends when its
+   last thread does, or at once when any thread calls exit().
+   thread_join() waits for a thread to end (ms: 0xFFFFFFFF = forever): 0
+   it has, 2 time ran out. */
+long thread_new(void (*fn)(void *), void *arg);
+void thread_end(int code) __attribute__((noreturn));
+int  thread_join(long id, unsigned long ms);
+long thread_self(void);
+/* The raw call: start at `rip` (in the program's code) with stack top
+   `rsp` (16-byte aligned) and `arg` in rdi (and rcx). */
+long thread_create_raw(void *rip, unsigned long rsp, void *arg);
+/* Waiting on a word ("futex"): wait_addr sleeps while *addr == expected,
+   until wake_addr(addr) or ms pass. 0 woken, 1 it wasn't expected, 2 time
+   ran out. */
+int  wait_addr(volatile unsigned *addr, unsigned expected, unsigned long ms);
+void wake_addr(volatile unsigned *addr);
+/* A lock for threads (malloc and free use one). */
+struct lock { volatile unsigned v; };
+#define LOCK_INIT { 0 }
+void lock_take(struct lock *l);
+void lock_give(struct lock *l);
+
 /* Time */
 void sleep_ms(long ms);
 long uptime_ms(void);

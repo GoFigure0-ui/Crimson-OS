@@ -97,8 +97,13 @@ static void *invalid_parameter_handler;
 static WINAPI void *set_invalid_parameter_handler(void *h) { void *old = invalid_parameter_handler; invalid_parameter_handler = h; return old; }
 static WINAPI int configthreadlocale(int mode) { (void)mode; return 2; }      /* _DISABLE_PER_THREAD_LOCALE */
 static WINAPI void *signal_(int sig, void *handler) { (void)sig; (void)handler; return 0; }   /* SIG_DFL */
-int errno_;                       /* (Ed9 V4: shared with stdio.c) */
-static WINAPI int *errno_fn(void) { return &errno_; }
+/* (Ed9 V8) errno is each thread's own, in its thread block. */
+int *win_errno_ptr(void) {
+    static int early;
+    BYTE *t = cur_teb();
+    return t ? (int *)(t + TEB_ERRNO) : &early;
+}
+static WINAPI int *errno_fn(void) { return win_errno_ptr(); }
 static WINAPI int set_fmode(int m) { fmode = m; return 0; }
 /* Exceptions are explained in V9; for now no handler claims them. */
 static WINAPI int c_specific_handler(void *rec, void *frame, void *ctx, void *disp) {

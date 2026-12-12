@@ -22,6 +22,7 @@ BYTE *win_image;
 u64 win_image_size;
 BYTE *win_page_prot;
 BYTE *win_teb, *win_peb;
+int win_teb_ready;                                 /* (Ed9 V8) gs: now points at the running thread's block */
 
 static const BYTE *raw;           /* the .exe file */
 static u64 raw_size;
@@ -71,11 +72,12 @@ static int dll_is(const char *group, const char *dll) {
     if (same(group, "user32")) return same_nocase(dll, "user32.dll") || same_nocase(dll, "user32");    /* (Ed9 V6) */
     if (same(group, "gdi32")) return same_nocase(dll, "gdi32.dll") || same_nocase(dll, "gdi32");
     if (same(group, "psapi")) return same_nocase(dll, "psapi.dll") || same_nocase(dll, "psapi");     /* (Ed9 V7) */
+    if (same(group, "winpthread")) return same_nocase(dll, "libwinpthread-1.dll");                    /* (Ed9 V8) */
     if (same(group, "crt"))
         return same_nocase(dll, "ucrtbase.dll") || same_nocase(dll, "msvcrt.dll") || starts_nocase(dll, "api-ms-win-crt-");
     return 0;
 }
-static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &mem_module, &ucrt_module, &crt_io_module, &user32_module, &gdi_module };
+static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &mem_module, &thread_module, &pthread_module, &ucrt_module, &crt_io_module, &user32_module, &gdi_module };
 
 #define MISSING_MAX 256
 extern const BYTE win_missing_stubs[];
@@ -149,11 +151,13 @@ static int set_up_thread(const struct win_info *wi) {
     *teb_u64(TEB_STACK_LIMIT) = wi->stack_lo;
     *teb_u64(TEB_SELF)        = (u64)win_teb;
     *teb_u64(TEB_PROCESS_ID)  = 0x1004;
-    *teb_u64(TEB_THREAD_ID)   = 0x1008;
     *teb_u64(TEB_PEB)         = (u64)win_peb;
     *(u64 *)(win_peb + PEB_IMAGE_BASE)   = (u64)image;
     *(u64 *)(win_peb + PEB_PROCESS_HEAP) = (u64)win_process_heap();   /* (Ed9 V7) a real one */
-    return win_set_teb(win_teb) == 0;
+    if (win_set_teb(win_teb) != 0) return 0;
+    win_teb_ready = 1;
+    win_threads_main();                            /* (Ed9 V8) its thread id and object */
+    return 1;
 }
 
 /* ---------- Starting it (V7: on its own stack) ---------- */
@@ -161,6 +165,7 @@ static int set_up_thread(const struct win_info *wi) {
 static u64 callbacks[CALLBACKS_MAX];
 static int ncallbacks;
 static u64 start_at;
+static u64 tls_tmpl_start, tls_tmpl_end, tls_tmpl_zero;
 
 /* Runs fn on the stack whose top is `top`; never comes back. */
 void win_run_on_stack(void (*fn)(void), u64 top) __attribute__((noreturn));
@@ -317,6 +322,7 @@ int main(int argc, char **argv) {
         array[0] = (u64)block;
         *(DWORD *)index_at = 0;                         /* its slot: the first */
         *teb_u64(TEB_TLS_POINTER) = (u64)array;
+        tls_tmpl_start = start; tls_tmpl_end = end; tls_tmpl_zero = zero_fill;   /* (Ed9 V8) for other threads */
     }
 
     /* 5. Lock each part: the headers read-only, sections as they say. */
@@ -373,5 +379,6 @@ int main(int argc, char **argv) {
     *teb_u64(TEB_STACK_BASE)  = (u64)stack_base + reserve;
     *teb_u64(TEB_STACK_LIMIT) = (u64)stack_base + reserve - commit;
     *teb_u64(TEB_DEALLOCATION_STACK) = (u64)stack_base;
+    win_threads_setup(tls_tmpl_start, tls_tmpl_end, tls_tmpl_zero, callbacks, ncallbacks, reserve);   /* (Ed9 V8) */
     win_run_on_stack(run_program, (u64)stack_base + reserve);
 }

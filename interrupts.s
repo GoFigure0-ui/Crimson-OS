@@ -137,6 +137,35 @@ enter_user:
     xor %r15d, %r15d
     iretq
 
+/* void enter_user_thread(uint64_t rip, uint64_t rsp, uint64_t arg)
+   (Ed9 V8) Starts another thread of a program in ring 3, like enter_user,
+   with its one argument in both rdi (C on Crimson) and rcx (Windows). */
+.global enter_user_thread
+enter_user_thread:
+    mov %rdi, %rax           /* rip */
+    mov %rsi, %r8            /* rsp */
+    mov %rdx, %rdi           /* arg */
+    pushq $0x23
+    pushq %r8
+    pushq $0x202
+    pushq $0x1B
+    pushq %rax
+    mov %rdi, %rcx
+    xor %eax, %eax
+    xor %ebx, %ebx
+    xor %edx, %edx
+    xor %esi, %esi
+    xor %ebp, %ebp
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
+    xor %r12d, %r12d
+    xor %r13d, %r13d
+    xor %r14d, %r14d
+    xor %r15d, %r15d
+    iretq
+
 /* Saves the interrupted code's state, calls isr_handler(struct registers *)
    in isr.c, then restores everything from the registers it returns and
    goes back to where that code left off.

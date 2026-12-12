@@ -20,11 +20,10 @@
 #define H_OUT ((HANDLE)0x14)
 #define H_ERR ((HANDLE)0x18)
 #define PROCESS_ID 0x1004                /* made up, but steady */
-#define THREAD_ID  0x1008
 
 /* ---------- Errors: kept in the thread block, like Windows ---------- */
-void k32_set_last_error(DWORD e) { if (win_teb) *(DWORD *)(win_teb + TEB_LAST_ERROR) = e; }
-static WINAPI DWORD GetLastError(void) { return win_teb ? *(DWORD *)(win_teb + TEB_LAST_ERROR) : 0; }
+void k32_set_last_error(DWORD e) { BYTE *t = cur_teb(); if (t) *(DWORD *)(t + TEB_LAST_ERROR) = e; }
+static WINAPI DWORD GetLastError(void) { BYTE *t = cur_teb(); return t ? *(DWORD *)(t + TEB_LAST_ERROR) : 0; }
 static WINAPI void SetLastError(DWORD e) { k32_set_last_error(e); }
 
 static WINAPI __attribute__((noreturn)) void ExitProcess(DWORD code) { ucrt_exit((int)code); }
@@ -45,9 +44,7 @@ static WINAPI HANDLE GetModuleHandleA(const char *name) {
     return 0;
 }
 static WINAPI HANDLE GetCurrentProcess(void) { return (HANDLE)-1; }
-static WINAPI HANDLE GetCurrentThread(void)  { return (HANDLE)-2; }
 static WINAPI DWORD GetCurrentProcessId(void) { return PROCESS_ID; }
-static WINAPI DWORD GetCurrentThreadId(void)  { return THREAD_ID; }
 static WINAPI BOOL IsDebuggerPresent(void) { return 0; }
 
 static void *unhandled_filter;
@@ -57,39 +54,24 @@ static WINAPI void *SetUnhandledExceptionFilter(void *filter) {
     return old;
 }
 
-/* ---------- Locks (one thread: they keep count) ---------- */
-struct critical_section {                       /* Windows' CRITICAL_SECTION, 40 bytes */
-    void *debug; LONG lock_count, recursion; HANDLE owner, sem; u64 spin;
-};
-static WINAPI void InitializeCriticalSection(struct critical_section *cs) {
-    BYTE *b = (BYTE *)cs;
-    for (unsigned i = 0; i < sizeof *cs; i++) b[i] = 0;
-    cs->lock_count = -1;
-}
-static WINAPI BOOL InitializeCriticalSectionAndSpinCount(struct critical_section *cs, DWORD spin) {
-    (void)spin; InitializeCriticalSection(cs); return 1;
-}
-static WINAPI void EnterCriticalSection(struct critical_section *cs) {
-    cs->lock_count++; cs->recursion++; cs->owner = (HANDLE)(u64)THREAD_ID;
-}
-static WINAPI BOOL TryEnterCriticalSection(struct critical_section *cs) { EnterCriticalSection(cs); return 1; }
-static WINAPI void LeaveCriticalSection(struct critical_section *cs) {
-    if (cs->recursion > 0 && --cs->recursion == 0) cs->owner = 0;
-    cs->lock_count--;
-}
-static WINAPI void DeleteCriticalSection(struct critical_section *cs) { (void)cs; }
+/* (Ed9 V8) Locks and threads are in threads.c. */
 
 /* ---------- Thread-local slots (TlsAlloc and friends) ---------- */
 static BYTE tls_used[TLS_SLOTS];
+/* (Ed9 V8) pthread keys (threads.c) share the slots. */
+int  win_tls_slot_used(int i) { return tls_used[i]; }
+void win_tls_slot_take(int i) { tls_used[i] = 1; }
+void win_tls_slot_give(int i) { tls_used[i] = 0; win_threads_clear_slot(i); }
 static WINAPI DWORD TlsAlloc(void) {
     for (int i = 0; i < TLS_SLOTS; i++)
-        if (!tls_used[i]) { tls_used[i] = 1; *teb_u64(TEB_TLS_SLOTS + 8 * i) = 0; return (DWORD)i; }
+        if (!tls_used[i]) { tls_used[i] = 1; win_threads_clear_slot(i); return (DWORD)i; }
     k32_set_last_error(ERROR_NO_MORE_ITEMS);
     return 0xFFFFFFFFu;                          /* TLS_OUT_OF_INDEXES */
 }
 static WINAPI BOOL TlsFree(DWORD i) {
     if (i >= TLS_SLOTS || !tls_used[i]) { k32_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     tls_used[i] = 0;
+    win_threads_clear_slot((int)i);
     return 1;
 }
 static WINAPI void *TlsGetValue(DWORD i) {
@@ -136,14 +118,10 @@ static WINAPI void GetSystemTimeAsFileTime(u64 *ft) {
 
 static const struct win_export k32_list[] = {
     { "kernel32", "Beep",                      (void *)Beep },
-    { "kernel32", "DeleteCriticalSection",     (void *)DeleteCriticalSection },
-    { "kernel32", "EnterCriticalSection",      (void *)EnterCriticalSection },
     { "kernel32", "ExitProcess",               (void *)ExitProcess },
     { "kernel32", "GetCommandLineA",           (void *)GetCommandLineA },
     { "kernel32", "GetCurrentProcess",         (void *)GetCurrentProcess },
     { "kernel32", "GetCurrentProcessId",       (void *)GetCurrentProcessId },
-    { "kernel32", "GetCurrentThread",          (void *)GetCurrentThread },
-    { "kernel32", "GetCurrentThreadId",        (void *)GetCurrentThreadId },
     { "kernel32", "GetLastError",              (void *)GetLastError },
     { "kernel32", "GetModuleHandleA",          (void *)GetModuleHandleA },
     { "kernel32", "GetStartupInfoA",           (void *)GetStartupInfoA },
@@ -152,10 +130,7 @@ static const struct win_export k32_list[] = {
     { "kernel32", "GetSystemTimeAsFileTime",   (void *)GetSystemTimeAsFileTime },
     { "kernel32", "GetTickCount",              (void *)GetTickCount },
     { "kernel32", "GetTickCount64",            (void *)GetTickCount64 },
-    { "kernel32", "InitializeCriticalSection", (void *)InitializeCriticalSection },
-    { "kernel32", "InitializeCriticalSectionAndSpinCount", (void *)InitializeCriticalSectionAndSpinCount },
     { "kernel32", "IsDebuggerPresent",         (void *)IsDebuggerPresent },
-    { "kernel32", "LeaveCriticalSection",      (void *)LeaveCriticalSection },
     { "kernel32", "QueryPerformanceCounter",   (void *)QueryPerformanceCounter },
     { "kernel32", "QueryPerformanceFrequency", (void *)QueryPerformanceFrequency },
     { "kernel32", "SetLastError",              (void *)SetLastError },
@@ -165,6 +140,5 @@ static const struct win_export k32_list[] = {
     { "kernel32", "TlsFree",                   (void *)TlsFree },
     { "kernel32", "TlsGetValue",               (void *)TlsGetValue },
     { "kernel32", "TlsSetValue",               (void *)TlsSetValue },
-    { "kernel32", "TryEnterCriticalSection",   (void *)TryEnterCriticalSection },
 };
 const struct win_module k32_module = { k32_list, sizeof k32_list / sizeof *k32_list };

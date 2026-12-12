@@ -235,6 +235,7 @@ struct hblock {                                  /* 48 bytes, before each block 
 };
 struct heap { DWORD id, flags; struct hblock *first; u64 count; };
 static struct heap process_heap = { HEAP_ID, 0, 0, 0 };
+static struct lock heap_lock = LOCK_INIT;        /* (Ed9 V8) the heaps' block lists */
 
 /* The block's header, or NULL if p isn't a heap block (memory from
    winrun's own malloc, say: then the C runtime falls back to that). */
@@ -265,19 +266,23 @@ static void *heap_alloc(struct heap *h, u64 size, int zero) {
         room = (u64)malloc_size(b) - sizeof *b;
     }
     b->heap = h; b->size = size; b->room = room; b->magic = HEAP_MAGIC;
+    lock_take(&heap_lock);
     b->prev = 0; b->next = h->first;
     if (h->first) h->first->prev = b;
     h->first = b;
     h->count++;
+    lock_give(&heap_lock);
     if (zero) for (u64 i = 0; i < size; i++) ((BYTE *)(b + 1))[i] = 0;
     return b + 1;
 }
 static void heap_free_block(struct hblock *b) {
     struct heap *h = b->heap;
+    lock_take(&heap_lock);
     if (b->prev) b->prev->next = b->next; else h->first = b->next;
     if (b->next) b->next->prev = b->prev;
     h->count--;
     b->magic = 0;
+    lock_give(&heap_lock);
     if (b->room + sizeof *b >= BIG_BLOCK && ((u64)b & 0xFFFF) == 0 && vm_release((unsigned long)b) == 0) return;
     free(b);
 }
@@ -311,7 +316,13 @@ static WINAPI HANDLE HeapCreate(DWORD options, u64 initial, u64 max) {
 static WINAPI BOOL HeapDestroy(HANDLE hh) {
     struct heap *h = hh;
     if (!heap_ok(h) || h == &process_heap) { k32_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    while (h->first) heap_free_block(h->first);
+    for (;;) {
+        lock_take(&heap_lock);
+        struct hblock *b = h->first;
+        lock_give(&heap_lock);
+        if (!b) break;
+        heap_free_block(b);
+    }
     h->id = 0;
     free(h);
     return 1;

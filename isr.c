@@ -38,9 +38,15 @@ struct registers *isr_handler(struct registers *r) {
         user_access_open();       /* the kernel may touch the program's memory now (SMAP)... */
         syscall_handler(r);
         user_access_close();      /* ...and only now */
+        /* (Ed9 V8) System calls come through a trap gate, so interrupts are
+           on here; the scheduler must not be interrupted halfway (a timer
+           tick inside it could leave a thread marked running that never
+           runs again). iretq puts them back as the program had them. */
+        __asm__ volatile ("cli");
         return thread_schedule(r, false);
     }
 
+    if (r->int_no == 14 && (r->cs & 3) == 0 && process_kernel_fault(r)) return r;   /* (Ed9 V8) */
     if (r->int_no < 32) {
         console_set_color(0x4F);  /* white on red */
         kprint("\n*** KERNEL PANIC: ");

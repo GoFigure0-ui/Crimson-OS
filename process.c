@@ -45,6 +45,7 @@
 #include "sound.h"
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t argc, uint64_t argv) __attribute__((noreturn));
+extern void enter_user_thread(uint64_t rip, uint64_t rsp, uint64_t arg) __attribute__((noreturn));
 
 #define PTE_PRESENT 0x1
 #define PTE_WRITE   0x2
@@ -105,7 +106,13 @@ struct process {
     int      nvm;
     uint64_t vm_pages;
     uint64_t vm_next;                /* where the next reservation is looked for */
+    /* (Ed9 V8) Its threads: the first (`thread`, which also names the
+       program everywhere) and any it started. It ends when they all have. */
+    int      tids[16];
+    int      ntids;
+    struct mutex lock;               /* its memory, for one thread at a time */
 };
+#define PROC_THREADS 16
 
 /* (Ed9 V7) One reservation: `pages` pages from `base` (64 KiB-aligned; it
    also owns the rest of its last 64 KiB). Pages inside are committed
@@ -115,6 +122,7 @@ struct vregion { uint64_t base; uint32_t pages, flags; };
 #define VM_STACK 1                   /* a thread's stack: its lowest page is the guard */
 static struct vregion *vm_find(const struct process *p, uint64_t va);
 static bool stack_give(struct process *p, uint64_t va);
+static bool proc_alive(const struct process *p);
 
 /* (Ed8 V7) How a sandboxed program from the internet is kept in (programs.h):
    L_NONE: the ordinary sandbox (or none); L_MILD: its folder, asks for the
@@ -146,7 +154,16 @@ static uint64_t *down(uint64_t *t, int i) {
 
 /* Gives the program a fresh zeroed page at va (if it hasn't one already).
    Returns the page's physical address, or 0 if memory ran out. */
+static uint64_t map_page_inner(uint64_t cr3, uint64_t va);
+/* (Ed9 V8) With interrupts off: another thread of the same program (a
+   page fault growing its stack, say) may be changing the same tables. */
 static uint64_t map_page(uint64_t cr3, uint64_t va) {
+    uint64_t f = irq_save();
+    uint64_t pa = map_page_inner(cr3, va);
+    irq_restore(f);
+    return pa;
+}
+static uint64_t map_page_inner(uint64_t cr3, uint64_t va) {
     uint64_t *t = table(cr3);
     if (!(t = down(t, (va >> 39) & 511))) return 0;
     if (!(t = down(t, (va >> 30) & 511))) return 0;
@@ -225,7 +242,7 @@ void process_reap(void) {
     mutex_lock(&proc_lock);
     for (int i = 0; i < MAX_PROCS; i++) {
         struct process *p = &procs[i];
-        if (p->used && p->thread > 0 && !thread_alive(p->thread)) {
+        if (p->used && p->thread > 0 && !proc_alive(p)) {
             net_release_owner(p->thread);        /* (Ed8 V3) its connections go too */
             sound_release_owner(p->thread);      /* (Ed9 V5) and its sound stops */
             free_address_space(p->cr3);
@@ -562,10 +579,35 @@ static void process_start(void *arg) {
     enter_user(p->entry, p->rsp, p->argc, p->argv);
 }
 
+/* (Ed9 V8) Is thread `id` one of p's? */
+static bool proc_has(const struct process *p, int id) {
+    if (p->thread == id) return true;
+    for (int k = 0; k < p->ntids; k++) if (p->tids[k] == id) return true;
+    return false;
+}
 static struct process *current_process(void) {
     int id = thread_id();
-    for (int i = 0; i < MAX_PROCS; i++) if (procs[i].used && procs[i].thread == id) return &procs[i];
+    for (int i = 0; i < MAX_PROCS; i++) if (procs[i].used && proc_has(&procs[i], id)) return &procs[i];
     return NULL;
+}
+/* Is any of its threads still going? */
+static bool proc_alive(const struct process *p) {
+    if (p->thread > 0 && thread_alive(p->thread)) return true;
+    for (int k = 0; k < p->ntids; k++) if (thread_alive(p->tids[k])) return true;
+    return false;
+}
+/* Stops all its threads (except the one running this). */
+static bool proc_kill(struct process *p) {
+    bool ok = false;
+    if (p->thread > 0 && thread_kill(p->thread)) ok = true;
+    for (int k = 0; k < p->ntids; k++) if (thread_kill(p->tids[k])) ok = true;
+    return ok;
+}
+/* The whole program ends, from one of its threads. */
+static void proc_exit(struct process *p) __attribute__((noreturn));
+static void proc_exit(struct process *p) {
+    proc_kill(p);
+    thread_exit();
 }
 
 static int sandbox_next = -1;     /* the thread whose next program starts sandboxed */
@@ -712,21 +754,19 @@ bool apps_run(const char *name, const char *args) {
     struct process *p;
     if (!start_named(name, args, &p)) return false;
     if (!p) return true;
-    int tid = p->thread;
-
-    /* Wait for it. Ctrl+C or the close box stop it; other keys are left
-       for the program. */
+    /* Wait for it (all its threads). Ctrl+C or the close box stop it;
+       other keys are left for the program. */
     bool stopped = false, closing = false;
-    while (thread_alive(tid) && !p->windowed) {
+    while (proc_alive(p) && !p->windowed) {
         char k = console_peek_key();
         if (k == KEY_CTRL('c') || k == KEY_CLOSE) {
             kbd_getkey();
-            if (thread_kill(tid)) stopped = true;
+            if (proc_kill(p)) stopped = true;
             closing = k == KEY_CLOSE;
         }
         thread_sleep_ticks(2);
     }
-    if (p->windowed && !stopped && thread_alive(tid)) {
+    if (p->windowed && !stopped && proc_alive(p)) {
         kprint(name); kprint(" is open in its own window.\n");
         return true;                     /* it carries on without us */
     }
@@ -780,7 +820,7 @@ void process_fault(struct registers *r) {
     if (r->int_no == 14) { kprint(" (address "); kprint_hex64(cr2); kputc(')'); }
     kprint(". Crimson OS is fine.]\n");
     console_set_color(colour);
-    if (p) { p->crashed = true; p->exit_code = 255; }
+    if (p) { p->crashed = true; p->exit_code = 255; proc_exit(p); }   /* (Ed9 V8) all its threads */
     thread_exit();
 }
 
@@ -804,6 +844,8 @@ enum {
     SYS_FILE_WRITE_AT, SYS_FILE_TRUNCATE,            /* Ed9 V4: writing inside a file; cutting it short */
     SYS_SOUND_OPEN, SYS_SOUND_WRITE, SYS_SOUND_CTL, SYS_BEEP,   /* Ed9 V5: sound */
     SYS_VMEM_ALLOC, SYS_VMEM_PROTECT, SYS_VMEM_FREE, SYS_VMEM_QUERY,   /* Ed9 V7: reserved memory */
+    SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_WAIT, SYS_THREAD_SELF,   /* Ed9 V8: threads */
+    SYS_WAIT_ADDR, SYS_WAKE_ADDR,
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -885,12 +927,16 @@ static void invlpg(uint64_t va) { __asm__ volatile ("invlpg (%0)" :: "r"(va) : "
 
 /* Gives a page back: unmapped, and its memory free again. */
 static bool unmap_page(uint64_t cr3, uint64_t va) {
+    uint64_t f = irq_save();
     uint64_t *pte = pte_of(cr3, va);
-    if (!pte || !(*pte & PTE_PRESENT)) return false;
-    pmm_free_page((uint32_t)(*pte & PTE_ADDR));
-    *pte = 0;
-    invlpg(va);
-    return true;
+    bool had = pte && (*pte & PTE_PRESENT);
+    if (had) {
+        pmm_free_page((uint32_t)(*pte & PTE_ADDR));
+        *pte = 0;
+        invlpg(va);
+    }
+    irq_restore(f);
+    return had;
 }
 
 /* All of a program's memory as the Monitor counts it, in KB. */
@@ -985,6 +1031,13 @@ static uint64_t vm_place(struct process *p, uint64_t size) {
     return 0;
 }
 
+/* Takes a region out of the table (interrupts off: a page fault may be looking). */
+static void vm_forget(struct process *p, struct vregion *g) {
+    uint64_t f = irq_save();
+    *g = p->vm[--p->nvm];
+    irq_restore(f);
+}
+
 /* Sets a mapped page's protection (0, 1 or 3). */
 static void vm_set_prot(uint64_t *pte, uint64_t va, int prot) {
     uint64_t e = (*pte & PTE_ADDR) | PTE_PRESENT | (cpu_has_nx() ? PTE_NX : 0);
@@ -1010,8 +1063,11 @@ static uint64_t vm_commit(struct process *p, uint64_t lo, uint64_t hi, int prot)
     for (uint64_t va = lo; va < hi; va += PAGE_SIZE) {
         uint64_t *pte = pte_of(p->cr3, va);
         if (!pte || !(*pte & PTE_PRESENT)) {
-            if (!map_page(p->cr3, va)) return VM_NOMEM;   /* (what was committed stays, and is counted) */
-            p->vm_pages++;
+            uint64_t f = irq_save();
+            bool got = map_page(p->cr3, va) != 0;
+            if (got) p->vm_pages++;
+            irq_restore(f);
+            if (!got) return VM_NOMEM;             /* (what was committed stays, and is counted) */
             pte = pte_of(p->cr3, va);
         }
         vm_set_prot(pte, va, prot);
@@ -1020,8 +1076,11 @@ static uint64_t vm_commit(struct process *p, uint64_t lo, uint64_t hi, int prot)
 }
 
 static void vm_decommit(struct process *p, uint64_t lo, uint64_t hi) {
-    for (uint64_t va = lo; va < hi; va += PAGE_SIZE)
+    for (uint64_t va = lo; va < hi; va += PAGE_SIZE) {
+        uint64_t f = irq_save();
         if (unmap_page(p->cr3, va)) p->vm_pages--;
+        irq_restore(f);
+    }
 }
 
 /* (address or 0, size, VM_RESERVE | VM_COMMIT [| VM_STACK << 8], protection)
@@ -1047,11 +1106,12 @@ static uint64_t sys_vmem_alloc(struct process *p, struct registers *r) {
             end = base + bytes;
         }
         if (p->nvm >= (int)VM_MAX) return VM_NOMEM;
-        struct vregion *g = &p->vm[p->nvm++];
+        struct vregion *g = &p->vm[p->nvm];
         g->base = base; g->pages = (uint32_t)((end - base) / PAGE_SIZE); g->flags = (uint32_t)flags;
+        p->nvm++;                                   /* (filled in first: a page fault may look) */
         if (how & VM_COMMIT) {
             uint64_t e = vm_commit(p, base, end, prot);
-            if (e) { vm_decommit(p, base, end); *g = p->vm[--p->nvm]; return e; }
+            if (e) { vm_decommit(p, base, end); vm_forget(p, g); return e; }
         }
         return base;
     }
@@ -1090,7 +1150,7 @@ static uint64_t sys_vmem_free(struct process *p, struct registers *r) {
     if (r->rdx == 2) {
         if (va != g->base || size) return BAD;
         vm_decommit(p, g->base, vr_end(g));
-        *g = p->vm[--p->nvm];
+        vm_forget(p, g);
         return 0;
     }
     if (r->rdx != 1) return BAD;
@@ -1116,10 +1176,11 @@ static bool stack_give(struct process *p, uint64_t addr) {
     if (pte && (*pte & PTE_PRESENT)) return false;
     if (pmm_free_page_count() < 1 + reserve_pages()) return false;
     if ((p->brk - p->heap_lo) + (p->vm_pages + 1) * PAGE_SIZE > MEM_LIMIT && !(p->granted & PERM_MEMORY)) return false;
-    if (!map_page(p->cr3, va)) return false;
-    p->vm_pages++;
-    vm_set_prot(pte_of(p->cr3, va), va, 3);
-    return true;
+    uint64_t f = irq_save();
+    bool got = map_page(p->cr3, va) != 0;
+    if (got) { p->vm_pages++; vm_set_prot(pte_of(p->cr3, va), va, 3); }
+    irq_restore(f);
+    return got;
 }
 bool process_grow_stack(struct registers *r) {
     if (r->int_no != 14 || (r->err_code & 1)) return false;   /* only a page that isn't there */
@@ -1557,7 +1618,7 @@ static uint64_t sys_launch(struct process *p, struct registers *r) {
     if (r->rdx != 1) {                             /* not too many at once */
         int children = 0;
         for (int i = 0; i < MAX_PROCS; i++)
-            if (procs[i].used && procs[i].parent == p->thread && thread_alive(procs[i].thread)) children++;
+            if (procs[i].used && procs[i].parent == p->thread && proc_alive(&procs[i])) children++;
         if (children >= MAX_CHILDREN) { security_log(p->name, "start more than 8 programs at once", false); return refuse(p); }
     }
     if (r->rdx == 1) {
@@ -1794,13 +1855,130 @@ static uint64_t sys_win_seal(struct process *p, struct registers *r) {
     return 0;
 }
 
+/* ---------- Threads (Ed9 V8) ----------
+   A program may run up to PROC_THREADS threads at once, all in its
+   address space, under its name, sandbox and limits. Each new thread
+   starts at an address in the program's own code (never in data, so W^X
+   still holds) on a stack the program made. */
+struct thread_start { struct process *p; uint64_t rip, rsp, arg; };
+
+static void process_thread_start(void *arg) {
+    struct thread_start s = *(struct thread_start *)arg;
+    kfree(arg);
+    if (!proc_has(s.p, thread_id())) thread_exit();   /* (can't happen: it's written down first) */
+    thread_set_address_space(s.p->cr3);
+    enter_user_thread(s.rip, s.rsp, s.arg);
+}
+
+/* (start, stack top, argument) -> the new thread's id. */
+static uint64_t sys_thread_create(struct process *p, struct registers *r) {
+    uint64_t rip = r->rdi, rsp = r->rsi;
+    if (rip < p->code_lo || rip >= p->code_hi) return BAD;       /* only its own (Crimson) code */
+    if ((rsp & 15) || rsp < 64 || !user_writable(p, rsp - 64, 64)) return BAD;
+    struct thread_start *s = kmalloc(sizeof *s);
+    if (!s) return (uint64_t)-2;
+    s->p = p; s->rip = rip; s->rsp = rsp - 8; s->arg = r->rdx;   /* (as if called: a return address' room) */
+    uint64_t f = irq_save();
+    int n = 0;                                     /* forget threads that have ended */
+    for (int k = 0; k < p->ntids; k++) if (thread_alive(p->tids[k])) p->tids[n++] = p->tids[k];
+    p->ntids = n;
+    if (n >= PROC_THREADS - 1) {
+        irq_restore(f);
+        kfree(s);
+        security_log(p->name, "start more than 16 threads", false);
+        return (uint64_t)-3;
+    }
+    /* Created and written down with interrupts off, so it can't run (or
+       be missed by a "stop") before it belongs to the program. */
+    int tid = thread_create(p->name, process_thread_start, s);
+    if (tid > 0) p->tids[p->ntids++] = tid;
+    irq_restore(f);
+    if (tid <= 0) { kfree(s); return (uint64_t)-2; }
+    return (uint64_t)tid;
+}
+
+/* What a thread's end wakes (thread ids are never reused). */
+static const void *thread_key(int tid) { return (const void *)(uintptr_t)(0xFFFF900000000000ull | (uint32_t)tid); }
+
+/* (exit code): this thread ends; if it was the last, so does the program. */
+static void sys_thread_exit(struct process *p, struct registers *r) {
+    int me = thread_id(), others = 0;
+    if (p->thread != me && thread_alive(p->thread)) others++;
+    for (int k = 0; k < p->ntids; k++) if (p->tids[k] != me && thread_alive(p->tids[k])) others++;
+    if (!others) p->exit_code = p->pe ? (int)(uint32_t)r->rdi : (int)(r->rdi & 0xFF);
+    thread_wake(thread_key(me));
+    thread_exit();
+}
+
+static uint32_t ms_to_ticks(uint64_t ms) { return (uint32_t)((ms * TIMER_HZ + 999) / 1000); }
+
+/* (thread id, ms) -> 0 it has ended, 2 time ran out. 0xFFFFFFFF ms: forever. */
+static uint64_t sys_thread_wait(struct process *p, struct registers *r) {
+    int tid = (int)r->rdi;
+    if (!thread_alive(tid)) return 0;
+    if (!proc_has(p, tid) || tid == thread_id()) return BAD;
+    bool forever = r->rsi == 0xFFFFFFFFull;
+    uint32_t end = timer_ticks() + ms_to_ticks(r->rsi);
+    while (thread_alive(tid)) {
+        int32_t left = (int32_t)(end - timer_ticks());
+        if (!forever && left <= 0) return 2;
+        thread_wait(thread_key(tid), forever || left > 10 ? 10 : (uint32_t)left);   /* (and look again now and then: a stopped thread wakes no one) */
+    }
+    return 0;
+}
+
+/* (address, expected value, ms) -> 0 woken, 1 the value wasn't that, 2
+   time ran out. The waiting a lock needs ("futex"): checked and begun
+   with interrupts off, so a wake-up can't slip in between. */
+static uint64_t sys_wait_addr(struct process *p, struct registers *r) {
+    uint64_t addr = r->rdi;
+    if ((addr & 3) || !user_range(p, addr, 4)) return BAD;
+    const void *key = (const void *)(uintptr_t)(addr | (uint64_t)(p - procs + 1) << 48);
+    bool forever = r->rdx == 0xFFFFFFFFull;
+    uint32_t ticks = forever ? 0 : ms_to_ticks(r->rdx), end = timer_ticks() + ticks;
+    uint64_t f = irq_save();
+    if (*(volatile uint32_t *)(uintptr_t)addr != (uint32_t)r->rsi) { irq_restore(f); return 1; }
+    if (!forever && !ticks) { irq_restore(f); return 2; }
+    thread_wait(key, ticks);
+    irq_restore(f);
+    return (!forever && (int32_t)(timer_ticks() - end) >= 0) ? 2 : 0;
+}
+
+/* (Ed9 V8) The kernel touched a program's memory (for a system call) and
+   it wasn't there, or was read-only: another of the program's threads
+   freed it or changed it after the system call checked it. That's the
+   program racing itself, not something to stop Crimson OS for: the page
+   is given back (fresh, or writable again; never runnable), and the
+   system call carries on. */
+bool process_kernel_fault(struct registers *r) {
+    if (r->int_no != 14) return false;
+    uint64_t cr2, cr3;
+    __asm__ volatile ("mov %%cr2, %0; mov %%cr3, %1" : "=r"(cr2), "=r"(cr3));
+    if (cr2 < USER_BASE || cr2 >= USER_TOP) return false;
+    struct process *p = current_process();
+    if (!p || (cr3 & PTE_ADDR) != (p->cr3 & PTE_ADDR)) return false;
+    uint64_t va = cr2 & ~(uint64_t)(PAGE_SIZE - 1);
+    uint64_t *pte = pte_of(p->cr3, va);
+    if (!pte || !(*pte & PTE_PRESENT)) {
+        if (!map_page(p->cr3, va)) return false;
+        if (p->vm && vm_find(p, va)) p->vm_pages++;
+        return true;
+    }
+    if (cpu_has_nx() ? !(*pte & PTE_NX) : ((va >= p->code_lo && va < p->code_hi) ||
+                                          (p->pe && va >= p->pe_code_lo && va < p->pe_code_hi)))
+        return false;                              /* code: never made writable */
+    *pte |= PTE_USER | ((r->err_code & 2) ? PTE_WRITE : 0);
+    invlpg(va);
+    return true;
+}
+
 void syscall_handler(struct registers *r) {
     struct process *p = current_process();
     if (!p) { r->rax = BAD; return; }
     switch (r->rax) {
         case SYS_EXIT:
             p->exit_code = p->pe ? (int)(uint32_t)r->rdi : (int)(r->rdi & 0xFF);   /* (Ed9 V2) Windows codes are 32-bit */
-            thread_exit();
+            proc_exit(p);                              /* (Ed9 V8) every thread of it */
         case SYS_WRITE: {
             uint64_t buf = r->rdi, len = r->rsi;
             if (len > 65536 || !user_range(p, buf, len)) { r->rax = BAD; return; }
@@ -1815,7 +1993,7 @@ void syscall_handler(struct registers *r) {
                 if (c == KEY_CLOSE) console_push_key(console_current(), KEY_CLOSE);
                 kprint("^C\n");
                 p->exit_code = 0;
-                thread_exit();
+                proc_exit(p);
             }
             r->rax = (uint8_t)c;
             return;
@@ -1834,7 +2012,7 @@ void syscall_handler(struct registers *r) {
         case SYS_COLOR:  /* 0 = back to the colour it started with */
             console_set_color(r->rdi == 0 ? p->colour : (uint8_t)(r->rdi & 0xFF));
             r->rax = 0; return;
-        case SYS_SBRK:   r->rax = sys_sbrk(p, (int64_t)r->rdi); return;
+        case SYS_SBRK:   mutex_lock(&p->lock); r->rax = sys_sbrk(p, (int64_t)r->rdi); mutex_unlock(&p->lock); return;
         case SYS_FILE_READ: case SYS_FILE_WRITE: case SYS_FILE_INFO: case SYS_FILE_DELETE:
         case SYS_DIR_LIST: case SYS_MKDIR: case SYS_RENAME:
         case SYS_FILE_WRITE_AT: case SYS_FILE_TRUNCATE:
@@ -1916,10 +2094,18 @@ void syscall_handler(struct registers *r) {
         case SYS_WIN_SEAL: r->rax = sys_win_seal(p, r); return;
         case SYS_WIN_SET_TEB: r->rax = sys_win_set_teb(p, r); return;
         case SYS_WIN_PROTECT: r->rax = sys_win_protect(p, r); return;
-        case SYS_VMEM_ALLOC:   r->rax = sys_vmem_alloc(p, r); return;
-        case SYS_VMEM_PROTECT: r->rax = sys_vmem_protect(p, r); return;
-        case SYS_VMEM_FREE:    r->rax = sys_vmem_free(p, r); return;
-        case SYS_VMEM_QUERY:   r->rax = sys_vmem_query(p, r); return;
+        case SYS_VMEM_ALLOC:   mutex_lock(&p->lock); r->rax = sys_vmem_alloc(p, r); mutex_unlock(&p->lock); return;
+        case SYS_VMEM_PROTECT: mutex_lock(&p->lock); r->rax = sys_vmem_protect(p, r); mutex_unlock(&p->lock); return;
+        case SYS_VMEM_FREE:    mutex_lock(&p->lock); r->rax = sys_vmem_free(p, r); mutex_unlock(&p->lock); return;
+        case SYS_VMEM_QUERY:   mutex_lock(&p->lock); r->rax = sys_vmem_query(p, r); mutex_unlock(&p->lock); return;
+        case SYS_THREAD_CREATE: r->rax = sys_thread_create(p, r); return;
+        case SYS_THREAD_EXIT:   sys_thread_exit(p, r); return;
+        case SYS_THREAD_WAIT:   r->rax = sys_thread_wait(p, r); return;
+        case SYS_THREAD_SELF:   r->rax = (uint64_t)thread_id(); return;
+        case SYS_WAIT_ADDR:     r->rax = sys_wait_addr(p, r); return;
+        case SYS_WAKE_ADDR:
+            thread_wake((const void *)(uintptr_t)(r->rdi | (uint64_t)(p - procs + 1) << 48));
+            r->rax = 0; return;
         default:         r->rax = BAD; return;
     }
 }
@@ -1933,7 +2119,7 @@ static struct process *find_program(const char *arg) {
     for (const char *q = arg; *q && *q != ' '; q++) { if (*q < '0' || *q > '9') number = false; else id = id * 10 + (uint32_t)(*q - '0'); }
     for (int i = 0; i < MAX_PROCS; i++) {
         struct process *q = &procs[i];
-        if (!q->used || q->thread < 0 || !thread_alive(q->thread)) continue;
+        if (!q->used || q->thread < 0 || !proc_alive(q)) continue;
         if (number ? (uint32_t)q->thread == id : strcmp(q->name, arg) == 0) return q;
     }
     return NULL;
@@ -1950,7 +2136,7 @@ void cmd_programs(const char *args) {
     int shown = 0;
     for (int i = 0; i < MAX_PROCS; i++) {
         struct process *q = &procs[i];
-        if (!q->used || q->thread < 0 || !thread_alive(q->thread)) continue;
+        if (!q->used || q->thread < 0 || !proc_alive(q)) continue;
         if (!shown) kprint("  ID  PROGRAM      MEMORY     STARTED BY   NOTES\n");
         shown++;
         char line[96];
@@ -2031,7 +2217,12 @@ void cmd_stop(const char *args) {
     if (q) memcpy(name, q->name, NAME_MAX);
     mutex_unlock(&proc_lock);
     if (tid < 0) { kprint("usage: stop <id or name>   ('programs' lists them)\n"); return; }
-    if (!thread_kill(tid)) { kprint("It couldn't be stopped.\n"); return; }
+    mutex_lock(&proc_lock);
+    q = NULL;
+    for (int i = 0; i < MAX_PROCS; i++) if (procs[i].used && procs[i].thread == tid) q = &procs[i];
+    bool killed = q && proc_kill(q);
+    mutex_unlock(&proc_lock);
+    if (!killed) { kprint("It couldn't be stopped.\n"); return; }
     security_log(name, "stopped (by you)", true);
     kprint(name); kprint(" stopped.\n");
 }
@@ -2044,14 +2235,17 @@ size_t process_snapshot(struct process_info *out, size_t max) {
     mutex_lock(&proc_lock);
     for (int i = 0; i < MAX_PROCS && n < max; i++) {
         struct process *q = &procs[i];
-        if (!q->used || q->thread < 0 || !thread_alive(q->thread)) continue;
+        if (!q->used || q->thread < 0 || !proc_alive(q)) continue;
         struct process_info *o = &out[n++];
         memset(o, 0, sizeof *o);
         o->id = q->thread;
         o->parent = q->parent;
         memcpy(o->name, q->name, NAME_MAX);
         o->memory_kb = process_kb(q);
-        for (size_t k = 0; k < nth; k++) if (th[k].id == q->thread) { o->cpu_ticks = th[k].cpu_ticks; o->started_tick = th[k].started; }
+        for (size_t k = 0; k < nth; k++) {
+            if (th[k].id == q->thread) o->started_tick = th[k].started;
+            if (proc_has(q, th[k].id)) o->cpu_ticks += th[k].cpu_ticks;   /* (Ed9 V8) all its threads */
+        }
         o->opened = q->opened; o->wrote = q->wrote; o->listed = q->listed;
         o->launched = q->started; o->refused = q->refused;
         o->sandboxed = q->sandboxed; o->windowed = q->windowed; o->trusted = q->trusted;
@@ -2094,7 +2288,7 @@ bool process_action(int id, int action) {
     mutex_lock(&proc_lock);
     struct process *q = NULL;
     for (int i = 0; i < MAX_PROCS; i++)
-        if (procs[i].used && procs[i].thread == id && thread_alive(id)) q = &procs[i];
+        if (procs[i].used && procs[i].thread == id && proc_alive(&procs[i])) q = &procs[i];
     if (!q) { mutex_unlock(&proc_lock); return false; }
     char name[NAME_MAX];
     memcpy(name, q->name, NAME_MAX);
@@ -2102,8 +2296,8 @@ bool process_action(int id, int action) {
     if (action == PA_SANDBOX) { q->sandboxed = true; q->nhanded = 0; }
     else if (action == PA_UNSANDBOX) { q->sandboxed = false; q->level = L_NONE; }
     else if (action == PA_TRUST) q->trusted = true;
+    if (action == PA_QUIT) ok = proc_kill(q);         /* (Ed9 V8) all its threads */
     mutex_unlock(&proc_lock);
-    if (action == PA_QUIT) ok = thread_kill(id);
     if (action == PA_SANDBOX) make_sandbox_folder(name);
     static const char *const said[] = { "quit (from the Monitor)", "sandboxed (from the Monitor)",
                                         "let out of the sandbox (by you, after asking)", "trusted: the watchdog leaves it alone (from the Monitor)" };

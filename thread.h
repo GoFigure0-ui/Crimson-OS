@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include "isr.h"
 
-#define THREAD_MAX       32
+#define THREAD_MAX       64          /* (Ed9 V8) was 32: programs may have several now */
 #define THREAD_NAME_MAX  24
 #define THREAD_STACK     (32 * 1024)
 

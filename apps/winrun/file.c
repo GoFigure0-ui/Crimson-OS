@@ -31,7 +31,7 @@ static void scopy(char *d, const char *s, long room) {
 }
 static int fail(DWORD e) { k32_set_last_error(e); return 0; }
 
-DWORD k32_last_error(void) { return win_teb ? *(DWORD *)(win_teb + TEB_LAST_ERROR) : 0; }
+DWORD k32_last_error(void) { BYTE *t = cur_teb(); return t ? *(DWORD *)(t + TEB_LAST_ERROR) : 0; }
 
 DWORD k32_error_from(long e) {
     switch (e) {
@@ -67,14 +67,18 @@ static struct whandle *slot(HANDLE h) {
     return i < MAX_HANDLES && handles[i].kind != HK_FREE ? &handles[i] : 0;
 }
 static HANDLE new_handle(struct whandle **out) {
+    lock_take(&win_lock);                          /* (Ed9 V8) two threads mustn't get one slot */
     for (int i = 0; i < MAX_HANDLES; i++)
         if (handles[i].kind == HK_FREE) {
             struct whandle *w = &handles[i];
             BYTE *b = (BYTE *)w;
             for (unsigned j = 0; j < sizeof *w; j++) b[j] = 0;
+            w->kind = HK_NUL;                      /* (taken; the caller says what it is) */
+            lock_give(&win_lock);
             *out = w;
             return (HANDLE)(u64)(HANDLE_BASE + 4 * i);
         }
+    lock_give(&win_lock);
     k32_set_last_error(4);                         /* ERROR_TOO_MANY_OPEN_FILES */
     return INVALID_HANDLE;
 }
@@ -355,7 +359,10 @@ static WINAPI HANDLE CreateFileW(const WORD *name, DWORD access, DWORD share, vo
 }
 static WINAPI BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, void *ov) { (void)ov; return k32_read(h, buf, n, got); }
 static WINAPI BOOL WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *put, void *ov) { (void)ov; return k32_write(h, buf, n, put); }
-static WINAPI BOOL CloseHandle(HANDLE h) { return k32_close(h); }
+static WINAPI BOOL CloseHandle(HANDLE h) {
+    int r = win_sync_close(h);                     /* (Ed9 V8) threads, events, mutexes, semaphores */
+    return r ? r > 0 : k32_close(h);
+}
 static WINAPI BOOL FlushFileBuffers(HANDLE h) { return slot(h) || k32_is_console(h) ? 1 : fail(ERROR_INVALID_HANDLE); }
 static WINAPI BOOL SetEndOfFile(HANDLE h) { return k32_set_end(h); }
 

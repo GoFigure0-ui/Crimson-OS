@@ -749,3 +749,58 @@ Windows programs can now use memory the way Windows programs do: reserving addre
 - **Runnable memory:** asking for it is refused (and the program is told why once), so programs that make their own code as they run (JIT compilers) don't work.
 - **Guard pages:** `PAGE_GUARD` is ignored.
 - **Threads:** there's still one thread per program (threads are next).
+
+## Threads (Edition 9 V8)
+
+A program can now run several threads at once: Crimson's own programs and Windows programs alike.
+
+**In the kernel** (`process.c`, `thread.c`):
+- **A program is now a group of threads.** It may run up to 16 at once, all sharing its memory, name, sandbox and limits. It ends when its last thread ends, or at once when any thread calls `exit`.
+- **Everything that stops a program stops all its threads:** Ctrl+C, the close box, `stop`, the Monitor's Quit, a crash, and the watchdog. The Monitor adds up the CPU time of all of a program's threads.
+- **New system calls:**
+  - `SYS_THREAD_CREATE`: a new thread may only start in the program's own code, never in its data, so W^X still holds.
+  - `SYS_THREAD_EXIT`, `SYS_THREAD_WAIT` and `SYS_THREAD_SELF`.
+  - `SYS_WAIT_ADDR` and `SYS_WAKE_ADDR`: a thread can sleep until a word in memory changes (a "futex"). All of the locks below are built on this.
+- **Memory changes are safe between threads.** Each program has a lock for its memory, and page-table changes are made with interrupts off. If one thread frees memory while Crimson is still using it for another thread's system call, Crimson repairs the page instead of stopping.
+- **The kernel can run 64 threads in all** (it was 32).
+- **A scheduler fix.** System calls run with interrupts on, so a timer tick could cut into the scheduler at the end of one. That could leave a thread marked "running" that never ran again. This was rare before, but threads made it common: a test program hung about once in 12 runs. Interrupts are now off there, and 64 runs in a row passed.
+
+**In libmyos:**
+- `thread_new`, `thread_join`, `thread_end` and `thread_self` for threads.
+- `lock_take`/`lock_give` for locks, and `wait_addr`/`wake_addr` for waiting on memory.
+- `malloc` and `free` are now safe to use from several threads.
+
+**For Windows programs** (`apps/winrun/threads.c`):
+- **Threads:**
+  - `CreateThread`, including `CREATE_SUSPENDED` with `ResumeThread`.
+  - `ExitThread`, `GetExitCodeThread`, `GetCurrentThreadId` and `GetThreadId`.
+  - `_beginthreadex` and `_beginthread`.
+  - Each thread gets its own stack (it grows as it's used), its own thread block (last error, `errno` and TLS slots) and its own copy of the program's thread-local variables. Each thread's memory is given back when it ends and its handle is closed.
+- **Locks:**
+  - Real critical sections (`EnterCriticalSection`, which were only counters before).
+  - Slim reader/writer locks (`SRWLOCK`).
+  - Condition variables.
+  - `InitOnceExecuteOnce`.
+- **Waiting:**
+  - Events, mutexes and semaphores. They can have names: creating one with a name already in use gives back the same object, with `ERROR_ALREADY_EXISTS`.
+  - `WaitForSingleObject` and `WaitForMultipleObjects`, for any one or for all, with time limits.
+  - `SignalObjectAndWait` and `DuplicateHandle`.
+- **MinGW's thread library.** Common `libwinpthread-1.dll` functions are built in: mutexes, conditions, `pthread_once`, keys, `pthread_create` and `pthread_join`. So MinGW programs that use `__thread` variables or POSIX threads run without that DLL.
+- **winrun's own tables** (handles, files, heaps) are protected by locks.
+
+**Try it:**
+- **`thrwin`** (Windows) runs 26 checks, including:
+  - 4 threads counting to exactly 400,000;
+  - 10,000 rounds of event ping-pong;
+  - producer and consumer with semaphores;
+  - each thread having its own variables;
+  - 100 threads coming and going with their memory given back.
+- **`thrwin many`** shows the limit of 16 threads.
+- **`thrwin exit`** has a second thread end the program.
+- **`thrwin forever`** runs threads that never end, to try Ctrl+C or `stop`.
+- **`threadtest`** (Crimson's own) does the same kind of checks with libmyos threads. `sandbox run threadtest net` shows the sandbox applying to a second thread too.
+
+**Not yet:**
+- **One processor:** threads take turns, so a program doesn't run faster with more of them.
+- **Stopping or pausing another thread:** `TerminateThread` and `SuspendThread` are refused.
+- **Asynchronous I/O and thread pools:** `QueueUserAPC`, I/O completion ports and the thread-pool functions aren't there yet.

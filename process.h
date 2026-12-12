@@ -68,5 +68,8 @@ void process_fault(struct registers *r) __attribute__((noreturn));
 /* (Ed9 V7) A page fault that only means "the stack needs another page":
    given, and true (the program carries on). */
 bool process_grow_stack(struct registers *r);
+/* (Ed9 V8) The kernel faulted on a program's memory during a system call
+   because another of its threads freed it meanwhile: repaired, true. */
+bool process_kernel_fault(struct registers *r);
 
 #endif

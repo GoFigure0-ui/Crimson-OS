@@ -9,7 +9,6 @@
    Windows reads right too. */
 #include "win.h"
 
-extern int errno_;
 #define EOF_ (-1)
 #define ENOENT 2
 #define EIO 5
@@ -65,7 +64,9 @@ static HANDLE fd_handle(int fd) {
 }
 static int new_fd(HANDLE h, int flags) {
     fds_init();
-    for (int i = 3; i < MAX_FDS; i++) if (!fds[i]) { fds[i] = h; fd_flags[i] = (BYTE)flags; return i; }
+    lock_take(&win_lock);
+    for (int i = 3; i < MAX_FDS; i++) if (!fds[i]) { fds[i] = h; fd_flags[i] = (BYTE)flags; lock_give(&win_lock); return i; }
+    lock_give(&win_lock);
     errno_ = EMFILE;
     return -1;
 }
@@ -251,16 +252,20 @@ static struct crt_file *open_file(const char *name, const char *mode) {
     else if (kind == 'a') { access = plus ? GENERIC_READ | GENERIC_WRITE : GENERIC_WRITE; disp = OPEN_ALWAYS; }
     else { errno_ = EINVAL; return 0; }
     int slotn = -1;
-    for (int i = 3; i < MAX_FILES; i++) if (!files[i].used) { slotn = i; break; }
+    lock_take(&win_lock);                          /* (Ed9 V8) claimed at once */
+    for (int i = 3; i < MAX_FILES; i++) if (!files[i].used) { slotn = i; files[i].used = 1; break; }
+    lock_give(&win_lock);
     if (slotn < 0) { errno_ = EMFILE; return 0; }
     HANDLE h = k32_open(name, access, disp, 0);
-    if (h == INVALID_HANDLE) { set_errno_from_last(); return 0; }
+    if (h == INVALID_HANDLE) { files[slotn].used = 0; set_errno_from_last(); return 0; }
     int fd = new_fd(h, 0);
-    if (fd < 0) { k32_close(h); return 0; }
+    if (fd < 0) { files[slotn].used = 0; k32_close(h); return 0; }
     struct crt_file *f = &files[slotn];
     BYTE *b = (BYTE *)f;
+    lock_take(&win_lock);
     for (unsigned i = 0; i < sizeof *f; i++) b[i] = 0;
     f->used = 1; f->fd = fd; f->ungot = -1;
+    lock_give(&win_lock);
     f->text = !(oflag & O_BINARY);
     f->can_read = kind == 'r' || plus;
     f->can_write = kind != 'r' || plus;
