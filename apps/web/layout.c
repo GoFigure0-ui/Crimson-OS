@@ -165,7 +165,7 @@ static void image_size(struct dom_node *n, int avail, int *w, int *h) {
     if (svg) svg_natural_size(n, &aw, &ah);                       /* (width/height, else its viewBox) */
     int css_w = 0, css_h = 0;                                     /* (sizes from the styles win over the attributes) */
     if (st && st->width.unit == 'p' && st->width.v > 0) css_w = st->width.v;
-    else if (st && st->width.unit == '%') css_w = avail * st->width.v / 100 / (zoom ? zoom : 1);
+    else if (st && st->width.unit == '%') css_w = avail * st->width.v / 100 / (zoom ? zoom : 1) + st->width.add;
     if (st && st->height.unit == 'p' && st->height.v > 0) css_h = st->height.v;
     else if (st && st->height.unit == '%' && n->parent && n->parent->style && n->parent->style->aspect && css_w)
         css_h = (int)((long)css_w * 1000 / n->parent->style->aspect);   /* (filling a box of a set shape) */
@@ -237,7 +237,7 @@ static void control_size(struct dom_node *n, int avail, int *w, int *h) {
     }
     const struct css_style *st = n->style;
     if (st && st->width.unit == 'p' && st->width.v > 0) *w = st->width.v * z;
-    else if (st && st->width.unit == '%') *w = avail * st->width.v / 100;
+    else if (st && st->width.unit == '%') *w = avail * st->width.v / 100 + st->width.add * z;
     if (*w > avail) *w = avail;
     if (*w < 8) *w = 8;
 }
@@ -281,7 +281,7 @@ static void measure_text(const char *s, const struct css_style *st, int *mn, int
 static void measure_children(struct dom_node *n, int *mn, int *mx, int depth) {
     int line_max = 0, best_max = 0;
     for (struct dom_node *c = n->first; c; c = c->next) {
-        if (c->type == DOM_TEXT) { const struct css_style *st = n->style; if (st) measure_text(c->text, st, mn, &line_max); continue; }
+        if (c->type == DOM_TEXT) { const struct css_style *st = n->style; if (st && !st->closed_details) measure_text(c->text, st, mn, &line_max); continue; }
         if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
         int a = 0, b = 0;
         measure(c, &a, &b, depth + 1);
@@ -488,11 +488,11 @@ static void box_width(struct dom_node *n, int avail, int *bx, int *bw, int shrin
     int pad = (st->padding[1] + st->padding[3] + st->border[1] + st->border[3]) * zoom;
     int w;
     if (st->width.unit == 'p' && st->width.v > 0) w = st->width.v * zoom + pad;
-    else if (st->width.unit == '%') w = avail * st->width.v / 100;
+    else if (st->width.unit == '%') w = avail * st->width.v / 100 + st->width.add * zoom;
     else if (shrink) { int a, b; measure(n, &a, &b, 0); w = b - (st->margin[1] + st->margin[3]); if (w > avail - ml - mr) w = avail - ml - mr; if (w < a - ml - mr) w = a - ml - mr; }
     else w = avail - ml - mr;
     if (st->max_width.unit == 'p' && st->max_width.v > 0 && w > st->max_width.v * zoom + pad) w = st->max_width.v * zoom + pad;
-    if (st->max_width.unit == '%' && w > avail * st->max_width.v / 100) w = avail * st->max_width.v / 100;
+    if (st->max_width.unit == '%' && w > avail * st->max_width.v / 100 + st->max_width.add * zoom) w = avail * st->max_width.v / 100 + st->max_width.add * zoom;
     if (st->min_width.unit == 'p' && w < st->min_width.v * zoom) w = st->min_width.v * zoom;
     if (w > avail - ml - mr && !(st->width.unit == 'p')) w = avail - ml - mr;
     if (w < 0) w = 0;
@@ -596,7 +596,7 @@ static int has_mark(struct dom_node *c) {
 void layout_set_view_height(int h) { view_height = h > 50 ? h : 50; }
 
 static int off_px(const struct css_len *l, int base) {
-    return l->unit == 'p' ? l->v * zoom : l->unit == '%' ? base * l->v / 100 : 0;
+    return l->unit == 'p' ? l->v * zoom : l->unit == '%' ? base * l->v / 100 + l->add * zoom : 0;
 }
 
 /* One absolute (or fixed) box, against the box (x0, y0, w0, h0). */
@@ -614,9 +614,9 @@ static void place_one(struct dom_node *c, int x0, int y0, int w0, int h0, int de
            16:9 box). */
         int w, h;
         if (is_picture(c)) image_size(c, w0, &w, &h); else control_size(c, w0, &w, &h);
-        if (st->width.unit == '%') w = w0 * st->width.v / 100;
+        if (st->width.unit == '%') w = w0 * st->width.v / 100 + st->width.add * zoom;
         else if (!st->width.unit && has_l && has_r) w = w0 - l - r;
-        if (st->height.unit == '%') h = h0 * st->height.v / 100;
+        if (st->height.unit == '%') h = h0 * st->height.v / 100 + st->height.add * zoom;
         else if (!st->height.unit && has_t && has_b) h = h0 - t - b;
         if (w < 1) w = 1;
         if (h < 1) h = 1;
@@ -816,7 +816,7 @@ static void float_atom(struct dom_node *n, int avail, int depth) {
 static void inline_atoms(struct dom_node *n, int avail, int depth) {
     if (depth > 200) return;
     for (struct dom_node *c = n->first; c; c = c->next) {
-        if (c->type == DOM_TEXT) { text_atoms(c); continue; }
+        if (c->type == DOM_TEXT) { if (!(n->style && n->style->closed_details)) text_atoms(c); continue; }   /* (Ed10 V3: not in a closed <details>) */
         if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
         if (!strcmp(c->tag, "br")) { struct atom *a = new_atom(A_BREAK); if (a) { a->st = c->style; a->node = c; a->h = line_h(n->style ? n->style : c->style); } continue; }
         if (c->style->floating) { float_atom(c, avail, depth); continue; }
@@ -948,7 +948,7 @@ static int place_lines(int from, int to, int x, int y, int w, int align) {
 static int layout_inline_run(struct dom_node *parent, struct dom_node *first, struct dom_node *stop, int x, int y, int w, int depth) {
     int from = natoms;
     for (struct dom_node *c = first; c && c != stop; c = c->next) {
-        if (c->type == DOM_TEXT) { text_atoms(c); continue; }
+        if (c->type == DOM_TEXT) { if (!(parent->style && parent->style->closed_details)) text_atoms(c); continue; }   /* (Ed10 V3) */
         if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
         if (!strcmp(c->tag, "br")) { struct atom *a = new_atom(A_BREAK); if (a) { a->st = c->style; a->node = c; a->h = line_h(parent->style); } continue; }
         if (c->style->floating) { float_atom(c, w, depth); continue; }
@@ -1305,7 +1305,7 @@ static int layout_grid_in(struct dom_node *n, int x, int y, int w, int depth, st
             const struct css_len *t = &st->grid_cols[c];
             colw[c] = 0;
             if (t->unit == 'p') { colw[c] = t->v * zoom; fixed += colw[c]; }
-            else if (t->unit == '%') { colw[c] = w * t->v / 100; fixed += colw[c]; }
+            else if (t->unit == '%') { colw[c] = w * t->v / 100 + t->add * zoom; fixed += colw[c]; }
             else if (t->unit == 'f') frsum += t->v;
             else { colw[c] = amax[c]; autosum += amax[c]; autominsum += amin[c]; nauto++; }
         }

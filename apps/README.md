@@ -1000,3 +1000,53 @@ Working out every element's style was the slowest part of opening a big page. It
 - **Partial restyling:** a script's changes to the page restyle the whole page.
 
 With styles ten times faster, both matter less. They can come back if a page shows they're needed.
+
+## The Browser edition, V3: modern CSS (Edition 10 V3)
+
+Pages now get the CSS written for today's browsers. Before, those rules were thrown away.
+
+**Selectors** (`apps/web/css.c`):
+- **Lists of selectors:** `:is()`, `:where()` (which counts for nothing when rules compete), and `:not()`, which can now hold a list too.
+- **`:has()`**, for example `:has(> img)` or `:has(+ .x)`. It looks below the element, or at the elements after it.
+- **Counting:**
+  - `:nth-child(an+b of S)`, `:nth-last-child()`, `:nth-of-type()` and `:nth-last-of-type()`;
+  - `:first-of-type`, `:last-of-type` and `:only-of-type`, plus `:only-child`. (`:first-of-type` used to mean "first child".)
+- **The page's contents:** `:empty`, `:checked`, `:disabled`/`:enabled`, `:required`/`:optional`, `:read-only`/`:read-write`, `:placeholder-shown`, `:lang()` and `:any-link`.
+- **States:** `:hover`, `:focus` and similar are understood as "not now", since nothing is hovered when a page first shows. So `:not(:hover)` matches.
+- **Attributes:** the `i` flag, as in `[type="a" i]`.
+
+**At-rules:**
+- **`@layer`:** layers are ordered by when they are first named. Rules in no layer win over every layer, and for `!important` the order is reversed.
+- **`@supports`:** it now actually tests the condition, with `not`, `and`, `or` and `selector()`. A property the Browser doesn't know counts as not supported. Before, every `@supports` block was applied.
+- **`@media` is rewritten:**
+  - lists of queries, `not` and `only`;
+  - ranges like `(400px <= width <= 900px)`;
+  - `hover`, `pointer`, `prefers-color-scheme` (light), `prefers-reduced-motion` (reduce: nothing moves here), `orientation`, `resolution`, `aspect-ratio` and more.
+
+  A feature it doesn't know doesn't match.
+
+**Hiding and values:**
+- **A closed `<details>`** shows only its `<summary>`. Clicking the summary opens it, and clicking again closes it.
+- **`opacity: 0`** hides an element and everything in it, keeping its space. The exception is an animated element: nothing moves here, so it would stay hidden.
+- **Lengths:** `calc()`, `min()`, `max()` and `clamp()`, including mixes like `calc(50% - 10px)`, which layout now handles. Plus `dvh`/`svh`/`lvh`.
+- **Logical properties** for left-to-right pages: `margin-inline`, `padding-block`, `inset-inline`, `inline-size` and the rest.
+
+**More stylesheets:** a page can now have up to 48 linked stylesheets, 16 MB in all; before it was 16. GitHub has 16 in its `<head>`, and its header's styles are in the `<body>`, so they were never loaded. That is why GitHub showed its hidden menus.
+
+**Speed:** more rules are kept now, so two new buckets were added:
+- rules ending in an attribute test (`[data-x]`) are tried only on elements that have that attribute;
+- rules ending in `:is(...)` are filed under each alternative.
+
+**`about:page`** now lists:
+- how many stylesheets were loaded, couldn't be loaded, or were left out;
+- the biggest hidden parts of the page, each with the rule that hid it.
+
+**Checked:**
+- **Test pages:** every box on the selectors (26), at-rules (16) and hiding pages passes on the Mac and in QEMU. On the values page every bar passes except `inset` (layout, V4).
+- **GitHub:** it now shows its compact header, the repository tabs and the file list, with the menus hidden. It used 20 stylesheets and 14,653 rules, and styles took 200 ms.
+
+**Not done yet:**
+- **CNN** is still nearly empty. Its report shows that CSS hides only header pieces, so something else keeps its news from showing, probably in layout (V4). It couldn't be compared in Chrome from this network: CNN answers "unavailable for legal reasons" there.
+- **BBC** spends 18 s on its scripts (V5).
+- **`::before` and `::after`** still make no boxes.
+- **Styles are a little slower** than in V2 (Wikipedia 210 → 330 ms), because many more rules are kept and matched.

@@ -3,8 +3,13 @@
 <link rel="stylesheet" href="test.css">
 <style>
 @layer base, top;
-@layer top { #a1 { background: #080; } }
+@layer base { .lt { display: block; color: #fff; padding: 4px 8px; margin: 4px 0; width: 520px; background: #d00; } }
+@layer top { .lt.one { background: #080; } }
 @layer base { #a1 { background: #d00; } }
+.lt.two { background: #080; }
+@layer top { #a1b { background: #d00; } }
+@layer base { #a1c { background: #080 !important; } }
+@layer top { #a1c { background: #d00 !important; } }
 @supports (display: grid) { #a2 { background: #080; } }
 @supports not (display: nonsense-value) { #a3 { background: #080; } }
 @supports (display: nonsense-value) { #a4 { background: #d00 !important; } }
@@ -26,7 +31,9 @@
 <body>
 <h1>At-rules</h1>
 <p class="how">Every box should be green.</p>
-<div class="t" id="a1">1. @layer: a later layer wins</div>
+<div class="lt one t2" id="a1">1. @layer: a later layer wins (over a more specific rule in an earlier one)</div>
+<div class="lt two t2" id="a1b">1b. rules in no layer win over every layer</div>
+<div class="lt t2" id="a1c">1c. !important: an earlier layer wins</div>
 <div class="t" id="a2">2. @supports (display: grid)</div>
 <div class="t" id="a3">3. @supports not (...)</div>
 <div class="t" id="a4">4. @supports of something not supported: skipped</div>

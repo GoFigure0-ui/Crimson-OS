@@ -376,28 +376,37 @@ static int remove_ads(struct dom_node *doc) {
     return n;
 }
 
+/* (Ed10 V3) Up to 48 linked stylesheets, 16 MB in all (it was 16
+   sheets: GitHub has 16 in its <head> and its header's in the <body>). */
+#define SHEETS_MAX 48
+#define SHEETS_BYTES (16L << 20)
+static int sheets_got, sheets_failed, sheets_skipped;
 static void stylesheets(struct tab *t, int fetch) {
     t->css = css_new();
     int w = view_w() / zoom(), got = 0, tried = 0;
+    long bytes = 0;
+    sheets_got = sheets_failed = sheets_skipped = 0;
     for (struct dom_node *n = t->dom; n; n = dom_next(n, t->dom)) {
         if (n->type != DOM_ELEMENT) continue;
         if (!strcmp(n->tag, "style") && n->first && n->first->text) {
             const char *media = dom_attr(n, "media");
             if (!media || !strstr(media, "print")) css_add(t->css, n->first->text, (long)strlen(n->first->text), w);
         }
-        if (fetch && !strcmp(n->tag, "link") && tried < 16) {
+        if (fetch && !strcmp(n->tag, "link")) {
             const char *rel = dom_attr(n, "rel"), *href = dom_attr(n, "href"), *media = dom_attr(n, "media");
             if (!rel || !href || !strstr(rel, "stylesheet") || strstr(rel, "alternate") || (media && strstr(media, "print"))) continue;
+            if (tried >= SHEETS_MAX || bytes >= SHEETS_BYTES) { sheets_skipped++; continue; }
             char url[1100], m[200];
             if (!web_resolve(t->base[0] ? t->base : t->url, href, url, sizeof url) || !is_web(url)) continue;
             tried++;
             snprintf(m, sizeof m, "Getting the page's styles (%d)...  (Esc stops)", tried);
             say(m, 0);
-            if (web_resource(url, t->url, &res, "text/css,*/*", 2L << 20) == 0) { css_add(t->css, res.body, res.body_len, w); got++; }
+            if (web_resource(url, t->url, &res, "text/css,*/*", 2L << 20) == 0) { css_add(t->css, res.body, res.body_len, w); got++; bytes += res.body_len; }
             else if (res.stopped) break;
+            else sheets_failed++;
         }
     }
-    (void)got;
+    sheets_got = got;
 }
 
 static void page_title(void);
@@ -851,6 +860,7 @@ struct page_report {
     char url[300];
     long net_ms, kb, parse_ms, script_ms, style_ms, layout_ms;
     int js_errors, rules;
+    int sheets_got, sheets_failed, sheets_skipped;            /* (Ed10 V3) linked stylesheets */
     struct css_report css;
     int pics_ok, pics_bad;
     char bad_why[8][60]; int bad_n[8], nbad;
@@ -876,6 +886,8 @@ static void page_report(void) {
              "<li>Styles: %ld ms (%d rules)</li><li>Layout: %ld ms</li></ul>",
              rep.net_ms, rep.kb, rep.parse_ms, rep.script_ms, rep.js_errors, rep.style_ms, rep.rules, rep.layout_ms);
     ab_add(line);
+    snprintf(line, sizeof line, "<p class=dim>Stylesheets: %d loaded, %d couldn't be, %d left out (past 48, or 16 MB).</p>", rep.sheets_got, rep.sheets_failed, rep.sheets_skipped);
+    ab_add(line);
     {                                                                /* (Ed10 V2) where the styles' time went */
         unsigned long long all = 0;
         for (int i = 0; i < 6; i++) all += rep.css.t[i];
@@ -891,8 +903,19 @@ static void page_report(void) {
     snprintf(line, sizeof line, "<h2>Elements</h2><ul><li>%d elements; %d part%s of the page %s hidden (each with everything in it)%s</li><ul>",
              rep.css.elements, rep.css.hidden, rep.css.hidden == 1 ? "" : "s", rep.css.hidden == 1 ? "is" : "are", rep.css.hidden ? ":" : ".");
     ab_add(line);
-    static const char *hid_names[] = { "display: none", "the hidden attribute", "a dialog that isn't open", "max-height: 0 (folded away)", "fixed in place and 2 pixels or less" };
-    for (int i = 0; i < 5; i++) if (rep.css.hid_why[i]) { snprintf(line, sizeof line, "<li>%d &times; %s</li>", rep.css.hid_why[i], hid_names[i]); ab_add(line); }
+    if (rep.css.nbig) {                                              /* (Ed10 V3) the biggest hidden parts, and what hid them */
+        ab_add("<li>The biggest (how many elements in each, and what hid it):</li><ul>");
+        int order[8];
+        for (int i = 0; i < rep.css.nbig; i++) order[i] = i;
+        for (int i = 1; i < rep.css.nbig; i++) { int k = order[i], j = i; while (j > 0 && rep.css.big[order[j - 1]].size < rep.css.big[k].size) { order[j] = order[j - 1]; j--; } order[j] = k; }
+        for (int i = 0; i < rep.css.nbig; i++) {
+            snprintf(line, sizeof line, "<li>%d: ", rep.css.big[order[i]].size); ab_add(line);
+            ab_esc(rep.css.big[order[i]].what); ab_add(" &mdash; "); ab_esc(rep.css.big[order[i]].why); ab_add("</li>");
+        }
+        ab_add("</ul>");
+    }
+    static const char *hid_names[] = { "display: none", "the hidden attribute", "a dialog that isn't open", "max-height: 0 (folded away)", "fixed in place and 2 pixels or less", "inside a closed &lt;details&gt;" };
+    for (int i = 0; i < 6; i++) if (rep.css.hid_why[i]) { snprintf(line, sizeof line, "<li>%d &times; %s</li>", rep.css.hid_why[i], hid_names[i]); ab_add(line); }
     ab_add("</ul></ul>");
     snprintf(line, sizeof line, "<h2>Pictures</h2><ul><li>%d shown, %d couldn't be</li>", T->pics_ok, rep.pics_bad);
     ab_add(line);
@@ -1315,6 +1338,7 @@ static void open_page(const char *where, const char *post, int remember) {
             snprintf(rep.url, sizeof rep.url, "%s", T->url);
             rep.net_ms = pg.ms; rep.kb = kb; rep.parse_ms = t_parse; rep.script_ms = t_scripts; rep.js_errors = js_errors(T->js);
             rep.style_ms = t_style; rep.layout_ms = t_layout; rep.rules = css_rule_count(T->css);
+            rep.sheets_got = sheets_got; rep.sheets_failed = sheets_failed; rep.sheets_skipped = sheets_skipped;
             const struct css_report *cr = css_report_of(T->css);
             if (cr) rep.css = *cr;
         }
@@ -2096,6 +2120,16 @@ static void press(int x, int y, int ctrl) {
         struct dom_node *target = node_at(x, y);
         if (target && js_dispatch(T->js, target, "click")) { after_scripts(); return; }   /* a script handled it */
         if (after_scripts()) return;
+    }
+    /* (Ed10 V3) A <details>' <summary>: opens or closes it. */
+    {
+        struct dom_node *hit = node_at(x, y);
+        struct dom_node *sum = hit ? dom_ancestor(hit, "summary") : 0;
+        if (sum && sum->parent && sum->parent->type == DOM_ELEMENT && !strcmp(sum->parent->tag, "details") && !(t && dom_attr(t, "href"))) {
+            if (dom_attr(sum->parent, "open")) dom_remove_attr(sum->parent, "open"); else dom_set_attr(sum->parent, "open", "");
+            T->restyle_due = 1;
+            return;
+        }
     }
     if (!t) return;
     if (is_control(t)) { chosen = 0; use_control(t); return; }

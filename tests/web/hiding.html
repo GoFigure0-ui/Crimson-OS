@@ -15,7 +15,7 @@
 <p class="how">No red box should be visible. Green boxes are fine.</p>
 <div class="t pass">1. (this one is green: the red ones below should all be hidden)</div>
 <div class="t" hidden>2. FAIL: the hidden attribute</div>
-<details><summary class="t pass">3. A closed &lt;details&gt;: only this summary shows</summary><div class="t">3. FAIL: inside a closed details</div></details>
+<details><summary class="t pass">3. A closed &lt;details&gt;: only this summary shows</summary><div class="t pass">3. Inside: shown once the summary is clicked</div></details>
 <details open><summary class="t pass">4. An open &lt;details&gt;</summary><div class="t pass">4. Inside an open details: shown</div></details>
 <div class="t sr-only">5. FAIL: "screen reader only" (clip, 1px)</div>
 <div class="t vh2">6. FAIL: clip-path: inset(50%)</div>

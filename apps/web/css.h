@@ -21,8 +21,9 @@ enum { D_INLINE, D_BLOCK, D_INLINE_BLOCK, D_LIST_ITEM, D_TABLE, D_ROW_GROUP, D_R
 enum { TA_LEFT, TA_CENTER, TA_RIGHT };
 enum { LS_DISC, LS_CIRCLE, LS_SQUARE, LS_DECIMAL, LS_NONE };
 
-/* A length: unit 0 = none/auto, 'p' = pixels, '%' = of the containing width. */
-struct css_len { short v; char unit; };
+/* A length: unit 0 = none/auto, 'p' = pixels, '%' = of the containing width.
+   (Ed10 V3) add: pixels added to a % (calc(50% - 10px) is 50 '%' add -10). */
+struct css_len { short v; char unit; short add; };
 
 struct css_var;
 struct css_style {
@@ -56,6 +57,10 @@ struct css_style {
     unsigned char grow;                            /* flex-grow (0 = don't grow) */
     unsigned char nowrap;                          /* white-space: nowrap */
     unsigned char collapsed;                       /* max-height: 0 (a folded-away menu or sheet: not shown) */
+    /* (Ed10 V3) opacity: 0 hides an element and all in it (keeping its
+       space), unless it's animated (we don't animate: it would stay hidden).
+       A closed <details> shows only its <summary>. */
+    unsigned char opacity0, animated, transparent, closed_details;
 };
 enum { POS_STATIC, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED, POS_STICKY };
 
@@ -81,7 +86,7 @@ int css_query(struct dom_node *root, const char *sel, struct dom_node **out, int
 #define CSS_REPORT_ITEMS 64
 struct css_report {
     int selectors, dropped, elements, hidden;
-    int hid_why[5];                       /* what hid them: CSS_HID_... (only the outermost of each hidden part) */
+    int hid_why[6];                       /* what hid them: CSS_HID_... (only the outermost of each hidden part) */
     struct { char what[40]; int n; } item[CSS_REPORT_ITEMS];
     int nitems, others;                   /* others: different things past the list's end */
     /* (Ed10 V2) Where the last css_compute's time went, in processor cycles:
@@ -90,9 +95,13 @@ struct css_report {
        _REST everything else. And how many rules were tried and matched. */
     unsigned long long t[6];
     long tried, matched, shared;
+    /* (Ed10 V3) The biggest hidden parts: the element, how many elements
+       are in it, and what hid it (the rule's selector, or another reason). */
+    struct { char what[80]; char why[120]; int size; } big[8];
+    int nbig;
 };
 enum { CSS_T_MATCH, CSS_T_SORT, CSS_T_INLINE, CSS_T_VARS, CSS_T_APPLY, CSS_T_REST };
-enum { CSS_HID_DISPLAY, CSS_HID_ATTR, CSS_HID_DIALOG, CSS_HID_FOLDED, CSS_HID_TINY };
+enum { CSS_HID_DISPLAY, CSS_HID_ATTR, CSS_HID_DIALOG, CSS_HID_FOLDED, CSS_HID_TINY, CSS_HID_DETAILS };
 const struct css_report *css_report_of(const struct css_sheet *s);
 
 /* (for the layout) Parses "12px", "50%"... */

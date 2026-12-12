@@ -3,7 +3,9 @@
 <link rel="stylesheet" href="test.css">
 <style>
 :is(#s1, #nothing) { background: #080; }
-:where(.s2) { background: #080; }
+.t:where(.s2) { background: #080; }
+.t.s2b { background: #080; }
+:where(#s2b) { background: #d00; }
 #s3:not(.red) { background: #080; }
 #s4:not(.a, .b) { background: #080; }
 #s5:has(> span.inner) { background: #080; }
@@ -25,7 +27,8 @@
 <h1>Selectors</h1>
 <p class="how">Every box should be green.</p>
 <div class="t" id="s1">1. :is(#s1, #nothing)</div>
-<div class="t s2">2. :where(.s2)</div>
+<div class="t s2">2. .t:where(.s2)</div>
+<div class="t s2b" id="s2b">2b. :where() counts for nothing (.t.s2b beats a later :where(#s2b))</div>
 <div class="t" id="s3">3. :not(.red)</div>
 <div class="t" id="s4">4. :not(.a, .b) with a list</div>
 <div class="t" id="s5">5. :has(&gt; span.inner) <span class="inner">(inner)</span></div>
