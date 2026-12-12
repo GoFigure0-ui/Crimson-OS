@@ -10,8 +10,13 @@
 
 /* Where programs live in memory (their own page tables map it). */
 #define USER_BASE       0x0000008000000000ull   /* 512 GiB: the second top-level page table entry */
-#define USER_TOP        0x0000008040000000ull   /* 1 GiB of room */
+#define USER_TOP        0x0000009000000000ull   /* (Ed9 V7) 64 GiB of room (was 1 GiB) */
 #define USER_STACK_SIZE (256 * 1024)
+/* (Ed9 V7) Where a program's reserved memory goes (SYS_VMEM_ALLOC, Windows'
+   VirtualAlloc): from 16 GiB in, up to 1 GiB below the top, where the
+   stack is. The heap (SYS_SBRK) grows below it. */
+#define VMEM_LO         (USER_BASE + (16ull << 30))
+#define VMEM_HI         (USER_TOP - (1ull << 30))
 
 /* Runs the program called `name` (from the apps on the CD) with the given
    arguments, in this terminal, and waits for it to end. False if there's
@@ -60,5 +65,8 @@ void process_reap(void);
    while a program was running (it's stopped; MyOS carries on). */
 void syscall_handler(struct registers *r);
 void process_fault(struct registers *r) __attribute__((noreturn));
+/* (Ed9 V7) A page fault that only means "the stack needs another page":
+   given, and true (the program carries on). */
+bool process_grow_stack(struct registers *r);
 
 #endif

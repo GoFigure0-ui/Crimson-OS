@@ -708,3 +708,44 @@ Windows programs built with windows (`-mwindows`, "Windows GUI" programs) run no
 - **Mouse:** right and middle mouse buttons aren't passed on.
 - **Keys:** `GetKeyState` only knows the left mouse button.
 - **Fonts:** only Crimson's 8x16 one, at whole sizes.
+
+## Windows memory (Edition 9 V7)
+
+Windows programs can now use memory the way Windows programs do: reserving addresses first and committing pages later, keeping several heaps, and running on a proper stack.
+
+**In the kernel** (`process.c`):
+- **More room.** Each program now has 64 GB of addresses instead of 1 GB. The heap still grows up from below, reserved memory lives in the middle, and the stack is at the top.
+- **Reserved memory.** Four new system calls work on it: `SYS_VMEM_ALLOC`, `SYS_VMEM_PROTECT`, `SYS_VMEM_FREE` and `SYS_VMEM_QUERY` (`vm_alloc` and friends in libmyos).
+  - A program reserves a range of addresses, on 64 KB boundaries, at a random place.
+  - Then it commits pages inside it. Only committed pages use memory.
+  - It can decommit pages again, or release the whole range.
+  - Each program keeps up to 256 reservations.
+- **Protections.** A page can be read-only, read-write or no access at all. Memory from here is **never runnable**: code comes only from the program's sealed image, so nothing a program writes can ever be run.
+- **Counting memory.** The Monitor and `programs` now count committed memory too. The 512 MB question ("use more than 512 MB of memory?") covers the heap and committed memory together.
+- **Giving memory back.** Pages are now really returned when a program decommits them, releases them, or shrinks its heap.
+- **Stacks that grow.** A stack reservation grows a page at a time as it's used, like on Windows. Its lowest page is never given, so a runaway program stops with "it ran out of stack".
+- **Clearer crash messages** for reserved memory:
+  - "it wrote to memory it had made read-only";
+  - "it used memory it had only reserved, not committed";
+  - "it ran out of stack".
+
+**In winrun** (`apps/winrun/memory.c`):
+- **Reserved memory:** `VirtualAlloc`, `VirtualFree`, `VirtualProtect` and `VirtualQuery`, with their `...Ex` versions for the program itself. Also `GetSystemInfo` and `GetProcessMemoryInfo`, which gives the same figure the Monitor shows.
+- **Heaps:** `HeapCreate`, `HeapAlloc`, `HeapReAlloc`, `HeapSize`, `HeapFree` and `HeapDestroy`, plus `GetProcessHeap` and friends.
+  - Small blocks come from libmyos's malloc.
+  - Blocks of 256 KB and up are reserved memory of their own, so freeing one gives the memory straight back.
+  - Destroying a heap frees all its blocks.
+- **The C runtime shares the process heap.** `malloc`, `free`, `realloc` and `_msize` use the same heap as `HeapAlloc`, so a program may free a block with either.
+- **The old Local and Global functions** (`LocalAlloc`, `GlobalAlloc`, `GlobalLock`, ...) are there too. Crimson's blocks never move, so a handle is simply the block.
+- **Its own stack.** A Windows program now runs on a stack as big as it asks for (`SizeOfStackReserve`, usually 1 or 2 MB). Only the top part is used at first, and the rest is given as needed. So big local arrays work.
+
+**Try it:** `memwin` (on the CD) runs 50 checks. It also has modes for watching things happen:
+- **`memwin hold`** reserves 1 GB and commits 64 MB, so you can watch the Monitor's figure go up and come back down.
+- **`memwin limit`** asks for 600 MB at once, which brings up the 512 MB question.
+- **`memwin ro`** writes to read-only memory, and is stopped.
+- **`memwin deep`** calls itself forever, and runs out of stack.
+
+**Not yet:**
+- **Runnable memory:** asking for it is refused (and the program is told why once), so programs that make their own code as they run (JIT compilers) don't work.
+- **Guard pages:** `PAGE_GUARD` is ignored.
+- **Threads:** there's still one thread per program (threads are next).

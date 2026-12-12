@@ -25,7 +25,14 @@ typedef unsigned long  size_t;
    dll_is() understands it), its name, and where it is. */
 struct win_export { const char *dll, *name; void *fn; };
 struct win_module { const struct win_export *list; int count; };
-extern const struct win_module k32_module, ucrt_module, k32_file_module, crt_io_module, user32_module, gdi_module;
+extern const struct win_module k32_module, ucrt_module, k32_file_module, crt_io_module, user32_module, gdi_module, mem_module;
+
+/* (Ed9 V7) memory.c: the C runtime's malloc is the process heap's. */
+void *win_malloc(u64 n);
+void  win_free(void *p);
+void *win_realloc(void *p, u64 n);
+u64   win_msize(void *p);
+HANDLE win_process_heap(void);
 
 /* Called when a program calls a function Crimson doesn't have (missing.s):
    names it and ends the program. */
@@ -52,6 +59,7 @@ extern BYTE *win_page_prot;
 #define TEB_TLS_POINTER    0x58         /* the program's own thread-local variables */
 #define TEB_PEB            0x60
 #define TEB_LAST_ERROR     0x68
+#define TEB_DEALLOCATION_STACK 0x1478   /* (Ed9 V7) the stack reservation's start */
 #define TEB_TLS_SLOTS      0x1480       /* 64 slots for TlsAlloc() */
 #define TEB_SIZE           0x2000
 #define PEB_IMAGE_BASE     0x10

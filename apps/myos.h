@@ -27,6 +27,28 @@ int  sound_close(int voice);                         /* stops it now */
 long sound_waiting(int voice);                       /* ms still to play */
 void beep(int hz, int ms);                           /* a tone; returns when it has played */
 
+/* (Ed9 V7) Reserved memory, as Windows' VirtualAlloc has it: reserve a
+   range of addresses (64 KiB-aligned), then commit pages in it, which only
+   then use memory. Protection: VM_NONE, VM_READ or VM_READ_WRITE (memory
+   from here is never runnable). Results: an address or 0 and up, or
+   negative: -1 bad request, -2 no memory or room, -20 not allowed. */
+#define VM_RESERVE 1
+#define VM_COMMIT  2
+#define VM_STACK_REGION 0x100                         /* its lowest page is a stack's guard */
+#define VM_NONE 0
+#define VM_READ 1
+#define VM_READ_WRITE 3
+struct vm_info {
+    unsigned long base, alloc_base, size;
+    unsigned state, prot, alloc_flags, pad;          /* state: 0 free, 1 reserved, 2 committed */
+    unsigned long process_kb;                         /* all of this program's memory, as the Monitor counts it */
+};
+long vm_alloc(unsigned long addr, unsigned long size, int how, int prot);
+long vm_protect(unsigned long addr, unsigned long size, int prot);   /* the old protection */
+long vm_decommit(unsigned long addr, unsigned long size);
+long vm_release(unsigned long base);
+long vm_query(unsigned long addr, struct vm_info *out);
+
 /* Time */
 void sleep_ms(long ms);
 long uptime_ms(void);

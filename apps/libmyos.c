@@ -15,6 +15,7 @@ enum {
     SYS_WIN_SET_TEB, SYS_WIN_PROTECT,              /* Ed9 V2 */
     SYS_FILE_WRITE_AT, SYS_FILE_TRUNCATE,          /* Ed9 V4 */
     SYS_SOUND_OPEN, SYS_SOUND_WRITE, SYS_SOUND_CTL, SYS_BEEP,   /* Ed9 V5 */
+    SYS_VMEM_ALLOC, SYS_VMEM_PROTECT, SYS_VMEM_FREE, SYS_VMEM_QUERY,   /* Ed9 V7 */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -34,6 +35,11 @@ int  sound_finish(int voice)  { return (int)syscall3(SYS_SOUND_CTL, voice, 1, 0)
 int  sound_close(int voice)   { return (int)syscall3(SYS_SOUND_CTL, voice, 0, 0); }
 long sound_waiting(int voice) { return syscall3(SYS_SOUND_CTL, voice, 2, 0); }
 void beep(int hz, int ms)     { syscall3(SYS_BEEP, hz, ms, 0); }
+long vm_alloc(unsigned long addr, unsigned long size, int how, int prot) { return syscall4(SYS_VMEM_ALLOC, (long)addr, (long)size, how, prot); }
+long vm_protect(unsigned long addr, unsigned long size, int prot) { return syscall3(SYS_VMEM_PROTECT, (long)addr, (long)size, prot); }
+long vm_decommit(unsigned long addr, unsigned long size) { return syscall3(SYS_VMEM_FREE, (long)addr, (long)size, 1); }
+long vm_release(unsigned long base) { return syscall3(SYS_VMEM_FREE, (long)base, 0, 2); }
+long vm_query(unsigned long addr, struct vm_info *out) { return syscall3(SYS_VMEM_QUERY, (long)addr, (long)out, 0); }
 
 /* ---------- Files ---------- */
 long file_read(const char *path, long offset, void *buf, long len) { return syscall4(SYS_FILE_READ, (long)path, (long)buf, len, offset); }

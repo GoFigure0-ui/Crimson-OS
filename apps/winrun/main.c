@@ -70,11 +70,12 @@ static int dll_is(const char *group, const char *dll) {
     if (same(group, "kernel32")) return same_nocase(dll, "kernel32.dll") || same_nocase(dll, "kernel32");
     if (same(group, "user32")) return same_nocase(dll, "user32.dll") || same_nocase(dll, "user32");    /* (Ed9 V6) */
     if (same(group, "gdi32")) return same_nocase(dll, "gdi32.dll") || same_nocase(dll, "gdi32");
+    if (same(group, "psapi")) return same_nocase(dll, "psapi.dll") || same_nocase(dll, "psapi");     /* (Ed9 V7) */
     if (same(group, "crt"))
         return same_nocase(dll, "ucrtbase.dll") || same_nocase(dll, "msvcrt.dll") || starts_nocase(dll, "api-ms-win-crt-");
     return 0;
 }
-static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &ucrt_module, &crt_io_module, &user32_module, &gdi_module };
+static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &mem_module, &ucrt_module, &crt_io_module, &user32_module, &gdi_module };
 
 #define MISSING_MAX 256
 extern const BYTE win_missing_stubs[];
@@ -151,8 +152,30 @@ static int set_up_thread(const struct win_info *wi) {
     *teb_u64(TEB_THREAD_ID)   = 0x1008;
     *teb_u64(TEB_PEB)         = (u64)win_peb;
     *(u64 *)(win_peb + PEB_IMAGE_BASE)   = (u64)image;
-    *(u64 *)(win_peb + PEB_PROCESS_HEAP) = (u64)win_peb + 0x800;   /* (a handle: only compared) */
+    *(u64 *)(win_peb + PEB_PROCESS_HEAP) = (u64)win_process_heap();   /* (Ed9 V7) a real one */
     return win_set_teb(win_teb) == 0;
+}
+
+/* ---------- Starting it (V7: on its own stack) ---------- */
+#define CALLBACKS_MAX 32
+static u64 callbacks[CALLBACKS_MAX];
+static int ncallbacks;
+static u64 start_at;
+
+/* Runs fn on the stack whose top is `top`; never comes back. */
+void win_run_on_stack(void (*fn)(void), u64 top) __attribute__((noreturn));
+__asm__(".text\n.globl win_run_on_stack\nwin_run_on_stack:\n"
+        "  mov %rsi, %rsp\n  and $-16, %rsp\n  call *%rdi\n  ud2\n");
+
+/* Its thread-local start-up functions, told the program is starting
+   (DLL_PROCESS_ATTACH = 1); then its starting point, which takes nothing
+   and usually ends by calling exit or ExitProcess. If it returns, that's
+   its exit code. */
+static void run_program(void) {
+    typedef void (WINAPI *tls_fn)(void *module, DWORD reason, void *reserved);
+    for (int i = 0; i < ncallbacks; i++) ((tls_fn)callbacks[i])(image, 1, 0);
+    typedef DWORD (WINAPI *start_fn)(void);
+    ucrt_exit((int)((start_fn)start_at)());
 }
 
 /* ---------- Laying it out ---------- */
@@ -320,20 +343,35 @@ int main(int argc, char **argv) {
         for (u64 pg = parts[i].rva / 4096; pg <= (parts[i].rva + (u64)parts[i].len - 1) / 4096 && pg < pages; pg++)
             win_page_prot[pg] = (BYTE)parts[i].prot;
 
-    /* 6. Its thread-local start-up functions ("TLS callbacks"), told the
-       program is starting (DLL_PROCESS_ATTACH = 1); then its starting
-       point, which takes nothing and usually ends by calling exit or
-       ExitProcess. If it returns, that's its exit code. */
-    typedef void (WINAPI *tls_fn)(void *module, DWORD reason, void *reserved);
+    /* Its thread-local start-up functions ("TLS callbacks"): each must be
+       code inside it. */
     if (tls_callbacks)
         for (u64 at = tls_callbacks; at + 8 <= img + image_size; at += 8) {
             u64 fn = *(const u64 *)at;
             if (!fn) break;
             if (fn < img || fn >= img + image_size || !(win_page_prot[(fn - img) / 4096] & 4))
                 return fail("its thread-local start-up is damaged");
-            ((tls_fn)fn)(image, 1, 0);
+            if (ncallbacks == CALLBACKS_MAX) return fail("it has too many thread-local start-up functions");
+            callbacks[ncallbacks++] = fn;
         }
-    typedef DWORD (WINAPI *start_fn)(void);
-    start_fn start = (start_fn)(void *)(image + entry);
-    ucrt_exit((int)start());
+    start_at = (u64)image + entry;
+
+    /* 6. (Ed9 V7) Its own stack, as big as it asks for (SizeOfStackReserve):
+       reserved memory whose top part is committed now; the rest is given
+       a page at a time as it's used, and its lowest page is never given, so
+       a runaway program stops with "out of stack". */
+    u64 reserve = *(const u64 *)(opt + 72), commit = *(const u64 *)(opt + 80);
+    if (reserve < (64u << 10)) reserve = 64u << 10;
+    if (reserve > (1ull << 30)) reserve = 1ull << 30;
+    reserve = (reserve + 0xFFFF) & ~(u64)0xFFFF;
+    commit = (commit + 4095) & ~(u64)4095;
+    if (commit < (64u << 10)) commit = 64u << 10;
+    if (commit > reserve - 4096) commit = reserve - 4096;
+    long stack_base = vm_alloc(0, reserve, VM_RESERVE | VM_STACK_REGION, VM_READ_WRITE);
+    if (stack_base < 0 || vm_alloc((unsigned long)stack_base + reserve - commit, commit, VM_COMMIT, VM_READ_WRITE) < 0)
+        return fail("there isn't enough memory for its stack");
+    *teb_u64(TEB_STACK_BASE)  = (u64)stack_base + reserve;
+    *teb_u64(TEB_STACK_LIMIT) = (u64)stack_base + reserve - commit;
+    *teb_u64(TEB_DEALLOCATION_STACK) = (u64)stack_base;
+    win_run_on_stack(run_program, (u64)stack_base + reserve);
 }

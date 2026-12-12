@@ -12,7 +12,6 @@
 #define ERROR_ACCESS_DENIED     5
 #define ERROR_INVALID_HANDLE    6
 #define ERROR_INVALID_PARAMETER 87
-#define ERROR_INVALID_ADDRESS   487
 #define ERROR_NO_MORE_ITEMS     259
 
 /* The three console handles: small made-up numbers. Windows programs
@@ -104,76 +103,7 @@ static WINAPI BOOL TlsSetValue(DWORD i, void *v) {
     return 1;
 }
 
-/* ---------- Memory: the program's image ----------
-   Windows' page protections, as Crimson's 1 read / 2 write / 4 run. */
-#define PAGE_NOACCESS 0x01
-#define PAGE_READONLY 0x02
-#define PAGE_READWRITE 0x04
-#define PAGE_WRITECOPY 0x08
-#define PAGE_EXECUTE 0x10
-#define PAGE_EXECUTE_READ 0x20
-#define PAGE_EXECUTE_READWRITE 0x40
-#define PAGE_EXECUTE_WRITECOPY 0x80
-static DWORD to_page_flags(int prot) {
-    if (prot & 4) return prot & 2 ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
-    if (prot & 2) return PAGE_READWRITE;
-    return prot & 1 ? PAGE_READONLY : PAGE_NOACCESS;
-}
-static int wants_write(DWORD flags) {
-    return (flags & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
-}
-
-struct memory_info {                             /* MEMORY_BASIC_INFORMATION (64-bit), 48 bytes */
-    void *base, *allocation_base;
-    DWORD allocation_protect; WORD partition, pad1;
-    u64 region_size;
-    DWORD state, protect, type, pad2;
-};
-
-static WINAPI u64 VirtualQuery(const void *addr, struct memory_info *mi, u64 len) {
-    u64 a = (u64)addr, img = (u64)win_image;
-    if (!mi || len < sizeof *mi) { k32_set_last_error(24); return 0; }        /* ERROR_BAD_LENGTH */
-    if (a < img || a >= img + win_image_size) { k32_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    u64 page = (a - img) / 4096, pages = win_image_size / 4096, end = page;
-    int prot = win_page_prot[page];
-    while (end < pages && win_page_prot[end] == prot) end++;
-    mi->base = (void *)(img + page * 4096);
-    mi->allocation_base = win_image;
-    mi->allocation_protect = PAGE_EXECUTE_WRITECOPY;
-    mi->partition = 0; mi->pad1 = 0;
-    mi->region_size = (end - page) * 4096;
-    mi->state = 0x1000;                          /* MEM_COMMIT */
-    mi->protect = to_page_flags(prot);
-    mi->type = 0x1000000;                        /* MEM_IMAGE */
-    mi->pad2 = 0;
-    return sizeof *mi;
-}
-
-/* MinGW's start-up code makes a part writable for a moment to fix
-   addresses in it, then puts it back. Crimson lets data pages do that;
-   code never changes, and nothing becomes runnable (a request for
-   "runnable and writable" on data is treated as just "writable"). */
-static WINAPI BOOL VirtualProtect(void *addr, u64 size, DWORD flags, DWORD *old) {
-    u64 a = (u64)addr, img = (u64)win_image;
-    if (!size || a < img || a >= img + win_image_size || size > img + win_image_size - a) {
-        k32_set_last_error(ERROR_INVALID_ADDRESS);
-        return 0;
-    }
-    u64 first = (a - img) / 4096, last = (a + size - 1 - img) / 4096;
-    if (old) *old = to_page_flags(win_page_prot[first]);
-    int code = 0;
-    for (u64 p = first; p <= last; p++) if (win_page_prot[p] & 4) code = 1;
-    if (code) {
-        /* Asking code to stay as it is (read and run) is fine; anything else isn't. */
-        if (flags == PAGE_EXECUTE_READ || flags == PAGE_EXECUTE) return 1;
-        k32_set_last_error(ERROR_ACCESS_DENIED);
-        return 0;
-    }
-    int w = wants_write(flags);
-    if (win_protect(addr, (long)size, w) < 0) { k32_set_last_error(ERROR_ACCESS_DENIED); return 0; }
-    for (u64 p = first; p <= last; p++) win_page_prot[p] = (BYTE)(1 | (w ? 2 : 0));
-    return 1;
-}
+/* (Ed9 V7) Memory (VirtualAlloc, VirtualProtect, heaps...) is in memory.c. */
 
 /* ---------- Time ---------- */
 static WINAPI void Sleep(DWORD ms) { sleep_ms(ms); }
@@ -236,7 +166,5 @@ static const struct win_export k32_list[] = {
     { "kernel32", "TlsGetValue",               (void *)TlsGetValue },
     { "kernel32", "TlsSetValue",               (void *)TlsSetValue },
     { "kernel32", "TryEnterCriticalSection",   (void *)TryEnterCriticalSection },
-    { "kernel32", "VirtualProtect",            (void *)VirtualProtect },
-    { "kernel32", "VirtualQuery",              (void *)VirtualQuery },
 };
 const struct win_module k32_module = { k32_list, sizeof k32_list / sizeof *k32_list };

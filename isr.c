@@ -32,6 +32,7 @@ struct registers *isr_handler(struct registers *r) {
        kernel doesn't clear it: close the door to user memory first. */
     user_access_close();
     /* Something a program did (its code runs in ring 3): stop just it. */
+    if (r->int_no == 14 && (r->cs & 3) == 3 && process_grow_stack(r)) return r;   /* (Ed9 V7) */
     if (r->int_no < 32 && (r->cs & 3) == 3) process_fault(r);
     if (r->int_no == SYSCALL_VECTOR) {
         user_access_open();       /* the kernel may touch the program's memory now (SMAP)... */

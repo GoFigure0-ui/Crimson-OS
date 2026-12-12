@@ -5,7 +5,7 @@
 
      1. finds it in the apps bundle the bootloader loaded from the CD (/boot/apps.bin);
      2. gives it page tables of its own: the kernel's (which a program can't
-        touch, since they lack the "user" bit) plus 1 GiB at USER_BASE that
+        touch, since they lack the "user" bit) plus 64 GiB at USER_BASE that
         only this program sees, holding its code, data and stack;
      3. starts a thread that drops to ring 3 ("user mode") at its entry
         point. From then on the program can only ask MyOS for things
@@ -99,7 +99,22 @@ struct process {
     uint64_t pe_lo, pe_hi;           /* its image, laid out by winrun */
     uint64_t pe_code_lo, pe_code_hi; /* its code, once sealed */
     char     args[ARGS_BYTES];       /* (Ed9 V2) its arguments as typed: Windows splits them itself */
+    /* (Ed9 V7) Memory it reserved (SYS_VMEM_ALLOC): a page of regions,
+       made on first use, and how many pages of them it has committed. */
+    struct vregion *vm;
+    int      nvm;
+    uint64_t vm_pages;
+    uint64_t vm_next;                /* where the next reservation is looked for */
 };
+
+/* (Ed9 V7) One reservation: `pages` pages from `base` (64 KiB-aligned; it
+   also owns the rest of its last 64 KiB). Pages inside are committed
+   (mapped, with their protection) or only reserved (not mapped). */
+struct vregion { uint64_t base; uint32_t pages, flags; };
+#define VM_MAX   (PAGE_SIZE / sizeof(struct vregion))   /* 256 */
+#define VM_STACK 1                   /* a thread's stack: its lowest page is the guard */
+static struct vregion *vm_find(const struct process *p, uint64_t va);
+static bool stack_give(struct process *p, uint64_t va);
 
 /* (Ed8 V7) How a sandboxed program from the internet is kept in (programs.h):
    L_NONE: the ordinary sandbox (or none); L_MILD: its folder, asks for the
@@ -214,6 +229,8 @@ void process_reap(void) {
             net_release_owner(p->thread);        /* (Ed8 V3) its connections go too */
             sound_release_owner(p->thread);      /* (Ed9 V5) and its sound stops */
             free_address_space(p->cr3);
+            if (p->vm) pmm_free_page((uint32_t)(uintptr_t)p->vm);   /* (Ed9 V7) its region table */
+            p->vm = NULL;
             p->used = false;
         }
     }
@@ -334,7 +351,7 @@ static const char *load_elf(struct process *p, const uint8_t *file, uint32_t siz
         return "it isn't a 64-bit x86 program";
     if (h->phentsize != sizeof(struct elf_segment) || h->phoff + (uint64_t)h->phnum * h->phentsize > size)
         return "the file is damaged";
-    uint64_t limit = USER_TOP - (64ull << 20) - USER_STACK_SIZE - PAGE_SIZE;   /* below the lowest the stack may go */
+    uint64_t limit = USER_BASE + (8ull << 30);    /* (Ed9 V7) well below its heap's limit and reserved memory */
     p->image_lo = ~0ull;
     p->image_hi = 0;
     for (int i = 0; i < h->phnum; i++) {
@@ -731,6 +748,15 @@ static const char *fault_name(uint64_t n, uint64_t err, uint64_t addr, const str
     if (n == 14 && (err & 0x3) == 0x3 && p && ((addr >= p->code_lo && addr < p->code_hi) ||
                                                (p->pe && addr >= p->pe_code_lo && addr < p->pe_code_hi)))
         return "it tried to change its own code (code is read-only)";
+    /* (Ed9 V7) In memory it reserved. */
+    const struct vregion *g = (n == 14 && p && p->vm) ? vm_find(p, addr) : NULL;
+    if (g) {
+        if ((g->flags & VM_STACK) && addr < g->base + PAGE_SIZE && !(err & 1))
+            return "it ran out of stack (a function called itself too deeply, or used too much)";
+        if (!(err & 1)) return "it used memory it had only reserved, not committed";
+        if (err & 2) return "it wrote to memory it had made read-only";
+        return "it touched memory it had made off-limits";
+    }
     switch (n) {
         case 0:  return "it divided by zero";
         case 6:  return "it ran an instruction that doesn't exist";
@@ -777,12 +803,13 @@ enum {
     SYS_WIN_SET_TEB, SYS_WIN_PROTECT,                /* Ed9 V2 */
     SYS_FILE_WRITE_AT, SYS_FILE_TRUNCATE,            /* Ed9 V4: writing inside a file; cutting it short */
     SYS_SOUND_OPEN, SYS_SOUND_WRITE, SYS_SOUND_CTL, SYS_BEEP,   /* Ed9 V5: sound */
+    SYS_VMEM_ALLOC, SYS_VMEM_PROTECT, SYS_VMEM_FREE, SYS_VMEM_QUERY,   /* Ed9 V7: reserved memory */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
 struct user_program_info { char name[32], publisher[64], about[128]; int32_t windowed, trust; uint32_t size; };
 
-#define HEAP_LIMIT(p) ((p)->stack_top - USER_STACK_SIZE - 16 * PAGE_SIZE)   /* leave a gap below the stack */
+#define HEAP_LIMIT(p) (VMEM_LO - 16 * PAGE_SIZE)   /* (Ed9 V7) below reserved memory, with a gap */
 #define BAD ((uint64_t)-1)
 
 /* Is [va, va+len) memory the program owns? Never trust a program's pointers:
@@ -794,6 +821,7 @@ static bool in_area(const struct process *p, uint64_t va, uint64_t len) {
     if (va >= p->heap_lo && va + len <= p->brk) return true;
     if (p->pe && va >= p->raw_lo && va + len <= p->raw_hi) return true;      /* (Ed9 V1) a Windows program */
     if (p->pe && va >= p->pe_lo && va + len <= p->pe_hi) return true;
+    if (va >= VMEM_LO && va + len <= VMEM_HI) return true;                 /* (Ed9 V7) pages_ok() decides */
     return va >= p->stack_top - USER_STACK_SIZE && va + len <= p->stack_top;
 }
 
@@ -806,6 +834,9 @@ static bool pages_ok(const struct process *p, uint64_t va, uint64_t len, bool wr
     if (!len) return true;
     for (uint64_t pg = va & ~(uint64_t)(PAGE_SIZE - 1); pg < va + len; pg += PAGE_SIZE) {
         const uint64_t *pte = pte_of(p->cr3, pg);
+        /* (Ed9 V7) Stack the program hasn't reached yet is given now, as
+           if it had touched it itself. */
+        if ((!pte || !(*pte & PTE_PRESENT)) && p->vm && stack_give((struct process *)p, pg)) pte = pte_of(p->cr3, pg);
         if (!pte || !(*pte & PTE_PRESENT) || !(*pte & PTE_USER)) return false;
         if (write && !(*pte & PTE_WRITE)) return false;
     }
@@ -848,25 +879,297 @@ static uint32_t reserve_pages(void) {
     return r > 8192 ? 8192 : r;           /* 32 MB, or an eighth of a small machine */
 }
 
+/* (Ed9 V7) Forgets what the CPU remembers about one page of the running
+   program (one processor, so nothing else to tell). */
+static void invlpg(uint64_t va) { __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory"); }
+
+/* Gives a page back: unmapped, and its memory free again. */
+static bool unmap_page(uint64_t cr3, uint64_t va) {
+    uint64_t *pte = pte_of(cr3, va);
+    if (!pte || !(*pte & PTE_PRESENT)) return false;
+    pmm_free_page((uint32_t)(*pte & PTE_ADDR));
+    *pte = 0;
+    invlpg(va);
+    return true;
+}
+
+/* All of a program's memory as the Monitor counts it, in KB. */
+static uint64_t process_kb(const struct process *q) {
+    uint64_t b = q->image_hi - q->image_lo + (q->brk - q->heap_lo) + USER_STACK_SIZE + q->vm_pages * PAGE_SIZE;
+    if (q->pe) b += ((q->raw_hi - q->raw_lo + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)) + (q->pe_hi - q->pe_lo);
+    return b / 1024;
+}
+
+/* May the program have `more` pages? Crimson OS keeps the last of memory
+   for itself, and asks you once before a program passes MEM_LIMIT (its
+   heap and committed memory together). */
+static bool may_use(struct process *p, uint64_t more) {
+    if (pmm_free_page_count() < more + reserve_pages()) {
+        security_log(p->name, "use more memory (Crimson OS keeps the last of it)", false);
+        return false;
+    }
+    uint64_t total = (p->brk - p->heap_lo) + (p->vm_pages + more) * PAGE_SIZE;
+    if (total > MEM_LIMIT && !(p->granted & PERM_MEMORY)) {
+        if (!security_ask(p->name, PERM_MEMORY, "use more than 512 MB of memory",
+                          "A program using this much can slow everything down.")) return false;
+        p->granted |= PERM_MEMORY;
+    }
+    return true;
+}
+
 static uint64_t sys_sbrk(struct process *p, int64_t change) {
     uint64_t old = p->brk, new = old + (uint64_t)change;
     if (new < p->heap_lo || new > HEAP_LIMIT(p)) return BAD;
     if (new > old) {
         uint64_t pages = (new - old + PAGE_SIZE - 1) / PAGE_SIZE;
-        if (pmm_free_page_count() < pages + reserve_pages()) {
-            security_log(p->name, "use more memory (Crimson OS keeps the last of it)", false);
-            return BAD;
-        }
-        if (new - p->heap_lo > MEM_LIMIT && !(p->granted & PERM_MEMORY)) {
-            if (!security_ask(p->name, PERM_MEMORY, "use more than 512 MB of memory",
-                              "A program using this much can slow everything down.")) return BAD;
-            p->granted |= PERM_MEMORY;
-        }
+        if (!may_use(p, pages)) return BAD;
     }
     for (uint64_t va = (old + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1); va < new; va += PAGE_SIZE)
         if (!map_page(p->cr3, va)) return BAD;     /* (pages already given stay; it's all freed at the end) */
+    /* (Ed9 V7) Shrinking really gives the pages back. */
+    for (uint64_t va = (new + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1); va < old; va += PAGE_SIZE)
+        unmap_page(p->cr3, va);
     p->brk = new;
     return old;
+}
+
+/* ---------- Reserved memory (Ed9 V7) ----------
+   Windows programs ask for memory in two steps: reserve a range of
+   addresses (VirtualAlloc with MEM_RESERVE), then commit pages in it
+   (MEM_COMMIT), which only then get real memory. Crimson keeps each
+   program's reservations in a table; a committed page is a mapped one.
+   Protections are 0 (no access: mapped, but not for the program), 1
+   (read) or 3 (read and write). Never runnable: code comes only from the
+   sealed image, so nothing a program writes can ever be run. */
+#define VM_GRAIN  0x10000ull                       /* reservations start on 64 KiB */
+#define VM_RESERVE 1
+#define VM_COMMIT  2
+#define VM_NOMEM   ((uint64_t)-2)                  /* out of memory or of room */
+
+static uint64_t grain_up(uint64_t v) { return (v + VM_GRAIN - 1) & ~(VM_GRAIN - 1); }
+static uint64_t vr_end(const struct vregion *r) { return r->base + (uint64_t)r->pages * PAGE_SIZE; }
+
+static struct vregion *vm_find(const struct process *p, uint64_t va) {
+    for (int i = 0; i < p->nvm; i++)
+        if (va >= p->vm[i].base && va < vr_end(&p->vm[i])) return &p->vm[i];
+    return NULL;
+}
+
+/* The first region overlapping [lo, hi) (counting each one's whole 64 KiB), or NULL. */
+static struct vregion *vm_overlap(const struct process *p, uint64_t lo, uint64_t hi) {
+    for (int i = 0; i < p->nvm; i++)
+        if (lo < grain_up(vr_end(&p->vm[i])) && p->vm[i].base < hi) return &p->vm[i];
+    return NULL;
+}
+
+/* Room for `size` bytes (64 KiB-rounded) in the window, or 0. Starts
+   somewhere random, so addresses can't be guessed. */
+static uint64_t vm_place(struct process *p, uint64_t size) {
+    if (!p->vm_next) p->vm_next = VMEM_LO + (random64() % 4096) * VM_GRAIN;
+    uint64_t at = p->vm_next;
+    bool wrapped = false;
+    for (int tries = 0; tries < 2 * (int)VM_MAX + 4; tries++) {
+        if (at + size > VMEM_HI || at + size < at) {
+            if (wrapped) return 0;
+            wrapped = true;
+            at = VMEM_LO;
+            continue;
+        }
+        const struct vregion *r = vm_overlap(p, at, at + size);
+        if (!r) {
+            p->vm_next = at + size + (random64() % 16) * VM_GRAIN;
+            return at;
+        }
+        at = grain_up(vr_end(r));
+    }
+    return 0;
+}
+
+/* Sets a mapped page's protection (0, 1 or 3). */
+static void vm_set_prot(uint64_t *pte, uint64_t va, int prot) {
+    uint64_t e = (*pte & PTE_ADDR) | PTE_PRESENT | (cpu_has_nx() ? PTE_NX : 0);
+    if (prot & 1) e |= PTE_USER;
+    if (prot & 2) e |= PTE_WRITE;
+    *pte = e;
+    invlpg(va);
+}
+static int vm_prot_of(uint64_t pte) {
+    if (!(pte & PTE_USER)) return 0;
+    return 1 | (pte & PTE_WRITE ? 2 : 0) | (!cpu_has_nx() || (pte & PTE_NX) ? 0 : 4);
+}
+
+/* Commits [lo, hi) (page-aligned, inside one region) with `prot`: pages
+   not yet committed come zeroed; committed ones keep what they hold. */
+static uint64_t vm_commit(struct process *p, uint64_t lo, uint64_t hi, int prot) {
+    uint64_t missing = 0;
+    for (uint64_t va = lo; va < hi; va += PAGE_SIZE) {
+        const uint64_t *pte = pte_of(p->cr3, va);
+        if (!pte || !(*pte & PTE_PRESENT)) missing++;
+    }
+    if (missing && !may_use(p, missing)) return DENIED;
+    for (uint64_t va = lo; va < hi; va += PAGE_SIZE) {
+        uint64_t *pte = pte_of(p->cr3, va);
+        if (!pte || !(*pte & PTE_PRESENT)) {
+            if (!map_page(p->cr3, va)) return VM_NOMEM;   /* (what was committed stays, and is counted) */
+            p->vm_pages++;
+            pte = pte_of(p->cr3, va);
+        }
+        vm_set_prot(pte, va, prot);
+    }
+    return 0;
+}
+
+static void vm_decommit(struct process *p, uint64_t lo, uint64_t hi) {
+    for (uint64_t va = lo; va < hi; va += PAGE_SIZE)
+        if (unmap_page(p->cr3, va)) p->vm_pages--;
+}
+
+/* (address or 0, size, VM_RESERVE | VM_COMMIT [| VM_STACK << 8], protection)
+   -> the address, or an error. */
+static uint64_t sys_vmem_alloc(struct process *p, struct registers *r) {
+    uint64_t want = r->rdi, size = r->rsi, how = r->rdx & 0xFF, flags = (r->rdx >> 8) & VM_STACK;
+    int prot = (int)r->r10;
+    if (prot != 0 && prot != 1 && prot != 3) return BAD;     /* (never runnable, never write-only) */
+    if (!size || size > VMEM_HI - VMEM_LO || !(how & (VM_RESERVE | VM_COMMIT))) return BAD;
+    if (!p->vm) {
+        p->vm = (struct vregion *)(uintptr_t)zeroed_page();
+        if (!p->vm) return VM_NOMEM;
+    }
+    if (how & VM_RESERVE) {
+        uint64_t base, end;
+        if (want) {
+            base = want & ~(VM_GRAIN - 1);
+            end = (want + size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+            if (base < VMEM_LO || end > VMEM_HI || end < base || vm_overlap(p, base, grain_up(end))) return VM_NOMEM;
+        } else {
+            uint64_t bytes = (size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+            if (!(base = vm_place(p, grain_up(bytes)))) return VM_NOMEM;
+            end = base + bytes;
+        }
+        if (p->nvm >= (int)VM_MAX) return VM_NOMEM;
+        struct vregion *g = &p->vm[p->nvm++];
+        g->base = base; g->pages = (uint32_t)((end - base) / PAGE_SIZE); g->flags = (uint32_t)flags;
+        if (how & VM_COMMIT) {
+            uint64_t e = vm_commit(p, base, end, prot);
+            if (e) { vm_decommit(p, base, end); *g = p->vm[--p->nvm]; return e; }
+        }
+        return base;
+    }
+    /* Commit only: inside one reservation. */
+    uint64_t lo = want & ~(uint64_t)(PAGE_SIZE - 1), hi = (want + size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    const struct vregion *g = vm_find(p, lo);
+    if (!g || hi < lo || hi > vr_end(g)) return BAD;
+    uint64_t e = vm_commit(p, lo, hi, prot);
+    return e ? e : lo;
+}
+
+/* (address, size, protection) -> the first page's old protection. Every
+   page must be committed, in one reservation. */
+static uint64_t sys_vmem_protect(struct process *p, struct registers *r) {
+    uint64_t lo = r->rdi & ~(uint64_t)(PAGE_SIZE - 1), hi = (r->rdi + r->rsi + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    int prot = (int)r->rdx;
+    if (prot != 0 && prot != 1 && prot != 3) return DENIED;  /* asking for runnable memory */
+    const struct vregion *g = p->vm ? vm_find(p, lo) : NULL;
+    if (!r->rsi || !g || hi < lo || hi > vr_end(g)) return BAD;
+    for (uint64_t va = lo; va < hi; va += PAGE_SIZE) {
+        const uint64_t *pte = pte_of(p->cr3, va);
+        if (!pte || !(*pte & PTE_PRESENT)) return BAD;
+    }
+    int old = vm_prot_of(*pte_of(p->cr3, lo));
+    for (uint64_t va = lo; va < hi; va += PAGE_SIZE) vm_set_prot(pte_of(p->cr3, va), va, prot);
+    return (uint64_t)old;
+}
+
+/* (address, size, 1 decommit | 2 release). Releasing takes the whole
+   reservation (from its start, size 0); decommitting gives back pages
+   but keeps the addresses. */
+static uint64_t sys_vmem_free(struct process *p, struct registers *r) {
+    uint64_t va = r->rdi, size = r->rsi;
+    struct vregion *g = p->vm ? vm_find(p, va) : NULL;
+    if (!g) return BAD;
+    if (r->rdx == 2) {
+        if (va != g->base || size) return BAD;
+        vm_decommit(p, g->base, vr_end(g));
+        *g = p->vm[--p->nvm];
+        return 0;
+    }
+    if (r->rdx != 1) return BAD;
+    uint64_t lo = va & ~(uint64_t)(PAGE_SIZE - 1);
+    uint64_t hi = size ? (va + size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1) : vr_end(g);
+    if (!size && va != g->base) return BAD;
+    if (hi < lo || hi > vr_end(g)) return BAD;
+    vm_decommit(p, lo, hi);
+    return 0;
+}
+
+/* (Ed9 V7) A stack grows as it's used, as on Windows: touching a page of
+   a stack reservation that isn't committed yet commits it, and the
+   program carries on. Its lowest page is never given (the guard), so a
+   runaway program stops with "out of stack". Called for a program's page
+   fault, before it's treated as a crash; never asks (it can't, here). */
+static bool stack_give(struct process *p, uint64_t addr) {
+    const struct vregion *g = p->vm ? vm_find(p, addr) : NULL;
+    if (!g || !(g->flags & VM_STACK)) return false;
+    uint64_t va = addr & ~(uint64_t)(PAGE_SIZE - 1);
+    if (va < g->base + PAGE_SIZE) return false;               /* the guard */
+    const uint64_t *pte = pte_of(p->cr3, va);
+    if (pte && (*pte & PTE_PRESENT)) return false;
+    if (pmm_free_page_count() < 1 + reserve_pages()) return false;
+    if ((p->brk - p->heap_lo) + (p->vm_pages + 1) * PAGE_SIZE > MEM_LIMIT && !(p->granted & PERM_MEMORY)) return false;
+    if (!map_page(p->cr3, va)) return false;
+    p->vm_pages++;
+    vm_set_prot(pte_of(p->cr3, va), va, 3);
+    return true;
+}
+bool process_grow_stack(struct registers *r) {
+    if (r->int_no != 14 || (r->err_code & 1)) return false;   /* only a page that isn't there */
+    uint64_t cr2;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+    struct process *p = current_process();
+    return p && stack_give(p, cr2);
+}
+
+/* (address, struct user_vm_info *): what's at an address, and how far
+   it stays that way. Also the program's whole memory, as the Monitor
+   counts it (for GetProcessMemoryInfo). */
+struct user_vm_info {
+    uint64_t base, alloc_base, size;
+    uint32_t state, prot, alloc_flags, pad;        /* state: 0 free, 1 reserved, 2 committed */
+    uint64_t process_kb;
+};
+static int vm_state_at(const struct process *p, uint64_t va, int *prot) {
+    const uint64_t *pte = pte_of(p->cr3, va);
+    if (pte && (*pte & PTE_PRESENT)) { *prot = vm_prot_of(*pte); return 2; }
+    *prot = 0;
+    return vm_find(p, va) ? 1 : 0;
+}
+static uint64_t sys_vmem_query(struct process *p, struct registers *r) {
+    if (!user_writable(p, r->rsi, sizeof(struct user_vm_info))) return BAD;
+    struct user_vm_info info = { 0 };
+    info.process_kb = process_kb(p);
+    uint64_t va = r->rdi & ~(uint64_t)(PAGE_SIZE - 1);
+    if (r->rdi < USER_BASE || r->rdi >= USER_TOP) {
+        memcpy((void *)(uintptr_t)r->rsi, &info, sizeof info);
+        return BAD;                                 /* (process_kb is still filled in) */
+    }
+    const struct vregion *g = p->vm ? vm_find(p, va) : NULL;
+    int prot, state = vm_state_at(p, va, &prot);
+    uint64_t limit = va + (65536ull << 12);         /* look 256 MB ahead at most */
+    if (g) { limit = vr_end(g); info.alloc_base = g->base; info.alloc_flags = g->flags; }
+    else if (state == 0 && p->vm)                   /* free: up to the next reservation */
+        for (int i = 0; i < p->nvm; i++) if (p->vm[i].base > va && p->vm[i].base < limit) limit = p->vm[i].base;
+    if (limit > USER_TOP) limit = USER_TOP;
+    uint64_t end = va + PAGE_SIZE;
+    while (end < limit) {
+        int pr, st = vm_state_at(p, end, &pr);
+        if (st != state || pr != prot) break;
+        end += PAGE_SIZE;
+    }
+    info.base = va; info.size = end - va;
+    info.state = (uint32_t)state; info.prot = (uint32_t)prot;
+    if (!g && state == 2) info.alloc_base = va;
+    memcpy((void *)(uintptr_t)r->rsi, &info, sizeof info);
+    return 0;
 }
 
 static uint64_t fs_status(enum fs_result r) { return r == FS_OK ? 0 : (uint64_t)-(int64_t)r; }
@@ -1613,6 +1916,10 @@ void syscall_handler(struct registers *r) {
         case SYS_WIN_SEAL: r->rax = sys_win_seal(p, r); return;
         case SYS_WIN_SET_TEB: r->rax = sys_win_set_teb(p, r); return;
         case SYS_WIN_PROTECT: r->rax = sys_win_protect(p, r); return;
+        case SYS_VMEM_ALLOC:   r->rax = sys_vmem_alloc(p, r); return;
+        case SYS_VMEM_PROTECT: r->rax = sys_vmem_protect(p, r); return;
+        case SYS_VMEM_FREE:    r->rax = sys_vmem_free(p, r); return;
+        case SYS_VMEM_QUERY:   r->rax = sys_vmem_query(p, r); return;
         default:         r->rax = BAD; return;
     }
 }
@@ -1648,7 +1955,7 @@ void cmd_programs(const char *args) {
         shown++;
         char line[96];
         size_t n = 0;
-        uint64_t kb = (q->image_hi - q->image_lo + (q->brk - q->heap_lo) + USER_STACK_SIZE) / 1024;
+        uint64_t kb = process_kb(q);
         char num[24]; int k;
         #define PAD(to) do { while (n < (to)) line[n++] = ' '; } while (0)
         #define NUM(v) do { uint64_t _v = (v); k = 0; do { num[k++] = (char)('0' + _v % 10); _v /= 10; } while (_v); while (k) line[n++] = num[--k]; } while (0)
@@ -1743,8 +2050,7 @@ size_t process_snapshot(struct process_info *out, size_t max) {
         o->id = q->thread;
         o->parent = q->parent;
         memcpy(o->name, q->name, NAME_MAX);
-        o->memory_kb = (q->image_hi - q->image_lo + (q->brk - q->heap_lo) + USER_STACK_SIZE) / 1024;
-        if (q->pe) o->memory_kb += (((q->raw_hi - q->raw_lo + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)) + (q->pe_hi - q->pe_lo)) / 1024;
+        o->memory_kb = process_kb(q);
         for (size_t k = 0; k < nth; k++) if (th[k].id == q->thread) { o->cpu_ticks = th[k].cpu_ticks; o->started_tick = th[k].started; }
         o->opened = q->opened; o->wrote = q->wrote; o->listed = q->listed;
         o->launched = q->started; o->refused = q->refused;

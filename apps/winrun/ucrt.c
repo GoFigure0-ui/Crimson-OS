@@ -107,18 +107,20 @@ static WINAPI int c_specific_handler(void *rec, void *frame, void *ctx, void *di
 }
 
 /* ---------- Memory ---------- */
-/* No single block bigger than this (a program has 1 GB in all): a bigger
-   request, often a size that went negative, gets NULL, not a tiny block. */
+/* No single block bigger than this: a bigger request, often a size that
+   went negative, gets NULL, not a tiny block. (Ed9 V7) Blocks come from
+   the process heap (memory.c), the same as HeapAlloc's. */
 #define ALLOC_MAX ((u64)1 << 31)
 #define ENOMEM 12
 #define ERANGE 34
 static WINAPI void *malloc_(size_t n) {
     if (n > ALLOC_MAX) { errno_ = ENOMEM; return 0; }
-    void *p = malloc((long)(n ? n : 1));
+    void *p = win_malloc(n ? n : 1);
     if (!p) errno_ = ENOMEM;
     return p;
 }
-static WINAPI void free_(void *p) { free(p); }
+static WINAPI void free_(void *p) { win_free(p); }
+static WINAPI size_t msize_(void *p) { return p ? win_msize(p) : (size_t)-1; }
 static WINAPI void *calloc_(size_t n, size_t size) {
     if (size && n > ALLOC_MAX / size) { errno_ = ENOMEM; return 0; }
     u64 total = n * size;
@@ -128,14 +130,10 @@ static WINAPI void *calloc_(size_t n, size_t size) {
 }
 static WINAPI void *realloc_(void *old, size_t n) {
     if (!old) return malloc_(n);
-    if (!n) { free(old); return 0; }
+    if (!n) { win_free(old); return 0; }
     if (n > ALLOC_MAX) { errno_ = ENOMEM; return 0; }   /* (the old block stays) */
-    long have = malloc_size(old);
-    if ((long)n <= have) return old;
-    BYTE *p = malloc((long)n);
-    if (!p) return 0;
-    for (long i = 0; i < have; i++) p[i] = ((BYTE *)old)[i];
-    free(old);
+    void *p = win_realloc(old, n);
+    if (!p) errno_ = ENOMEM;
     return p;
 }
 
@@ -322,6 +320,7 @@ static const struct win_export ucrt_list[] = {
     { "crt", "calloc",                          (void *)calloc_ },
     { "crt", "exit",                            (void *)exit_ },
     { "crt", "free",                            (void *)free_ },
+    { "crt", "_msize",                          (void *)msize_ },
     { "crt", "isalnum",                         (void *)isalnum_ },
     { "crt", "isalpha",                         (void *)isalpha_ },
     { "crt", "isdigit",                         (void *)isdigit_ },
