@@ -6,6 +6,9 @@ because good encryption needs years of outside review that home-made code
 can't have. stb_image was added in Edition 8 V8 for JPEG pictures (PNG
 and GIF are decoded by Crimson OS's own code), and QuickJS for JavaScript.
 
+The MIT licence in the top folder covers Crimson OS's own code only.
+Each piece here keeps its own licence, listed below.
+
 ## mbedtls/ — Mbed TLS 3.6.8 (LTS)
 
 - From: https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8
