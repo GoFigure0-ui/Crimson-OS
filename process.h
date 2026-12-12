@@ -71,5 +71,7 @@ bool process_grow_stack(struct registers *r);
 /* (Ed9 V8) The kernel faulted on a program's memory during a system call
    because another of its threads freed it meanwhile: repaired, true. */
 bool process_kernel_fault(struct registers *r);
+/* (Ed9 V9) A Windows program's fault, handed to its own handler: true. */
+bool process_win_exception(struct registers *r);
 
 #endif

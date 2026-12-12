@@ -4,7 +4,8 @@
    What it draws is a check of its own: a RED rectangle (Windows colours
    are blue-green-red inside, so a mix-up would show blue), a GREEN
    circle and a BLUE line. Click to count, type to see the keys, M asks a
-   question, the close box ends it with code 0. */
+   question, the close box ends it with code 0. (Ed9 V9) Shift+C crashes it
+   on purpose (a null write), to show the crash report box. */
 #include <windows.h>
 #include <stdio.h>
 
@@ -29,6 +30,7 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (n >= sizeof typed - 1) { memmove(typed, typed + 1, n); n--; }
         typed[n] = wp >= 32 && wp < 127 ? (char)wp : '.';
         typed[n + 1] = 0;
+        if (wp == 'C') *(volatile int *)0 = 1;           /* (Ed9 V9) crash on purpose */
         if (wp == 'm' || wp == 'M')
             last_answer = MessageBoxA(w, "Do you like Crimson OS?\nThis question comes from a Windows program.",
                                       "A question", MB_YESNOCANCEL | MB_ICONQUESTION);

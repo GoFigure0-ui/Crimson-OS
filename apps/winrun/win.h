@@ -90,6 +90,13 @@ void win_threads_main(void);            /* the main thread's own object (main.c)
 void win_threads_setup(u64 tls_start, u64 tls_end, u64 tls_zero, const u64 *callbacks, int ncallbacks, u64 stack_reserve);
 DWORD win_thread_id(void);
 extern const struct win_module pthread_module;
+/* (Ed9 V9) exc.c: exceptions and crash reports. */
+extern const struct win_module exc_module, ucrt_more_module;
+extern int win_gui;                     /* a Windows GUI program (subsystem 2) */
+void win_exc_setup(u64 pdata_rva, u64 pdata_size);
+void win_exc_start(void);
+const char *win_export_near(u64 addr, const char **dll);   /* the Crimson function an address is in (or just after) */
+int  win_message_box(const char *text, const char *caption, unsigned type);
 int  win_tls_slot_used(int i);
 void win_tls_slot_take(int i);
 void win_tls_slot_give(int i);

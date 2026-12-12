@@ -39,6 +39,7 @@ struct thread {
     uint8_t  fpu[512] __attribute__((aligned(16)));
     uint64_t cr3;                 /* its page tables (0: the kernel's, shared by all kernel threads) */
     uint64_t gs_base;             /* (Ed9 V2) where gs: points for its program (a Windows thread block), or 0 */
+    int      exc_depth;           /* (Ed9 V9) a fault handed to its program's handler, not yet resumed */
 };
 
 #define MSR_GS_BASE 0xC0000101u
@@ -217,6 +218,8 @@ bool thread_waiting_on(int id, const void *obj) {
 }
 
 void thread_protect(void) { threads[current].system = true; }
+int  thread_exc_depth(void)       { return threads[current].exc_depth; }
+void thread_set_exc_depth(int d)  { threads[current].exc_depth = d; }
 
 void thread_kill_console(const void *c) {
     for (int i = 0; i < THREAD_MAX; i++)

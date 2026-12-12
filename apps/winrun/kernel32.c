@@ -47,12 +47,7 @@ static WINAPI HANDLE GetCurrentProcess(void) { return (HANDLE)-1; }
 static WINAPI DWORD GetCurrentProcessId(void) { return PROCESS_ID; }
 static WINAPI BOOL IsDebuggerPresent(void) { return 0; }
 
-static void *unhandled_filter;
-static WINAPI void *SetUnhandledExceptionFilter(void *filter) {
-    void *old = unhandled_filter;               /* (crashes are explained in V9) */
-    unhandled_filter = filter;
-    return old;
-}
+/* (Ed9 V9) SetUnhandledExceptionFilter and exceptions: exc.c. */
 
 /* (Ed9 V8) Locks and threads are in threads.c. */
 
@@ -134,7 +129,6 @@ static const struct win_export k32_list[] = {
     { "kernel32", "QueryPerformanceCounter",   (void *)QueryPerformanceCounter },
     { "kernel32", "QueryPerformanceFrequency", (void *)QueryPerformanceFrequency },
     { "kernel32", "SetLastError",              (void *)SetLastError },
-    { "kernel32", "SetUnhandledExceptionFilter", (void *)SetUnhandledExceptionFilter },
     { "kernel32", "Sleep",                     (void *)Sleep },
     { "kernel32", "TlsAlloc",                  (void *)TlsAlloc },
     { "kernel32", "TlsFree",                   (void *)TlsFree },

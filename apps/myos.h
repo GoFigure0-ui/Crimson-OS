@@ -254,6 +254,8 @@ struct win_seal { unsigned int rva, len, prot; };
 int win_info(struct win_info *out);
 int win_seal(const struct win_seal *parts, long n);
 int win_set_teb(void *teb);                     /* (Ed9 V2) where gs: points (the thread block) */
+int win_set_exc(void *handler);                 /* (Ed9 V9) where the program's faults go (winrun's code) */
+int win_resume(const void *context);            /* (Ed9 V9) carry on from a Windows CONTEXT (returns only if refused) */
 int win_protect(void *addr, long len, int writable);   /* (Ed9 V2) data only, after the seal */
 
 #endif

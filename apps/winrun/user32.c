@@ -611,6 +611,7 @@ static WINAPI int MessageBoxW(HANDLE h, const WORD *text, const WORD *caption, u
     return r;
 }
 static WINAPI int MessageBoxExA(HANDLE h, const char *t, const char *c, unsigned type, WORD lang) { (void)lang; return MessageBoxA(h, t, c, type); }
+int win_message_box(const char *text, const char *caption, unsigned type) { return MessageBoxA(0, text, caption, type); }   /* (Ed9 V9) crash reports */
 static WINAPI int MessageBoxExW(HANDLE h, const WORD *t, const WORD *c, unsigned type, WORD lang) { (void)lang; return MessageBoxW(h, t, c, type); }
 
 /* ---------- Sizes, places and the rest ---------- */

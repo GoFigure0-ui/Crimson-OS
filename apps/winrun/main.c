@@ -22,7 +22,8 @@ BYTE *win_image;
 u64 win_image_size;
 BYTE *win_page_prot;
 BYTE *win_teb, *win_peb;
-int win_teb_ready;                                 /* (Ed9 V8) gs: now points at the running thread's block */
+int win_teb_ready;
+int win_gui;                                       /* (Ed9 V9) subsystem 2: crash reports also in a box */                                 /* (Ed9 V8) gs: now points at the running thread's block */
 
 static const BYTE *raw;           /* the .exe file */
 static u64 raw_size;
@@ -74,10 +75,11 @@ static int dll_is(const char *group, const char *dll) {
     if (same(group, "psapi")) return same_nocase(dll, "psapi.dll") || same_nocase(dll, "psapi");     /* (Ed9 V7) */
     if (same(group, "winpthread")) return same_nocase(dll, "libwinpthread-1.dll");                    /* (Ed9 V8) */
     if (same(group, "crt"))
-        return same_nocase(dll, "ucrtbase.dll") || same_nocase(dll, "msvcrt.dll") || starts_nocase(dll, "api-ms-win-crt-");
+        return same_nocase(dll, "ucrtbase.dll") || same_nocase(dll, "msvcrt.dll") || starts_nocase(dll, "api-ms-win-crt-") ||
+               starts_nocase(dll, "vcruntime140");    /* (Ed9 V9) MSVC programs' half of it */
     return 0;
 }
-static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &mem_module, &thread_module, &pthread_module, &ucrt_module, &crt_io_module, &user32_module, &gdi_module };
+static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &mem_module, &thread_module, &pthread_module, &exc_module, &ucrt_module, &ucrt_more_module, &crt_io_module, &user32_module, &gdi_module };
 
 #define MISSING_MAX 256
 extern const BYTE win_missing_stubs[];
@@ -123,6 +125,21 @@ static void *resolve(const char *dll, const char *name, int ordinal) {
         while (k) { char c[2] = { num[--k], 0 }; add_text(m, &n, 80, c); }
     }
     return (void *)(win_missing_stubs + 16 * nmissing++);
+}
+
+/* (Ed9 V9) For crash reports: the Crimson function with the highest
+   address at or below `addr` (winrun has no symbols, so "or near it"). */
+const char *win_export_near(u64 addr, const char **dll) {
+    const struct win_export *best = 0;
+    for (unsigned m = 0; m < sizeof modules / sizeof *modules; m++)
+        for (int i = 0; i < modules[m]->count; i++) {
+            const struct win_export *e = &modules[m]->list[i];
+            u64 f = (u64)e->fn;
+            if (f <= addr && addr - f < 0x4000 && (!best || f > (u64)best->fn)) best = e;
+        }
+    if (!best) return 0;
+    if (dll) *dll = best->dll;
+    return best->name;
 }
 
 /* ---------- The thread and process blocks (V2) ---------- */
@@ -204,6 +221,7 @@ int main(int argc, char **argv) {
     wi.args[sizeof wi.args - 1] = '\0';
     wi.cdrive[sizeof wi.cdrive - 1] = wi.cwd[sizeof wi.cwd - 1] = '\0';
     win_paths_init(&wi);                           /* (Ed9 V4) C:, the current folder, the environment */
+    win_exc_start();                               /* (Ed9 V9) faults come to winrun from now on */
 
     /* Headers (the kernel checked the fixed parts; check again anyway). */
     if (raw_size < 0x40) return fail("the file is damaged");
@@ -300,6 +318,10 @@ int main(int argc, char **argv) {
        values for this thread, found through gs:[0x58]. The directory holds
        addresses, already moved in step 2. */
     if (!set_up_thread(&wi)) return fail("there isn't enough memory");
+    /* (Ed9 V9) Its functions' unwind information (.pdata, directory 3), for exceptions. */
+    if (ndirs > 3) win_exc_setup(rd32(dirs + 3 * 8), rd32(dirs + 3 * 8 + 4));
+    else win_exc_setup(0, 0);
+    win_gui = rd16(opt + 68) == 2;
     u64 tls_callbacks = 0, img = (u64)image;
     if (ndirs > 9 && rd32(dirs + 9 * 8 + 4)) {
         DWORD at = rd32(dirs + 9 * 8);

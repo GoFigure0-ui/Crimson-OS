@@ -117,7 +117,7 @@ $(JS_APPS:%=apps/build/%): APP_LIBS = $(WEB_SRC) apps/web/js.c apps/build/libjs.
 # that only tells the linker the names; on the CD they have no extension,
 # like every program.
 WINRUN_SRC = apps/winrun/main.c apps/winrun/kernel32.c apps/winrun/ucrt.c apps/winrun/printf.c apps/winrun/missing.s \
-             apps/winrun/path.c apps/winrun/file.c apps/winrun/stdio.c apps/winrun/user32.c apps/winrun/gdi32.c apps/winrun/memory.c apps/winrun/threads.c
+             apps/winrun/path.c apps/winrun/file.c apps/winrun/stdio.c apps/winrun/user32.c apps/winrun/gdi32.c apps/winrun/memory.c apps/winrun/threads.c apps/winrun/exc.c
 apps/build/winrun: $(WINRUN_SRC) apps/winrun/win.h apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
 	mkdir -p $(dir $@)
 	$(CC) $(APP_CFLAGS) -Iapps -Iapps/winrun -nostdlib -static -no-pie -Wl,-T,apps/app.ld -Wl,-z,max-page-size=0x1000 \
@@ -139,20 +139,25 @@ $(WIN_TEST_BINS): apps/build/%: tests/win/%.c apps/build/win/kernel32.dll
 # MinGW-w64 compiler (Homebrew: mingw-w64), with its own C runtime start-up.
 # Without that compiler they are left off the CD (with a note).
 MINGW_CC    := $(shell command -v x86_64-w64-mingw32-gcc 2>/dev/null)
-MINGW_TESTS  = hellowin wintls wcwin linewin filewin boxwin beepwin guiwin msgwin memwin thrwin
+MINGW_TESTS  = hellowin wintls wcwin linewin filewin boxwin beepwin guiwin msgwin memwin thrwin excwin
 MINGW_GUI    = guiwin msgwin                  # (Ed9 V6) built as Windows GUI programs (-mwindows)
+MINGW_CXX_TESTS = throwwin                     # (Ed9 V9) C++, its library built in
 ifneq ($(MINGW_CC),)
-MINGW_TEST_BINS = $(MINGW_TESTS:%=apps/build/%)
+MINGW_TEST_BINS = $(MINGW_TESTS:%=apps/build/%) $(MINGW_CXX_TESTS:%=apps/build/%)
 else
 $(info Note: x86_64-w64-mingw32-gcc not found, so the MinGW test programs ($(MINGW_TESTS)) aren't on the CD.)
 endif
-$(MINGW_TEST_BINS): apps/build/%: tests/win/%.c
+$(filter-out $(MINGW_CXX_TESTS:%=apps/build/%),$(MINGW_TEST_BINS)): apps/build/%: tests/win/%.c
 	mkdir -p $(dir $@)
 	$(MINGW_CC) -O2 -Wall -Wextra $(if $(filter $*,$(MINGW_GUI)),-mwindows) -s -o $@.exe $<
 	@# winrun has the newer C runtime (UCRT), which this compiler uses by default; an older
 	@# MinGW that defaults to msvcrt.dll would build programs needing functions winrun lacks.
 	@$(MINGW_CC:gcc=objdump) -p $@.exe | grep -q 'api-ms-win-crt-' || \
 		{ echo "$@: built for msvcrt.dll, not UCRT; Crimson needs a UCRT MinGW (Homebrew's mingw-w64 is one)."; rm -f $@.exe; exit 1; }
+	mv $@.exe $@
+$(MINGW_CXX_TESTS:%=apps/build/%): apps/build/%: tests/win/%.cpp
+	mkdir -p $(dir $@)
+	$(MINGW_CC:gcc=g++) -O2 -Wall -Wextra -static-libgcc -static-libstdc++ -s -o $@.exe $<
 	mv $@.exe $@
 
 CD_BINS = $(APP_BINS) apps/build/winrun $(WIN_TEST_BINS) $(MINGW_TEST_BINS) $(EXTRA_CD_BINS)   # (EXTRA_CD_BINS: test-only builds)

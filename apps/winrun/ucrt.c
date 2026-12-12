@@ -361,3 +361,54 @@ static const struct win_export ucrt_list[] = {
     { "crt", "toupper",                         (void *)toupper_ },
 };
 const struct win_module ucrt_module = { ucrt_list, sizeof ucrt_list / sizeof *ucrt_list };
+
+/* ---------- (Ed9 V9) More of the C runtime, for C++ programs ---------- */
+static WINAPI size_t strnlen_(const char *s, size_t max) { size_t n = 0; while (n < max && s[n]) n++; return n; }
+static WINAPI size_t wcslen_(const WORD *s) { size_t n = 0; while (s[n]) n++; return n; }
+static WINAPI size_t wcsnlen_(const WORD *s, size_t max) { size_t n = 0; while (n < max && s[n]) n++; return n; }
+/* The "C" locale: a full stop for decimals, nothing else. lconv: ten
+   char *, eight chars, then eight wchar_t * (ucrt's layout). */
+static WINAPI void *localeconv_(void) {
+    static u64 lc[32];
+    static WORD wempty[1], wdot[2] = { '.', 0 };
+    static char dot[] = ".", empty[] = "";
+    if (!lc[0]) {
+        for (int i = 0; i < 10; i++) lc[i] = (u64)empty;
+        lc[0] = (u64)dot;
+        BYTE *c = (BYTE *)&lc[10];
+        for (int i = 0; i < 8; i++) c[i] = 127;      /* CHAR_MAX: "not given" */
+        for (int i = 11; i < 19; i++) lc[i] = (u64)wempty;
+        lc[11] = (u64)wdot;
+    }
+    return lc;
+}
+/* Wide characters in the "C" locale: bytes as they are (Latin-1). */
+static WINAPI size_t mbrtowc_(WORD *wc, const char *s, size_t n, void *state) {
+    (void)state;
+    if (!s) return 0;
+    if (!n) return (size_t)-2;
+    if (wc) *wc = (BYTE)*s;
+    return *s ? 1 : 0;
+}
+static WINAPI size_t wcrtomb_(char *s, WORD wc, void *state) {
+    (void)state;
+    if (!s) return 1;
+    if (wc > 255) { errno_ = 42; return (size_t)-1; }   /* EILSEQ */
+    *s = (char)wc;
+    return 1;
+}
+static WINAPI int rand_s_(unsigned *v) {
+    if (!v) return 22;                               /* EINVAL */
+    if (random_bytes(v, sizeof *v) < 0) *v = random_number() ^ (unsigned)uptime_ms() * 2654435761u;
+    return 0;
+}
+static const struct win_export ucrt_more_list[] = {
+    { "crt", "localeconv",                      (void *)localeconv_ },
+    { "crt", "mbrtowc",                         (void *)mbrtowc_ },
+    { "crt", "rand_s",                          (void *)rand_s_ },
+    { "crt", "strnlen",                         (void *)strnlen_ },
+    { "crt", "wcrtomb",                         (void *)wcrtomb_ },
+    { "crt", "wcslen",                          (void *)wcslen_ },
+    { "crt", "wcsnlen",                         (void *)wcsnlen_ },
+};
+const struct win_module ucrt_more_module = { ucrt_more_list, sizeof ucrt_more_list / sizeof *ucrt_more_list };

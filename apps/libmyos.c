@@ -18,6 +18,7 @@ enum {
     SYS_VMEM_ALLOC, SYS_VMEM_PROTECT, SYS_VMEM_FREE, SYS_VMEM_QUERY,   /* Ed9 V7 */
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_WAIT, SYS_THREAD_SELF,   /* Ed9 V8 */
     SYS_WAIT_ADDR, SYS_WAKE_ADDR,
+    SYS_WIN_SET_EXC, SYS_WIN_RESUME,               /* Ed9 V9 */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -238,6 +239,8 @@ void print_text(const char *s, long len) {          /* (Ed9 V1) any length, no '
 int win_info(struct win_info *out)                 { return (int)syscall3(SYS_WIN_INFO, (long)out, 0, 0); }
 int win_seal(const struct win_seal *parts, long n) { return (int)syscall3(SYS_WIN_SEAL, (long)parts, n, 0); }
 int win_set_teb(void *teb)                         { return (int)syscall3(SYS_WIN_SET_TEB, (long)teb, 0, 0); }
+int win_set_exc(void *handler)                     { return (int)syscall3(SYS_WIN_SET_EXC, (long)handler, 0, 0); }
+int win_resume(const void *context)                { return (int)syscall3(SYS_WIN_RESUME, (long)context, 0, 0); }
 int win_protect(void *addr, long len, int writable) { return (int)syscall3(SYS_WIN_PROTECT, (long)addr, len, writable); }
 void clear_screen(void)        { syscall3(SYS_CLEAR, 0, 0, 0); }
 void set_color(int colour)     { syscall3(SYS_COLOR, colour, 0, 0); }

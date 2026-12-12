@@ -111,6 +111,7 @@ struct process {
     int      tids[16];
     int      ntids;
     struct mutex lock;               /* its memory, for one thread at a time */
+    uint64_t exc_handler;            /* (Ed9 V9) winrun's handler for its faults, or 0 */
 };
 #define PROC_THREADS 16
 
@@ -846,6 +847,7 @@ enum {
     SYS_VMEM_ALLOC, SYS_VMEM_PROTECT, SYS_VMEM_FREE, SYS_VMEM_QUERY,   /* Ed9 V7: reserved memory */
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_WAIT, SYS_THREAD_SELF,   /* Ed9 V8: threads */
     SYS_WAIT_ADDR, SYS_WAKE_ADDR,
+    SYS_WIN_SET_EXC, SYS_WIN_RESUME,                 /* Ed9 V9: Windows programs' exceptions */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -1944,6 +1946,108 @@ static uint64_t sys_wait_addr(struct process *p, struct registers *r) {
     return (!forever && (int32_t)(timer_ticks() - end) >= 0) ? 2 : 0;
 }
 
+/* ---------- Windows programs' exceptions (Ed9 V9) ----------
+   When a Windows program does something the CPU stops (touches memory
+   that isn't there, divides by zero, ...), Windows lets the program
+   handle it: C++ exceptions, __try/__except, or at least a clear report.
+   So for a Windows program with a handler (winrun's), the kernel doesn't
+   end it: it saves the registers on the program's own stack exactly as
+   Windows lays them out (a CONTEXT, followed by what happened) and
+   starts winrun's handler there. Nothing about the kernel is exposed:
+   only the program's own registers. winrun continues it later with
+   SYS_WIN_RESUME, which the kernel checks. A second fault before that
+   (the handler itself crashing), or a stack too full to hold the
+   CONTEXT, ends the program as before. */
+#define CTX_SIZE   0x4D0                  /* Windows' CONTEXT (x64) */
+#define FAULT_SIZE (CTX_SIZE + 0x30)      /* plus: code, vector, error, address, read/write/run */
+static void put64(uint8_t *b, int off, uint64_t v) { memcpy(b + off, &v, 8); }
+static void put32(uint8_t *b, int off, uint32_t v) { memcpy(b + off, &v, 4); }
+static uint64_t get64(const uint8_t *b, int off) { uint64_t v; memcpy(&v, b + off, 8); return v; }
+static uint32_t get32(const uint8_t *b, int off) { uint32_t v; memcpy(&v, b + off, 4); return v; }
+/* CONTEXT offsets: Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8..R15 from 0x78, Rip at 0xF8. */
+#define CTX_REG(i) (0x78 + 8 * (i))
+
+/* Windows' code for what happened (0: not one to hand over). */
+static uint32_t win_exception_code(uint64_t n, uint64_t err) {
+    switch (n) {
+        case 0:  return 0xC0000094;                       /* EXCEPTION_INT_DIVIDE_BY_ZERO */
+        case 1:  return 0x80000004;                       /* EXCEPTION_SINGLE_STEP */
+        case 3:  return 0x80000003;                       /* EXCEPTION_BREAKPOINT */
+        case 4:  return 0xC0000095;                       /* EXCEPTION_INT_OVERFLOW */
+        case 5:  return 0xC000008C;                       /* EXCEPTION_ARRAY_BOUNDS_EXCEEDED */
+        case 6:  return 0xC000001D;                       /* EXCEPTION_ILLEGAL_INSTRUCTION */
+        case 13: return err == ((3 << 3) | 2) ? 0x80000003 : 0xC0000005;   /* int3 from ring 3 arrives as #GP */
+        case 14: return 0xC0000005;                       /* EXCEPTION_ACCESS_VIOLATION */
+        case 16: return 0xC0000090;                       /* EXCEPTION_FLT_INVALID_OPERATION */
+        case 17: return 0x80000002;                       /* EXCEPTION_DATATYPE_MISALIGNMENT */
+        case 19: return 0xC00002B5;                       /* STATUS_FLOAT_MULTIPLE_TRAPS */
+    }
+    return 0;
+}
+
+bool process_win_exception(struct registers *r) {
+    struct process *p = current_process();
+    if (!p || !p->pe || !p->exc_handler || thread_exc_depth()) return false;
+    uint32_t code = win_exception_code(r->int_no, r->err_code);
+    if (!code) return false;
+    uint64_t cr2 = 0;
+    if (r->int_no == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+    uint64_t frame = ((r->rsp - 128 - FAULT_SIZE) & ~(uint64_t)15);   /* (past a red zone: winrun's own code may have one) */
+    if (r->rsp < USER_BASE + 4096 || !user_writable(p, frame - 8, FAULT_SIZE + 8)) return false;
+    static uint8_t ctx[FAULT_SIZE] __attribute__((aligned(16)));    /* (one CPU, interrupts off: one at a time) */
+    memset(ctx, 0, sizeof ctx);
+    put32(ctx, 0x30, 0x10000B);                        /* CONTEXT_FULL */
+    __asm__ volatile ("fxsaveq %0" : "=m"(*(uint8_t (*)[512])(ctx + 0x100)));   /* its SSE/x87 registers (live: the kernel doesn't use them) */
+    put32(ctx, 0x34, get32(ctx, 0x100 + 24));          /* MxCsr */
+    ctx[0x38] = 0x33; ctx[0x3A] = ctx[0x3C] = ctx[0x42] = 0x2B; ctx[0x3E] = 0x53; ctx[0x40] = 0x2B;   /* as Windows has them */
+    put32(ctx, 0x44, (uint32_t)r->rflags);
+    const uint64_t g[16] = { r->rax, r->rcx, r->rdx, r->rbx, r->rsp, r->rbp, r->rsi, r->rdi,
+                             r->r8, r->r9, r->r10, r->r11, r->r12, r->r13, r->r14, r->r15 };
+    for (int i = 0; i < 16; i++) put64(ctx, CTX_REG(i), g[i]);
+    put64(ctx, 0xF8, r->rip);
+    put32(ctx, CTX_SIZE, code);
+    put32(ctx, CTX_SIZE + 4, (uint32_t)r->int_no);
+    put64(ctx, CTX_SIZE + 8, r->err_code);
+    put64(ctx, CTX_SIZE + 16, cr2);
+    put64(ctx, CTX_SIZE + 24, (r->err_code & 0x10) ? 8 : (r->err_code & 2) ? 1 : 0);   /* read 0, write 1, run 8 */
+    user_access_open();
+    memcpy((void *)(uintptr_t)frame, ctx, FAULT_SIZE);
+    *(uint64_t *)(uintptr_t)(frame - 8) = 0;           /* (no return address: the handler never returns) */
+    user_access_close();
+    thread_set_exc_depth(1);
+    r->rip = p->exc_handler;
+    r->rsp = frame - 8;
+    r->rdi = frame;
+    r->rflags = (r->rflags & ~(uint64_t)0x500) | 0x200;   /* no single-step, direction forwards, interrupts on */
+    return true;
+}
+
+/* (CONTEXT *): carries on from that state: any registers, but only in
+   the program's own memory and with the program's own privileges. */
+static bool sys_win_resume(struct process *p, struct registers *r) {
+    if (!p->pe || !user_range(p, r->rdi, CTX_SIZE)) return false;
+    static uint8_t ctx[CTX_SIZE] __attribute__((aligned(16)));
+    uint64_t f = irq_save();                           /* (the buffer is shared) */
+    memcpy(ctx, (const void *)(uintptr_t)r->rdi, CTX_SIZE);
+    uint64_t rip = get64(ctx, 0xF8), rsp = get64(ctx, CTX_REG(4));
+    if (rip < USER_BASE || rip >= USER_TOP || rsp < USER_BASE || rsp >= USER_TOP) { irq_restore(f); return false; }
+    /* MXCSR bits the CPU doesn't have would make fxrstor fault in the kernel. */
+    uint32_t mask = get32(ctx, 0x100 + 28);
+    if (!mask) mask = 0xFFBF;
+    put32(ctx, 0x100 + 24, get32(ctx, 0x34) & mask);
+    __asm__ volatile ("fxrstorq %0" :: "m"(*(const uint8_t (*)[512])(ctx + 0x100)));
+    r->rax = get64(ctx, CTX_REG(0)); r->rcx = get64(ctx, CTX_REG(1)); r->rdx = get64(ctx, CTX_REG(2));
+    r->rbx = get64(ctx, CTX_REG(3)); r->rsp = rsp;                    r->rbp = get64(ctx, CTX_REG(5));
+    r->rsi = get64(ctx, CTX_REG(6)); r->rdi = get64(ctx, CTX_REG(7));
+    r->r8  = get64(ctx, CTX_REG(8)); r->r9  = get64(ctx, CTX_REG(9)); r->r10 = get64(ctx, CTX_REG(10)); r->r11 = get64(ctx, CTX_REG(11));
+    r->r12 = get64(ctx, CTX_REG(12)); r->r13 = get64(ctx, CTX_REG(13)); r->r14 = get64(ctx, CTX_REG(14)); r->r15 = get64(ctx, CTX_REG(15));
+    r->rip = rip;
+    r->rflags = (get32(ctx, 0x44) & 0xCD5) | 0x202;    /* arithmetic flags and direction only; interrupts on */
+    irq_restore(f);
+    thread_set_exc_depth(0);
+    return true;
+}
+
 /* (Ed9 V8) The kernel touched a program's memory (for a system call) and
    it wasn't there, or was read-only: another of the program's threads
    freed it or changed it after the system call checked it. That's the
@@ -2103,6 +2207,10 @@ void syscall_handler(struct registers *r) {
         case SYS_THREAD_WAIT:   r->rax = sys_thread_wait(p, r); return;
         case SYS_THREAD_SELF:   r->rax = (uint64_t)thread_id(); return;
         case SYS_WAIT_ADDR:     r->rax = sys_wait_addr(p, r); return;
+        case SYS_WIN_SET_EXC:
+            if (!p->pe || r->rdi < p->code_lo || r->rdi >= p->code_hi) { r->rax = BAD; return; }
+            p->exc_handler = r->rdi; r->rax = 0; return;
+        case SYS_WIN_RESUME: if (!sys_win_resume(p, r)) r->rax = BAD; return;
         case SYS_WAKE_ADDR:
             thread_wake((const void *)(uintptr_t)(r->rdi | (uint64_t)(p - procs + 1) << 48));
             r->rax = 0; return;

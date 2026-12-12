@@ -804,3 +804,63 @@ A program can now run several threads at once: Crimson's own programs and Window
 - **One processor:** threads take turns, so a program doesn't run faster with more of them.
 - **Stopping or pausing another thread:** `TerminateThread` and `SuspendThread` are refused.
 - **Asynchronous I/O and thread pools:** `QueueUserAPC`, I/O completion ports and the thread-pool functions aren't there yet.
+
+## Crashes explained, and exceptions (Edition 9 V9)
+
+When a Windows program does something the CPU stops (touches memory that isn't there, divides by zero, ...), Windows lets the program handle it: that's how C++ exceptions and `__try`/`__except` work. Crimson now does the same.
+
+**In the kernel** (`process.c`):
+- **The program gets the first chance.** For a Windows program, a fault no longer simply ends it. The kernel saves the program's registers on its own stack, laid out exactly as Windows' `CONTEXT`, together with what happened (the Windows code, the address, and whether it was a read, a write or a run). Then it starts winrun's handler there.
+- **Only the program's own registers are saved.** Nothing of the kernel's is exposed.
+- **Continuing is checked.** winrun carries on with `SYS_WIN_RESUME`. The kernel checks the state first: only the program's own addresses, the program's own privileges, and floating-point settings the CPU accepts.
+- **Some crashes still just end the program:**
+  - a fault while the handler is still running (a handler that itself crashes);
+  - a stack too full to hold the saved state;
+  - running out of stack.
+- **Crimson's own programs are unchanged:** they get the same messages as before.
+
+**In winrun** (`apps/winrun/exc.c`):
+- **Finding a handler, in Windows' order:**
+  1. vectored handlers (`AddVectoredExceptionHandler`);
+  2. the program's own functions, innermost first. Each function's unwind information (its `.pdata`/`.xdata`, which every x64 compiler writes) says how to undo it and whether it has a handler.
+  3. the unhandled-exception filter (`SetUnhandledExceptionFilter`).
+- **Unwinding:** `RaiseException`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlUnwindEx`, `RtlUnwind` and `RtlRestoreContext`. Together these make MinGW's C++ exceptions work, with destructors running on the way out.
+- **`__C_specific_handler`**, which programs made by MSVC and clang use for `__try`/`__except`/`__finally`.
+- **Crossing winrun's own frames.** A handler that unwinds starts inside winrun's dispatcher, whose frames have no unwind information; on Windows, the dispatcher's frames do. So winrun leaves a "bridge" in the thread block whenever it runs a handler, saying where a walk should go on from.
+- **Crash reports.** If nothing handles it, the report says what happened and where, for example:
+  - "it tried to write to a null pointer (0x0), at hello+0x14CC. Called from +0x2EB2, +0x10DA";
+  - "it divided by zero";
+  - "it tried to run its data as code";
+  - "a C++ exception nobody caught".
+  
+  A fault inside one of Crimson's own Windows functions names the nearest one. Programs with windows also get the report in a box. The program ends with the exception's code, as on Windows.
+- **Also new:**
+  - `FormatMessageA/W` (Windows' text for common error codes);
+  - more of the C runtime that C++ programs need: `_lock_file`, `localeconv`, `mbrtowc`, `wcrtomb`, `rand_s`, `strnlen` and `wcslen`;
+  - `vcruntime140.dll` is now understood as part of the C runtime, for MSVC programs.
+
+**Try it:**
+- **`excwin`** runs 18 checks:
+  - null writes, bad reads, divide by zero, int3 and running data, each caught at the right instruction and carried on from;
+  - `RaiseException`;
+  - 100 faults in a row;
+  - the unhandled-exception filter;
+  - `__try`/`__except`, written in assembly as MSVC would emit it;
+  - walking the stack by hand.
+  
+  `excwin null`, `read`, `div`, `int3`, `nx`, `raise`, `twice` and `deep` each show a crash report.
+- **`throwwin`** (C++, built with g++) runs 11 checks:
+  - a throw through 3 functions, with destructors run;
+  - catching by type, `catch (...)`, and rethrowing;
+  - 1,000 throws in a row;
+  - the C++ library's own exceptions (`vector::at`);
+  - a second thread throwing its own.
+  
+  `throwwin uncaught` shows C++'s "terminate called after throwing…".
+- **In `guiwin`,** Shift+C crashes it on purpose, to show the report box.
+
+**Not yet:**
+- **Exceptions passing through winrun's code:** a C++ exception thrown inside a window procedure that Crimson's `DispatchMessage` called stops at winrun's frames.
+- **Faults in a function's epilogue:** these are unwound as if they were in its body.
+- **Debuggers:** there's no debugger, so a breakpoint is just reported.
+- **A saved compatibility log** (the plan's idea) isn't there yet.

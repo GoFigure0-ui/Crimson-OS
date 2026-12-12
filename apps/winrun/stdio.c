@@ -155,6 +155,8 @@ struct crt_file {
     BYTE *buf; int pos, len;         /* reading: [pos, len) still to give */
     int pending;                     /* writing: buf[0, pending) not yet written */
     int used;
+    struct lock lock;                /* (Ed9 V8/V9) _lock_file: one thread at a time */
+    DWORD owner; int depth;
 };
 #define MAX_FILES 64
 static struct crt_file files[MAX_FILES];
@@ -583,7 +585,26 @@ static WINAPI int dupenv_s_(char **out, size_t *len, const char *name) {
     return 0;
 }
 
+/* (Ed9 V9) _lock_file / _unlock_file: C++'s streams keep a FILE to one
+   thread at a time with these (the same thread may lock it again). */
+static WINAPI void lock_file_(void *p) {
+    struct crt_file *f = file_of(p);
+    if (!f) return;
+    DWORD me = win_thread_id();
+    if (f->owner == me) { f->depth++; return; }
+    lock_take(&f->lock);
+    f->owner = me; f->depth = 1;
+}
+static WINAPI void unlock_file_(void *p) {
+    struct crt_file *f = file_of(p);
+    if (!f || f->owner != win_thread_id() || --f->depth) return;
+    f->owner = 0;
+    lock_give(&f->lock);
+}
+
 static const struct win_export list[] = {
+    { "crt", "_lock_file",              (void *)lock_file_ },
+    { "crt", "_unlock_file",            (void *)unlock_file_ },
     { "crt", "__acrt_iob_func",         (void *)acrt_iob_func },
     { "crt", "__stdio_common_vfprintf", (void *)stdio_common_vfprintf },
     { "crt", "_access",                 (void *)access_ },

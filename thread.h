@@ -52,6 +52,9 @@ void thread_wake(const void *obj);
 bool thread_kill(int id);
 /* (Ed7 V9) The running thread becomes part of Crimson OS: nothing can stop it. */
 void thread_protect(void);
+/* (Ed9 V9) A Windows program's thread is in its own exception handler. */
+int  thread_exc_depth(void);
+void thread_set_exc_depth(int d);
 
 /* Each thread has a console it prints to and reads keys from (its window,
    in the desktop), and a current folder. New threads start with their
