@@ -1,0 +1,45 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Selectors</title>
+<link rel="stylesheet" href="test.css">
+<style>
+:is(#s1, #nothing) { background: #080; }
+:where(.s2) { background: #080; }
+#s3:not(.red) { background: #080; }
+#s4:not(.a, .b) { background: #080; }
+#s5:has(> span.inner) { background: #080; }
+#s6 li:nth-child(2) { background: #080; }
+#s7 li:nth-child(odd of .k) { background: #080; }
+#s8 li:last-of-type { background: #080; }
+#s9 li:only-child { background: #080; }
+[data-kind^="pre"][data-kind$="fix"] { background: #080; }
+[lang|="en"] { background: #080; }
+#s12 [title~="two"] { background: #080; }
+#s13 [data-x*="mid" i] { background: #080; }
+#s14 + .t { background: #080; }
+#s15 ~ #s15b { background: #080; }
+#s16:empty { background: #080; }
+#s17 input:checked + label { background: #080; }
+#s18 :is(p, div) > b { background: #080; }
+</style></head>
+<body>
+<h1>Selectors</h1>
+<p class="how">Every box should be green.</p>
+<div class="t" id="s1">1. :is(#s1, #nothing)</div>
+<div class="t s2">2. :where(.s2)</div>
+<div class="t" id="s3">3. :not(.red)</div>
+<div class="t" id="s4">4. :not(.a, .b) with a list</div>
+<div class="t" id="s5">5. :has(&gt; span.inner) <span class="inner">(inner)</span></div>
+<ul id="s6" style="margin:0;padding:0;list-style:none"><li class="t pass">6a. (only the next one is tested)</li><li class="t">6b. :nth-child(2)</li></ul>
+<ul id="s7" style="margin:0;padding:0;list-style:none"><li class="t pass">7a. (not tested)</li><li class="t k">7b. :nth-child(odd of .k)</li></ul>
+<ul id="s8" style="margin:0;padding:0;list-style:none"><li class="t pass">8a. (not tested)</li><li class="t">8b. :last-of-type</li></ul>
+<ul id="s9" style="margin:0;padding:0;list-style:none"><li class="t">9. :only-child</li></ul>
+<div class="t" data-kind="prefix">10. [attr^=pre][attr$=fix]</div>
+<div class="t" lang="en-GB">11. [lang|=en]</div>
+<div id="s12"><div class="t" title="one two three">12. [title~=two]</div></div>
+<div id="s13"><div class="t" data-x="aMIDb">13. [data-x*=mid i] (case ignored)</div></div>
+<div class="t pass" id="s14">14a. (not tested)</div><div class="t">14b. a + b</div>
+<div class="t pass" id="s15">15a. (not tested)</div><div class="t pass">(gap)</div><div class="t" id="s15b">15b. a ~ b</div>
+<div class="t" id="s16"></div><div class="t pass" style="margin-top:-4px">16. (the box just above should be green: :empty)</div>
+<div id="s17"><input type="checkbox" checked><label class="t">17. :checked + label</label></div>
+<div id="s18"><p style="margin:0"><b class="t">18. :is(p, div) &gt; b</b></p></div>
+</body></html>

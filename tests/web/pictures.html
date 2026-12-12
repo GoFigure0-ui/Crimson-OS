@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Pictures</title>
+<link rel="stylesheet" href="test.css">
+<style>
+.frame { display: inline-block; width: 120px; height: 120px; background: #d00; margin: 4px; vertical-align: top; }
+.frame img { width: 120px; height: 120px; display: block; }
+#bg { width: 120px; height: 120px; background: #d00 url(green.png) center / cover no-repeat; display: inline-block; margin: 4px; }
+</style></head>
+<body>
+<h1>Pictures</h1>
+<p class="how">Every square should be green (red = the picture didn't show). Numbers are underneath.</p>
+<div class="frame"><img src="green.png" alt="1"></div>
+<div class="frame"><img srcset="green.png 1x, nothing.png 2x" alt="2"></div>
+<div class="frame"><img src="nothing.png" srcset="green.png 120w" sizes="120px" alt="3"></div>
+<div class="frame"><picture><source srcset="green.webp" type="image/webp"><img src="green.png" alt="4"></picture></div>
+<div class="frame"><img src="green.webp" alt="5"></div>
+<div class="frame"><img src="green.svg" alt="6"></div>
+<div class="frame"><img loading="lazy" src="green.png" alt="7"></div>
+<div id="bg"></div>
+<p>1 png &middot; 2 srcset 1x &middot; 3 srcset 120w &middot; 4 picture/source &middot; 5 WebP &middot; 6 SVG &middot; 7 lazy &middot; 8 background-size: cover</p>
+</body></html>

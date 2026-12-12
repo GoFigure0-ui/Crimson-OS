@@ -344,6 +344,14 @@ static __attribute__((noreturn)) void crash(EXCEPTION_RECORD *rec, CONTEXT *ctx,
     }
     m[n] = 0;
     print("\n["); print(m); print(". Crimson OS is fine.]\n");
+    {                                                 /* (Ed10 V1) the crash log keeps it too (one line) */
+        char one[256];
+        int k = 0, from = 0;
+        while (m[from] && m[from] != ':') from++;
+        for (int i = from ? from + 2 : 0; m[i] && k < 250; i++) one[k++] = m[i] == '\n' ? ' ' : m[i];
+        one[k] = 0;
+        crash_note(one);
+    }
     if (win_gui) {                                    /* (and in a box, in short lines: it doesn't wrap) */
         char b[600]; int k = 0;
         add(b, &k, win_program); add(b, &k, " crashed.\n");

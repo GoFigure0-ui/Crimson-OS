@@ -74,6 +74,20 @@ int  css_rule_count(const struct css_sheet *s);
 int css_matches(struct dom_node *n, const char *sel);
 int css_query(struct dom_node *root, const char *sel, struct dom_node **out, int max);
 
+/* (Ed10 V1) What the page's styles asked for that wasn't understood (for
+   the Browser's page report): selectors dropped, at-rules skipped and
+   properties not known, each with how often; and how many elements
+   there are and how many the styles hid. */
+#define CSS_REPORT_ITEMS 64
+struct css_report {
+    int selectors, dropped, elements, hidden;
+    int hid_why[5];                       /* what hid them: CSS_HID_... (only the outermost of each hidden part) */
+    struct { char what[40]; int n; } item[CSS_REPORT_ITEMS];
+    int nitems, others;                   /* others: different things past the list's end */
+};
+enum { CSS_HID_DISPLAY, CSS_HID_ATTR, CSS_HID_DIALOG, CSS_HID_FOLDED, CSS_HID_TINY };
+const struct css_report *css_report_of(const struct css_sheet *s);
+
 /* (for the layout) Parses "12px", "50%"... */
 int css_parse_color(const char *v, unsigned *out);
 

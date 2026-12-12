@@ -1,0 +1,55 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Scripts</title>
+<link rel="stylesheet" href="test.css">
+<script>
+function pass(id) { var e = document.getElementById(id); if (e) e.className += " pass"; }
+function tryit(id, f) { try { if (f()) pass(id); } catch (e) { console.log(id + ": " + e); } }
+</script>
+</head>
+<body>
+<h1>Scripts</h1>
+<p class="how">Every box should turn green.</p>
+<div class="t" id="j1">1. a plain script runs</div>
+<div class="t" id="j2">2. a module script runs (type="module")</div>
+<div class="t" id="j3">3. import from another module</div>
+<div class="t" id="j4">4. requestAnimationFrame</div>
+<div class="t" id="j5">5. queueMicrotask</div>
+<div class="t" id="j6">6. MutationObserver</div>
+<div class="t" id="j7">7. IntersectionObserver</div>
+<div class="t" id="j8">8. &lt;template&gt; content cloned</div>
+<div class="t" id="j9" data-ok="yes">9. dataset</div>
+<div class="t" id="j10">10. CustomEvent</div>
+<div class="t" id="j11">11. URL and URLSearchParams</div>
+<div class="t" id="j12">12. TextEncoder / TextDecoder</div>
+<div class="t" id="j13">13. Promise.allSettled, async/await</div>
+<div class="t" id="j14">14. a 3-second busy script doesn't freeze the page (it ends green)</div>
+<template id="tpl"><span class="from-template">x</span></template>
+<script>
+pass("j1");
+tryit("j4", function () { requestAnimationFrame(function () { pass("j4"); }); return false; });
+tryit("j5", function () { queueMicrotask(function () { pass("j5"); }); return false; });
+tryit("j6", function () {
+  var m = new MutationObserver(function () { pass("j6"); m.disconnect(); });
+  m.observe(document.body, { childList: true });
+  document.body.appendChild(document.createElement("i"));
+  return false;
+});
+tryit("j7", function () {
+  var o = new IntersectionObserver(function (es) { if (es.length) pass("j7"); });
+  o.observe(document.getElementById("j7"));
+  return false;
+});
+tryit("j8", function () { var c = document.getElementById("tpl").content.cloneNode(true); return c.querySelector(".from-template") != null; });
+tryit("j9", function () { return document.getElementById("j9").dataset.ok === "yes"; });
+tryit("j10", function () { var ok = false; document.addEventListener("hi", function (e) { ok = e.detail === 7; }); document.dispatchEvent(new CustomEvent("hi", { detail: 7 })); return ok; });
+tryit("j11", function () { var u = new URL("https://a.example/x?y=1&z=2"); return u.host === "a.example" && new URLSearchParams(u.search).get("z") === "2"; });
+tryit("j12", function () { return new TextDecoder().decode(new TextEncoder().encode("hé")) === "hé"; });
+tryit("j13", function () { (async function () { var r = await Promise.allSettled([Promise.resolve(1), Promise.reject(2)]); if (r[1].status === "rejected") pass("j13"); })(); return false; });
+setTimeout(function () { var t = Date.now(); while (Date.now() - t < 3000) {} pass("j14"); }, 100);
+</script>
+<script type="module">
+import { ok } from "./mod.js";
+document.getElementById("j2").className += " pass";
+if (ok() === 42) document.getElementById("j3").className += " pass";
+</script>
+</body></html>

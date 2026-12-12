@@ -162,6 +162,9 @@ int  window_close(int n);                            /* an extra one (not 0) */
 #define MOD_CTRL_KEY  2
 #define MOD_ALT_KEY   4
 int  key_mods(void);
+/* (Ed10 V1) A program's report of its own crash, for the crash log
+   (`crashes`): once per run, under its own name. */
+int  crash_note(const char *what);
 
 /* Starting other programs (Edition 7 V4): launch() starts a program from
    the CD, with arguments; open_terminal() opens a terminal window and

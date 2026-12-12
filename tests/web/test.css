@@ -1,0 +1,9 @@
+/* test.css — (Ed10 V1) shared by the Browser's feature test pages: each
+   test is a box, red unless the engine gets it right. */
+body { font-family: sans-serif; background: #fff; color: #000; margin: 16px; }
+h1 { font-size: 1.4em; margin: 0 0 4px; }
+p.how { color: #555; margin: 0 0 12px; }
+.t { display: block; background: #d00; color: #fff; padding: 4px 8px; margin: 4px 0; width: 520px; }
+.t b { color: #fff; }
+.pass { background: #080 !important; }
+a { color: #06c; }

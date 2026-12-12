@@ -1,0 +1,27 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Positioning</title>
+<link rel="stylesheet" href="test.css">
+<style>
+.box { position: relative; width: 300px; height: 60px; background: #d00; margin: 6px 0; color: #fff; }
+.cover { position: absolute; background: #080; }
+#p1 .cover { top: 0; left: 0; width: 300px; height: 60px; }
+#p2 .cover { right: 0; bottom: 0; width: 300px; height: 60px; }
+#p3 .a { position: absolute; inset: 0; background: #d00; z-index: 1; }
+#p3 .b { position: absolute; inset: 0; background: #080; z-index: 2; }
+#p4 { overflow: hidden; }
+#p4 .cover { top: 0; left: 0; width: 600px; height: 200px; }
+#p5 .cover { top: 50%; left: 50%; width: 300px; height: 60px; transform: translate(-50%, -50%); }
+.sticky { position: sticky; top: 0; background: #080; color: #fff; padding: 4px; width: 300px; }
+</style></head>
+<body>
+<h1>Positioning</h1>
+<p class="how">No red should show in any box; the green bar in 6 stays at the top as you scroll.</p>
+1. absolute, top/left<div class="box" id="p1"><div class="cover"></div></div>
+2. absolute, right/bottom<div class="box" id="p2"><div class="cover"></div></div>
+3. z-index: green over red<div class="box" id="p3"><div class="a"></div><div class="b"></div></div>
+4. overflow: hidden clips a bigger child<div class="box" id="p4"><div class="cover"></div></div>
+5. centred with translate(-50%, -50%)<div class="box" id="p5"><div class="cover"></div></div>
+6. sticky
+<div class="sticky">6. I stay at the top while this page scrolls</div>
+<div style="height:1400px;background:linear-gradient(#eee,#ccc)">(scroll down)</div>
+</body></html>

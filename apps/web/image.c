@@ -451,6 +451,7 @@ struct web_image *image_decode(const unsigned char *d, long len, char *why, int 
     if (len >= 6 && (!memcmp(d, "GIF87a", 6) || !memcmp(d, "GIF89a", 6))) return gif_decode(d, len, why, wm);
     if (len >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return jpeg_decode(d, len, why, wm);
     if (len >= 12 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) { say(why, wm, "a WebP picture (Crimson OS can't show those yet)"); return 0; }
+    if (len >= 12 && !memcmp(d + 4, "ftypavif", 8)) { say(why, wm, "an AVIF picture (Crimson OS can't show those yet)"); return 0; }   /* (Ed10 V1) */
     if (len >= 5 && (!memcmp(d, "<svg", 4) || !memcmp(d, "<?xml", 5))) { say(why, wm, "an SVG drawing (Crimson OS can't show those yet)"); return 0; }
     say(why, wm, "not a picture Crimson OS knows");
     return 0;

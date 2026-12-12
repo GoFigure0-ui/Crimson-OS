@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Grid</title>
+<link rel="stylesheet" href="test.css">
+<style>
+.g { display: grid; width: 300px; background: #d00; margin: 6px 0; }
+.g > div { background: #080; height: 30px; }
+#g1 { grid-template-columns: 1fr 2fr; }
+#g2 { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); }
+#g3 { grid-template-columns: 1fr 1fr; } #g3 > div:first-child { grid-column: 1 / -1; }
+#g4 { grid-template-areas: "a b" "c c"; grid-template-columns: 1fr 1fr; }
+#g4 > .a { grid-area: a; } #g4 > .b { grid-area: b; } #g4 > .c { grid-area: c; }
+#g5 { grid-template-columns: 100px 1fr; grid-template-rows: 30px 30px; }
+#g5 > div:first-child { grid-row: span 2; height: auto; }
+#g6 { grid-template-columns: repeat(3, 1fr); } #g6 > div:nth-child(2) { grid-column: 2 / span 2; }
+</style></head>
+<body>
+<h1>Grid</h1>
+<p class="how">No red should show in any grid.</p>
+1. 1fr 2fr<div class="g" id="g1"><div></div><div></div></div>
+2. repeat(auto-fill, minmax(100px, 1fr))<div class="g" id="g2"><div></div><div></div><div></div></div>
+3. grid-column: 1 / -1<div class="g" id="g3"><div></div><div></div><div></div></div>
+4. template areas<div class="g" id="g4"><div class="a"></div><div class="b"></div><div class="c"></div></div>
+5. grid-row: span 2<div class="g" id="g5"><div></div><div></div><div></div></div>
+6. grid-column: 2 / span 2<div class="g" id="g6"><div></div><div></div></div>
+</body></html>

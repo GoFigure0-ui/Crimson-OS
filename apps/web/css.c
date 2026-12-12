@@ -30,7 +30,7 @@ struct compound {
     char comb;                                             /* how it relates to the part on its left: ' ' '>' '+' '~' */
     unsigned char first_child, last_child, root, link;
 };
-struct decl { const char *prop, *value; unsigned char important; };
+struct decl { const char *prop, *value; unsigned char important, noted; };
 struct rule { struct compound *parts; short nparts; int spec, order; struct decl *decls; short ndecls; };
 
 #define BUCKETS 2048
@@ -40,7 +40,30 @@ struct css_sheet {
     struct rule *rules; int nrules, rules_room;
     struct bucket ids[BUCKETS], classes[BUCKETS], tags[BUCKETS], any;
     int order;
+    struct css_report rep;                                /* (Ed10 V1) */
 };
+
+/* (Ed10 V1) Notes something not understood ("kind" then a name). */
+static void note(struct css_sheet *s, const char *kind, const char *nm, long l) {
+    if (!s) return;
+    char what[40];
+    int k = 0;
+    for (const char *p = kind; *p && k < 39; p++) what[k++] = *p;
+    for (long i = 0; i < l && k < 39; i++) what[k++] = nm[i];
+    if (k && k < 39 && what[k - 1] == '(') what[k++] = ')';     /* ":not(" reads ":not()" */
+    what[k] = 0;
+    struct css_report *r = &s->rep;
+    for (int i = 0; i < r->nitems; i++) if (!strcmp(r->item[i].what, what)) { r->item[i].n++; return; }
+    if (r->nitems == CSS_REPORT_ITEMS) { r->others++; return; }
+    memcpy(r->item[r->nitems].what, what, (size_t)k + 1);
+    r->item[r->nitems++].n = 1;
+}
+const struct css_report *css_report_of(const struct css_sheet *s) { return s ? &s->rep : 0; }
+/* Why the selector just read was dropped (parse_selector says, parse_sheet notes it). */
+static const char *drop_kind;
+static const char *drop_name;
+static long drop_len;
+#define DROP(kind, nm, l) do { drop_kind = (kind); drop_name = (nm); drop_len = (l); return 0; } while (0)
 
 static void *arena(struct css_sheet *s, long n) {
     n = (n + 7) & ~7L;
@@ -110,7 +133,7 @@ static int parse_selector(struct css_sheet *s, const char *a, const char *end, s
     char comb = 0;
     while (a < end && sp(*a)) a++;
     while (a < end) {
-        if (n == 16) return 0;
+        if (n == 16) DROP("selector: too long", "", 0);
         struct compound *c = &parts[n];
         memset(c, 0, sizeof *c);
         c->comb = comb;
@@ -121,10 +144,10 @@ static int parse_selector(struct css_sheet *s, const char *a, const char *end, s
             any = 1;
             if (*a == '*') { a++; continue; }
             if (*a == '#') { a++; c->id = read_ident(s, &a, end); ids++; continue; }
-            if (*a == '.') { a++; if (c->ncls == 8) return 0; cls[c->ncls++] = read_ident(s, &a, end); classes++; continue; }
+            if (*a == '.') { a++; if (c->ncls == 8) DROP("selector: too many classes", "", 0); cls[c->ncls++] = read_ident(s, &a, end); classes++; continue; }
             if (*a == '[') {
                 a++;
-                if (c->nattrs == 4) return 0;
+                if (c->nattrs == 4) DROP("selector: too many [attributes]", "", 0);
                 struct attrsel *t = &at[c->nattrs++];
                 while (a < end && sp(*a)) a++;
                 t->name = read_ident(s, &a, end);
@@ -133,7 +156,7 @@ static int parse_selector(struct css_sheet *s, const char *a, const char *end, s
                 if (a < end && *a != ']') {
                     if (*a == '=') t->op = '=';
                     else if (a + 1 < end && a[1] == '=') { t->op = *a; a++; }
-                    else return 0;
+                    else DROP("selector: attribute test ", a, 1);
                     a++;
                     while (a < end && sp(*a)) a++;
                     if (a < end && (*a == '"' || *a == '\'')) {
@@ -151,23 +174,23 @@ static int parse_selector(struct css_sheet *s, const char *a, const char *end, s
             }
             if (*a == ':') {
                 a++;
-                if (a < end && *a == ':') return 0;                 /* ::before and friends make no boxes here */
+                if (a < end && *a == ':') { const char *pe = a + 1; while (pe < end && ident_char(*pe)) pe++; DROP("::", a + 1, pe - a - 1); }   /* ::before and friends make no boxes here */
                 const char *nm = a;
                 while (a < end && ident_char(*a)) a++;
                 long l = a - nm;
-                if (a < end && *a == '(') return 0;                 /* :not(), :nth-child()... */
+                if (a < end && *a == '(') DROP(":", nm, l + 1);    /* :not(), :nth-child()... */
                 if (l == 11 && istarts(nm, "first-child")) c->first_child = 1;
                 else if (l == 10 && istarts(nm, "last-child")) c->last_child = 1;
                 else if (l == 4 && istarts(nm, "root")) c->root = 1;
                 else if (l == 4 && istarts(nm, "link")) c->link = 1;
-                else if (l == 7 && istarts(nm, "visited")) return 0;
+                else if (l == 7 && istarts(nm, "visited")) DROP(":", nm, l);
                 else if (l == 13 && istarts(nm, "first-of-type")) c->first_child = 1;
-                else return 0;                                      /* :hover, :focus... (nothing is hovered at first) */
+                else DROP(":", nm, l);                              /* :hover, :focus... (nothing is hovered at first) */
                 classes++;
                 continue;
             }
             if (ident_char(*a)) { c->tag = read_ident(s, &a, end); tags++; continue; }
-            return 0;
+            DROP("selector: character ", a, 1);
         }
         if (!any) return 0;
         if (c->ncls) { c->cls = arena(s, c->ncls * (long)sizeof *c->cls); if (!c->cls) return 0; memcpy(c->cls, cls, c->ncls * sizeof *cls); }
@@ -301,6 +324,7 @@ static void parse_sheet(struct css_sheet *s, const char *a, const char *end, int
             if (depth > 16) { a = after; continue; }
             if (istarts(at, "@media")) { if (media_ok(at + 6, a, vw)) parse_sheet(s, body, after - 1, vw, depth + 1); }
             else if (istarts(at, "@supports") || istarts(at, "@layer") || istarts(at, "@document")) parse_sheet(s, body, after - 1, vw, depth + 1);
+            else { const char *e = at + 1; while (e < a && ident_char(*e)) e++; note(s, "skipped @", at + 1, e - at - 1); }   /* (Ed10 V1) */
             a = after;                                              /* @font-face, @keyframes...: skipped */
             continue;
         }
@@ -325,7 +349,10 @@ static void parse_sheet(struct css_sheet *s, const char *a, const char *end, int
             while (q < sel_end && (depth || *q != ',')) { if (*q == '(' || *q == '[') depth++; else if ((*q == ')' || *q == ']') && depth) depth--; q++; }
             struct rule r;
             memset(&r, 0, sizeof r);
+            s->rep.selectors++;
+            drop_kind = 0;
             if (parse_selector(s, p, q, &r)) { r.decls = decls; r.ndecls = (short)nd; r.order = order; add_rule(s, &r); }
+            else { s->rep.dropped++; if (drop_kind) note(s, drop_kind, drop_name, drop_len); }   /* (Ed10 V1) */
             p = q < sel_end ? q + 1 : q;
         }
     }
@@ -723,6 +750,9 @@ static void gap_len(const char *w, const struct ctx *c, short *out) {
     if (parse_len(w, c, &l) && l.unit == 'p') *out = l.v < 0 ? 0 : l.v;
 }
 
+static struct css_sheet *report_sheet;                   /* (Ed10 V1) the page's, while working out styles */
+static struct decl *cur_decl;                            /* (and the declaration being applied) */
+static int page_decls;                                   /* (1 while applying the page's own rules) */
 static void apply(struct css_style *st, const char *prop, const char *raw, struct ctx *c) {
     if (prop[0] == '-' && prop[1] == '-') return;                    /* custom properties: handled earlier */
     char v[512];
@@ -920,6 +950,7 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
         else if (istarts(v, "auto")) st->grow = 1;
         else if (*v >= '0' && *v <= '9') { int g = atoi(v); if (g == 0 && v[0] == '0' && v[1] == '.' && v[2] > '0') g = 1; st->grow = (unsigned char)(g > 99 ? 99 : g); }
     }
+    else if (cur_decl && !cur_decl->noted) { cur_decl->noted = 1; note(report_sheet, "property ", p, (long)strlen(p)); }   /* (Ed10 V1) not understood: once a rule */
 }
 
 /* ---------- Working it out ---------- */
@@ -1020,7 +1051,11 @@ static void apply_decls(struct css_sheet *s, struct css_style *st, struct decl *
     (void)s;
     /* font-size first: em lengths in the same rule depend on it */
     for (int i = 0; i < n; i++) if (d[i].important == important && !strcmp(d[i].prop, "font-size")) apply(st, d[i].prop, d[i].value, c);
-    for (int i = 0; i < n; i++) if (d[i].important == important && strcmp(d[i].prop, "font-size")) apply(st, d[i].prop, d[i].value, c);
+    for (int i = 0; i < n; i++) if (d[i].important == important && strcmp(d[i].prop, "font-size")) {
+        cur_decl = page_decls ? &d[i] : 0;                     /* (Ed10 V1) only the page's own go in its report */
+        apply(st, d[i].prop, d[i].value, c);
+    }
+    cur_decl = 0;
 }
 
 static void add_vars(struct css_sheet *keep_in, struct css_style *st, struct decl *d, int n) {
@@ -1042,6 +1077,8 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
     }
     static int found[2][512];
     static struct hit hits[1024];
+    report_sheet = s;
+    if (s) { s->rep.elements = 0; s->rep.hidden = 0; }
     for (struct dom_node *n = doc; n; n = dom_next(n, doc)) {
         if (n->type != DOM_ELEMENT) continue;
         if (!n->style && !(n->style = malloc(sizeof *n->style))) continue;
@@ -1069,10 +1106,14 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
         /* Custom properties first: everything else may use them. */
         for (int i = 0; i < nh; i++) add_vars(s ? s : defaults, st, hits[i].r->decls, hits[i].r->ndecls);
         if (ninl) add_vars(s, st, inl, ninl);
-        for (int i = 0; i < nh; i++) apply_decls(s, st, hits[i].r->decls, hits[i].r->ndecls, 0, &c);
+        for (int i = 0; i < nh; i++) { page_decls = hits[i].sheet; apply_decls(s, st, hits[i].r->decls, hits[i].r->ndecls, 0, &c); }
+        page_decls = 1;
         if (ninl) apply_decls(s, st, inl, ninl, 0, &c);
-        for (int i = 0; i < nh; i++) apply_decls(s, st, hits[i].r->decls, hits[i].r->ndecls, 1, &c);
+        for (int i = 0; i < nh; i++) { page_decls = hits[i].sheet; apply_decls(s, st, hits[i].r->decls, hits[i].r->ndecls, 1, &c); }
+        page_decls = 1;
         if (ninl) apply_decls(s, st, inl, ninl, 1, &c);
+        page_decls = 0;
+        int why = st->display == D_NONE ? CSS_HID_DISPLAY : -1;  /* (Ed10 V1) what hid it, for the report */
         /* Attributes that are really style. */
         if (!strcmp(n->tag, "font")) {
             const char *col = dom_attr(n, "color");
@@ -1098,18 +1139,28 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
             struct ctx cc2 = c;
             if (parse_len(wa, &cc2, &l)) st->width = l;
         }
-        if (dom_attr(n, "hidden")) st->display = D_NONE;
-        if (!strcmp(n->tag, "dialog") && !dom_attr(n, "open")) st->display = D_NONE;   /* (Ed9 V3.3) a dialog shows only when opened */
-        if (st->collapsed) st->display = D_NONE;                    /* (Ed9 V3.3) max-height: 0: folded away */
+        if (dom_attr(n, "hidden")) { st->display = D_NONE; why = CSS_HID_ATTR; }
+        if (!strcmp(n->tag, "dialog") && !dom_attr(n, "open")) { st->display = D_NONE; why = CSS_HID_DIALOG; }   /* (Ed9 V3.3) a dialog shows only when opened */
+        if (st->collapsed) { st->display = D_NONE; why = CSS_HID_FOLDED; }   /* (Ed9 V3.3) max-height: 0: folded away */
         /* (Ed9 V3.3) The page itself always scrolls: sites fix <body> in place while
            a cookie banner or menu is open, which here would freeze the page. */
         if (!strcmp(n->tag, "body") || !strcmp(n->tag, "html")) { st->pos = POS_STATIC; st->fixed = 0; }   /* (never a container either: see layout.c, placing_initial) */
-        if (st->fixed && ((st->width.unit == 'p' && st->width.v <= 2) || (st->height.unit == 'p' && st->height.v <= 2))) st->display = D_NONE;
+        if (st->fixed && ((st->width.unit == 'p' && st->width.v <= 2) || (st->height.unit == 'p' && st->height.v <= 2))) { st->display = D_NONE; why = CSS_HID_TINY; }
         /* What a list item's marker looks like is passed down from its list. */
         if (!strcmp(n->tag, "ul") && st->list == LS_DECIMAL) st->list = LS_DISC;
         if (st->display == D_INLINE && st->floating && strcmp(n->tag, "img")) st->display = D_BLOCK;
         (void)px_of;
+        /* (Ed10 V1) The report counts the outermost of each hidden part of
+           the page (not <head>, scripts and the like, which are never shown). */
+        if (s) {
+            s->rep.elements++;
+            static const char *never[] = { "head", "script", "style", "template", "noscript", "meta", "link", "title", "base", 0 };
+            int skip = !parent || parent->display == D_NONE;
+            for (int k = 0; never[k] && !skip; k++) if (!strcmp(n->tag, never[k])) skip = 1;
+            if (st->display == D_NONE && !skip) { s->rep.hidden++; if (why >= 0) s->rep.hid_why[why]++; }
+        }
     }
+    report_sheet = 0;
 }
 
 /* ---------- (Ed8 V8) Selectors for JavaScript: matches(), querySelector() ---------- */

@@ -3,6 +3,7 @@
    To add a command: write a cmd_ function and add a row to `commands`. */
 
 #include "memcmds.h"
+#include "crash.h"
 #include "pcicmds.h"
 #include "usbcmds.h"
 #include "diskcmds.h"
@@ -423,6 +424,7 @@ static const struct command commands[] = {
     { "SECURITY COMMANDS", NULL, NULL},
     { "monitor", "open the Monitor: what programs are doing, and the watchdog's alerts", cmd_monitor },
     { "programs", "list the running programs: memory, who started them, sandboxed or not", cmd_programs },
+    { "crashes",  "programs that crashed lately: what, where and when", cmd_crashes },
     { "stop",    "stop <id|name>: end a program", cmd_stop },
     { "sandbox", "sandbox [off] <id|name>: shut a program in its own folder; sandbox run <program>: start one that way", cmd_sandbox },
     { "install",   "install <file.crimson>: install a downloaded program (you're asked how far to trust it)", cmd_install },

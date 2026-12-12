@@ -922,3 +922,48 @@ Windows programs can now have several windows, dialogs, and Windows' standard co
 - **Fonts:** Crimson's 8x16 font is used for everything, whatever font a dialog asks for.
 - **Window placement:** Crimson places top-level windows itself. A program asking to move or resize one is noted, but the window stays where you put it.
 - **Undo** in text boxes.
+
+## The Browser edition, V1: seeing what goes wrong (Edition 10 V1)
+
+Edition 10 is about the Browser: faster styles, more of modern CSS, better layout, newer scripts, more kinds of picture, and in the end each tab in a sandbox of its own (the plan is in `plans/browser-plan.md`). V1 adds no new features. It adds the tools that show what to fix, and a "before" set of numbers.
+
+**Crashes are written down** (`crash.c`):
+- When a program crashes, Crimson OS adds a line to `/system/crashes.log`: when, which program, what it did and where. For example: `2026-12-12 21:18:41  crash: it touched memory that isn't its own (address 0x0000000000000000), at instruction 0x00000080000000ED`.
+- Windows programs' crash messages go there too: the "Called from" list as well.
+- The log is kept to 64 KB. The last 16 crashes are also kept in memory, for when there's no disk.
+- **`crashes`** in the shell shows the last 20.
+- Programs can add their own line once, with `crash_note()` in libmyos (`SYS_CRASH_NOTE`).
+
+**The Browser's page report** (`about:page`, also linked from the Settings page). For the last web page opened, it shows:
+- **Time:** how long the page took to arrive, to read, to run its scripts, to style and to lay out, and how many style rules it had.
+- **Elements:** how many there are, and how many parts of the page are hidden and by what (`display: none`, the `hidden` attribute, a dialog that isn't open, `max-height: 0`, or a fixed box 2 pixels or less).
+- **Pictures:** how many showed, and why the others couldn't, for example "a WebP picture" or "an AVIF picture".
+- **Styles not understood:** how many selectors were dropped, and why. This covers:
+  - selectors (`:not()`, `:hover`, `::before`...);
+  - at-rules that were skipped (`@font-face`, `@keyframes`...);
+  - properties that aren't known (`line-height`, `z-index`...), each counted once per rule.
+
+**Test pages** (`tests/web/`) for what's coming. Each is a list of boxes: green when the Browser gets it right, red when it doesn't.
+- **The pages:** selectors, at-rules, hiding, values, positioning, flex, grid, scripts, pictures, and `many.html`, which has 5,000 rules to time styles.
+- **Generated files:** `make.py` writes `green.png`, a hand-made lossless `green.webp`, and `many.html`, so no tools are needed.
+- **Serving them:** run `python3 -m http.server 8080 --bind 127.0.0.1` in `tests/web`, then open `10.0.2.2:8080` in the Browser under QEMU.
+
+**Before** (QEMU, measured with `about:page`):
+
+| Page | Styles | Rules | Elements | Hidden parts | Selectors dropped |
+|---|---|---|---|---|---|
+| Wikipedia, Cat | 1820 ms | 1228 | 13,385 | 478 | 888 of 2116 |
+| `many.html` | 920 ms | 5007 | 4009 | 0 | 0 |
+
+The test pages, before (what passes and what fails):
+- **Selectors:** 5 of 18 pass: the attribute tests and `+`/`~`. These fail: `:is`, `:where`, `:not`, `:has`, `:nth-child`, `:last-of-type`, `:only-child`, `:empty`, `:checked` and the `i` flag.
+- **At-rules:** 9 of 14 pass. These fail: `@layer` order, `@supports` of something unsupported, `(hover: hover)`, `not print` and lists of media queries.
+- **Hiding:** a closed `<details>` and `opacity: 0` still show.
+- **Values:** only `rem` and logical properties pass. These fail: `calc()`, `min()`, `max()`, `clamp()` and `inset` (with `calc(50% - 10px)` capped by `max-width`, test 2 passes only by luck).
+- **Positioning:** absolute boxes pass. These fail: `z-index`, `overflow: hidden` clipping and `translate()`.
+- **Flex:** 5 of 10 pass. These fail: `flex: 0 0 150px`, wrapping, stretching, `flex-basis` and columns; text overflowing with an ellipsis also fails.
+- **Grid:** column sizes pass. These fail: template areas, `grid-row: span` and `grid-column: 2 / span 2`.
+- **Scripts:** 10 of 14 pass. These fail: modules, `MutationObserver`, `<template>` content and `TextEncoder`.
+- **Pictures:**
+  - pass: PNG, SVG, `<picture>`, and `srcset` with `1x`;
+  - fail: `srcset` with widths, WebP, and CSS background pictures.

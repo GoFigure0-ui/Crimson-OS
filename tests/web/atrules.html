@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>At-rules</title>
+<link rel="stylesheet" href="test.css">
+<style>
+@layer base, top;
+@layer top { #a1 { background: #080; } }
+@layer base { #a1 { background: #d00; } }
+@supports (display: grid) { #a2 { background: #080; } }
+@supports not (display: nonsense-value) { #a3 { background: #080; } }
+@supports (display: nonsense-value) { #a4 { background: #d00 !important; } }
+#a4 { background: #080; }
+@media (min-width: 300px) { #a5 { background: #080; } }
+@media (width >= 300px) { #a6 { background: #080; } }
+@media (300px <= width <= 5000px) { #a7 { background: #080; } }
+@media screen and (orientation: landscape) { #a8 { background: #080; } }
+@media (prefers-color-scheme: dark) { #a9 { background: #d00 !important; } }
+#a9 { background: #080; }
+@media (hover: hover) { #a10 { background: #080; } }
+@media print { #a11 { background: #d00 !important; } }
+#a11 { background: #080; }
+@media not print { #a12 { background: #080; } }
+@media (max-width: 100px), (min-width: 200px) { #a13 { background: #080; } }
+@container (min-width: 1px) { #a14 { background: #d00 !important; } }
+#a14 { background: #080; }
+</style></head>
+<body>
+<h1>At-rules</h1>
+<p class="how">Every box should be green.</p>
+<div class="t" id="a1">1. @layer: a later layer wins</div>
+<div class="t" id="a2">2. @supports (display: grid)</div>
+<div class="t" id="a3">3. @supports not (...)</div>
+<div class="t" id="a4">4. @supports of something not supported: skipped</div>
+<div class="t" id="a5">5. @media (min-width)</div>
+<div class="t" id="a6">6. @media (width &gt;= 300px)</div>
+<div class="t" id="a7">7. @media (300px &lt;= width &lt;= 5000px)</div>
+<div class="t" id="a8">8. @media screen and (orientation: landscape)</div>
+<div class="t" id="a9">9. prefers-color-scheme: dark is not chosen (light pages)</div>
+<div class="t" id="a10">10. @media (hover: hover)</div>
+<div class="t" id="a11">11. @media print: skipped</div>
+<div class="t" id="a12">12. @media not print</div>
+<div class="t" id="a13">13. @media with a list (one matches)</div>
+<div class="t" id="a14">14. @container: not applied blindly</div>
+</body></html>

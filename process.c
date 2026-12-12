@@ -30,6 +30,7 @@
 #include "memmap.h"
 #include "console.h"
 #include "keyboard.h"
+#include "crash.h"
 #include "timer.h"
 #include "string.h"
 #include "fs.h"
@@ -115,6 +116,7 @@ struct process {
     /* (Ed9 V10) Its windows, by number: 0 is `window` (its first); the
        others are extra (dialogs, second windows). -1: none. */
     int      wins[8];
+    bool     crash_noted;            /* (Ed10 V1) it has written its one crash report */
 };
 #define PROC_WINS 8
 #define PROC_THREADS 16
@@ -823,10 +825,26 @@ void process_fault(struct registers *r) {
     kprint(" crashed: ");
     uint64_t cr2 = 0;
     if (r->int_no == 14) __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
-    kprint(fault_name(r->int_no, r->err_code, cr2, p));
+    const char *why = fault_name(r->int_no, r->err_code, cr2, p);
+    kprint(why);
     if (r->int_no == 14) { kprint(" (address "); kprint_hex64(cr2); kputc(')'); }
     kprint(". Crimson OS is fine.]\n");
     console_set_color(colour);
+    /* (Ed10 V1) Written down too: the window it was in may close now. */
+    char note[200], hex[20];
+    size_t n = 0;
+    for (const char *s = why; *s && n < 120; s++) note[n++] = *s;
+    if (r->int_no == 14) {
+        const char *a = " (address 0x";
+        for (const char *s = a; *s; s++) note[n++] = *s;
+        for (int k = 15; k >= 0; k--) { int d = (int)(cr2 >> (4 * k) & 15); note[n++] = (char)(d < 10 ? '0' + d : 'A' + d - 10); }
+        note[n++] = ')';
+    }
+    const char *at = ", at instruction 0x";
+    for (const char *s = at; *s; s++) note[n++] = *s;
+    for (int k = 15; k >= 0; k--) { int d = (int)(r->rip >> (4 * k) & 15); hex[0] = (char)(d < 10 ? '0' + d : 'A' + d - 10); note[n++] = hex[0]; }
+    note[n] = 0;
+    crash_note(p ? p->name : "program", note);
     if (p) { p->crashed = true; p->exit_code = 255; proc_exit(p); }   /* (Ed9 V8) all its threads */
     thread_exit();
 }
@@ -855,6 +873,7 @@ enum {
     SYS_WAIT_ADDR, SYS_WAKE_ADDR,
     SYS_WIN_SET_EXC, SYS_WIN_RESUME,                 /* Ed9 V9: Windows programs' exceptions */
     SYS_WIN_NEW, SYS_WIN_SIZE, SYS_WIN_PUT, SYS_WIN_RETITLE, SYS_WIN_CLOSE, SYS_KEY_MODS,   /* Ed9 V10 */
+    SYS_CRASH_NOTE,                                  /* Ed10 V1 */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -2204,6 +2223,13 @@ void syscall_handler(struct registers *r) {
         case SYS_WIN_RETITLE: r->rax = sys_win_retitle(p, r); return;
         case SYS_WIN_CLOSE:   r->rax = sys_win_close(p, r); return;
         case SYS_KEY_MODS:    r->rax = (uint64_t)kbd_mods(); return;
+        case SYS_CRASH_NOTE: {                         /* (text): a program's own crash report, once */
+            char text[FS_PATH_MAX];
+            if (p->crash_noted || !get_path(p, r->rdi, text)) { r->rax = BAD; return; }
+            p->crash_noted = true;
+            crash_note(p->name, text);
+            r->rax = 0; return;
+        }
         case SYS_WIN_SHOW:  r->rax = sys_win_show(p, r); return;
         case SYS_EVENT:     r->rax = sys_event(p, r); return;
         case SYS_DATE_TIME: r->rax = sys_date_time(p, r); return;

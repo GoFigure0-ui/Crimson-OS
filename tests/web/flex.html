@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Flex</title>
+<link rel="stylesheet" href="test.css">
+<style>
+.row { display: flex; width: 300px; height: 30px; background: #d00; margin: 6px 0; }
+.row > div { background: #080; height: 30px; }   /* (each item is 30px tall, so only widths are tested; 7 and 10 test heights) */
+#f1 > div { flex: 1; }
+#f2 > div:first-child { width: 100px; } #f2 > div:last-child { flex-grow: 1; }
+#f3 { gap: 0; } #f3 > div { flex: 0 0 150px; }
+#f4 { flex-direction: row-reverse; } #f4 > div { width: 300px; }
+#f5 { flex-wrap: wrap; height: auto; } #f5 > div { width: 150px; height: 30px; }
+#f6 { justify-content: space-between; } #f6 > div { width: 150px; }
+#f7 { align-items: stretch; } #f7 > div { flex: 1; height: auto; }
+#f8 > div { flex-basis: 50%; flex-shrink: 0; }
+#f9 > div:first-child { order: 2; flex: 1; } #f9 > div:last-child { order: 1; flex: 1; }
+#f10 { flex-direction: column; height: 60px; } #f10 > div { flex: 1; height: auto; }
+#f11 > div { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #fff; }
+</style></head>
+<body>
+<h1>Flex</h1>
+<p class="how">No red should show in any row.</p>
+1. flex: 1 (three items)<div class="row" id="f1"><div></div><div></div><div></div></div>
+2. a fixed item and a growing one<div class="row" id="f2"><div></div><div></div></div>
+3. flex: 0 0 150px (two)<div class="row" id="f3"><div></div><div></div></div>
+4. row-reverse<div class="row" id="f4"><div></div></div>
+5. wrap (four 150px items in two lines)<div class="row" id="f5"><div></div><div></div><div></div><div></div></div>
+6. space-between<div class="row" id="f6"><div></div><div></div></div>
+7. align-items: stretch<div class="row" id="f7"><div></div><div></div></div>
+8. flex-basis: 50%<div class="row" id="f8"><div></div><div></div></div>
+9. order<div class="row" id="f9"><div></div><div></div></div>
+10. column<div class="row" id="f10"><div></div><div></div></div>
+11. ellipsis in a flex item<div class="row" id="f11"><div>A rather long label that does not fit in its box at all</div></div>
+</body></html>

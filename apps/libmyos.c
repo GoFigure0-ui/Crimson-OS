@@ -20,6 +20,7 @@ enum {
     SYS_WAIT_ADDR, SYS_WAKE_ADDR,
     SYS_WIN_SET_EXC, SYS_WIN_RESUME,               /* Ed9 V9 */
     SYS_WIN_NEW, SYS_WIN_SIZE, SYS_WIN_PUT, SYS_WIN_RETITLE, SYS_WIN_CLOSE, SYS_KEY_MODS,   /* Ed9 V10 */
+    SYS_CRASH_NOTE,                                /* Ed10 V1 */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -380,6 +381,7 @@ void window_put(int n, struct picture *pic, int x, int y, int w, int h) {
 void window_retitle(int n, const char *title) { syscall3(SYS_WIN_RETITLE, n, (long)title, 0); }
 int  window_close(int n) { return (int)syscall3(SYS_WIN_CLOSE, n, 0, 0); }
 int  key_mods(void) { return (int)syscall3(SYS_KEY_MODS, 0, 0, 0); }
+int  crash_note(const char *what) { return (int)syscall3(SYS_CRASH_NOTE, (long)what, 0, 0); }
 int  net_connect(const char *host, int port)           { return (int)syscall3(SYS_NET_CONNECT, (long)host, port, 0); }
 long net_send(int h, const void *data, long len)         { return syscall3(SYS_NET_SEND, h, (long)data, len); }
 long net_recv(int h, void *buf, long max, long wait_ms)  { return syscall4(SYS_NET_RECV, h, (long)buf, max, wait_ms); }

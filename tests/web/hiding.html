@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Hiding</title>
+<link rel="stylesheet" href="test.css">
+<style>
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.vh2 { clip-path: inset(50%); height: 1px; width: 1px; overflow: hidden; position: absolute; white-space: nowrap; }
+.off { position: absolute; left: -10000px; top: auto; width: 1px; height: 1px; overflow: hidden; }
+.invis { visibility: hidden; }
+.op0 { opacity: 0; }
+.contents { display: contents; }
+.shown-when-js { display: none; }
+</style></head>
+<body>
+<h1>Hiding</h1>
+<p class="how">No red box should be visible. Green boxes are fine.</p>
+<div class="t pass">1. (this one is green: the red ones below should all be hidden)</div>
+<div class="t" hidden>2. FAIL: the hidden attribute</div>
+<details><summary class="t pass">3. A closed &lt;details&gt;: only this summary shows</summary><div class="t">3. FAIL: inside a closed details</div></details>
+<details open><summary class="t pass">4. An open &lt;details&gt;</summary><div class="t pass">4. Inside an open details: shown</div></details>
+<div class="t sr-only">5. FAIL: "screen reader only" (clip, 1px)</div>
+<div class="t vh2">6. FAIL: clip-path: inset(50%)</div>
+<div class="t off">7. FAIL: moved far off to the left</div>
+<div class="t invis">8. FAIL: visibility: hidden (should leave an empty gap)</div>
+<div class="t op0">9. FAIL: opacity: 0</div>
+<div class="contents"><div class="t pass">10. display: contents keeps its children</div></div>
+<div class="t shown-when-js">11. FAIL: display: none</div>
+<template><div class="t">12. FAIL: inside a &lt;template&gt;</div></template>
+<noscript><div class="t">13. FAIL: &lt;noscript&gt; while scripts run</div></noscript>
+<div class="t" aria-hidden="true" style="display:none">14. FAIL: aria-hidden + display:none</div>
+<div class="t pass">15. (the end)</div>
+</body></html>

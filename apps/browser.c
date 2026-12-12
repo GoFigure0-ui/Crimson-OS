@@ -786,7 +786,8 @@ static void page_settings(void) {
            "Browser's sandbox, can't reach the Browser's own pages or your files, and are stopped if they run too long.</p><ul>");
     choice("about:set?scripts=1", "Run pages' scripts", set.scripts);
     choice("about:set?scripts=0", "Don't (faster, and some sites still work)", !set.scripts);
-    ab_add("</ul><p><a href=\"about:console\">What scripts said</a> (their messages and errors)</p><h2>Adverts</h2><ul>");
+    ab_add("</ul><p><a href=\"about:console\">What scripts said</a> (their messages and errors). "
+           "<a href=\"about:page\">Page report</a> (the last page: what took time, what wasn't understood)</p><h2>Adverts</h2><ul>");
     choice("about:set?ads=1", "Leave out what's plainly an advert", set.ads);
     choice("about:set?ads=0", "Show everything", !set.ads);
     ab_add("</ul><h2>Cookies</h2><p>Cookies are how sites keep you signed in. Only a page's own site can keep them "
@@ -837,6 +838,73 @@ static void page_cookies(void) {
         ab_add("</ul>");
     }
     ab_add("<p class=dim>Blocked sites can't keep cookies: they forget you every time.</p>");
+    ab_show();
+}
+
+/* ---------- (Ed10 V1) The page report: about:page ----------
+   For the page loaded last (a web page, not the Browser's own): how long
+   each part took, what its styles asked for that the engine didn't
+   understand, how many elements the styles hid, script errors, and
+   pictures that couldn't be shown and why. It's what decides what the
+   Browser learns next. */
+struct page_report {
+    char url[300];
+    long net_ms, kb, parse_ms, script_ms, style_ms, layout_ms;
+    int js_errors, rules;
+    struct css_report css;
+    int pics_ok, pics_bad;
+    char bad_why[8][60]; int bad_n[8], nbad;
+};
+static struct page_report rep;
+static void report_bad_picture(const char *why) {
+    if (strcmp(rep.url, T->url)) return;
+    rep.pics_bad++;
+    for (int i = 0; i < rep.nbad; i++) if (!strcmp(rep.bad_why[i], why)) { rep.bad_n[i]++; return; }
+    if (rep.nbad == 8) return;
+    snprintf(rep.bad_why[rep.nbad], sizeof rep.bad_why[0], "%s", why);
+    rep.bad_n[rep.nbad++] = 1;
+}
+static void page_report(void) {
+    char line[400];
+    ab_start();
+    ab_add("<h1>Page report</h1>");
+    if (!rep.url[0]) { ab_add("<p>No web page has been opened yet.</p>"); ab_show(); return; }
+    ab_add("<p class=dim>For the last page opened: what took time, and what the Browser didn't understand.</p><p><b>");
+    ab_esc(rep.url);
+    ab_add("</b></p><h2>Time</h2><ul>");
+    snprintf(line, sizeof line, "<li>Arriving: %ld ms (%ld KB)</li><li>Reading the HTML: %ld ms</li><li>Scripts: %ld ms (%d errors: see <a href=\"about:console\">what scripts said</a>)</li>"
+             "<li>Styles: %ld ms (%d rules)</li><li>Layout: %ld ms</li></ul>",
+             rep.net_ms, rep.kb, rep.parse_ms, rep.script_ms, rep.js_errors, rep.style_ms, rep.rules, rep.layout_ms);
+    ab_add(line);
+    snprintf(line, sizeof line, "<h2>Elements</h2><ul><li>%d elements; %d part%s of the page %s hidden (each with everything in it)%s</li><ul>",
+             rep.css.elements, rep.css.hidden, rep.css.hidden == 1 ? "" : "s", rep.css.hidden == 1 ? "is" : "are", rep.css.hidden ? ":" : ".");
+    ab_add(line);
+    static const char *hid_names[] = { "display: none", "the hidden attribute", "a dialog that isn't open", "max-height: 0 (folded away)", "fixed in place and 2 pixels or less" };
+    for (int i = 0; i < 5; i++) if (rep.css.hid_why[i]) { snprintf(line, sizeof line, "<li>%d &times; %s</li>", rep.css.hid_why[i], hid_names[i]); ab_add(line); }
+    ab_add("</ul></ul>");
+    snprintf(line, sizeof line, "<h2>Pictures</h2><ul><li>%d shown, %d couldn't be</li>", T->pics_ok, rep.pics_bad);
+    ab_add(line);
+    for (int i = 0; i < rep.nbad; i++) { snprintf(line, sizeof line, "<li>%d &times; ", rep.bad_n[i]); ab_add(line); ab_esc(rep.bad_why[i]); ab_add("</li>"); }
+    ab_add("</ul>");
+    snprintf(line, sizeof line, "<h2>Styles not understood</h2><p class=dim>%d of %d selectors were dropped. Below, how many rules used each thing (a property counts only in rules that matched something), most first:</p><ul>",
+             rep.css.dropped, rep.css.selectors);
+    ab_add(line);
+    int order[CSS_REPORT_ITEMS], n = rep.css.nitems;
+    for (int i = 0; i < n; i++) order[i] = i;
+    for (int i = 1; i < n; i++) {                                    /* (by count, most first) */
+        int k = order[i], j = i;
+        while (j > 0 && rep.css.item[order[j - 1]].n < rep.css.item[k].n) { order[j] = order[j - 1]; j--; }
+        order[j] = k;
+    }
+    for (int i = 0; i < n; i++) {
+        snprintf(line, sizeof line, "<li>%d &times; ", rep.css.item[order[i]].n);
+        ab_add(line);
+        ab_esc(rep.css.item[order[i]].what);
+        ab_add("</li>");
+    }
+    if (rep.css.others) { snprintf(line, sizeof line, "<li class=dim>and %d more kinds</li>", rep.css.others); ab_add(line); }
+    if (!n) ab_add("<li>Nothing: every rule was understood.</li>");
+    ab_add("</ul>");
     ab_show();
 }
 
@@ -1230,6 +1298,13 @@ static void open_page(const char *where, const char *post, int remember) {
             snprintf(tm, sizeof tm, "%s: reading %ld ms, scripts %ld ms (%d errors), styles %ld ms (%d rules), layout %ld ms",
                      T->url, t_parse, t_scripts, js_errors(T->js), t_style, css_rule_count(T->css), t_layout);
             js_console(0, tm);
+            /* (Ed10 V1) For about:page. */
+            memset(&rep, 0, sizeof rep);
+            snprintf(rep.url, sizeof rep.url, "%s", T->url);
+            rep.net_ms = pg.ms; rep.kb = kb; rep.parse_ms = t_parse; rep.script_ms = t_scripts; rep.js_errors = js_errors(T->js);
+            rep.style_ms = t_style; rep.layout_ms = t_layout; rep.rules = css_rule_count(T->css);
+            const struct css_report *cr = css_report_of(T->css);
+            if (cr) rep.css = *cr;
         }
         if (remember) hist_push(T, T->url, remember == 2);
         /* <meta http-equiv="refresh">: go on to where it says (a few times at most). */
@@ -1339,6 +1414,7 @@ static int load_one_picture(void) {
     }
     if (!want) { T->images = 0; return 0; }
     char buf[1100], url[1100], why[120];
+    why[0] = 0;
     const char *src = picture_src(want, buf, sizeof buf);
     want->image_state = 3;
     if (!src || !*src) return 1;
@@ -1386,7 +1462,7 @@ static int load_one_picture(void) {
         T->pic_ms = t1 - t0; T->pic_kb = res.body_len / 1024;
         (void)t1;
     }
-    if (!im) { T->pics_bad++; return 1; }
+    if (!im) { T->pics_bad++; report_bad_picture(why[0] ? why : "not a picture the Browser can read"); return 1; }
     T->pics_ok++;
     want->image = shrink(im);
     want->image_state = 2;
@@ -1520,6 +1596,7 @@ static void about(const char *want) {
     else if (!strcmp(page, "programs")) page_programs();
     else if (!strcmp(page, "cookies")) page_cookies();
     else if (!strcmp(page, "console")) page_console();
+    else if (!strcmp(page, "page")) page_report();
     else show_problem("No such page", "The Browser has no page by that name.");
     snprintf(T->status, sizeof T->status, "The Browser's own page.");
 }
