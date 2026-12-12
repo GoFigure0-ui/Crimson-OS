@@ -68,11 +68,13 @@ static int fail(const char *why) {
    programs import it by, and the older msvcrt.dll. */
 static int dll_is(const char *group, const char *dll) {
     if (same(group, "kernel32")) return same_nocase(dll, "kernel32.dll") || same_nocase(dll, "kernel32");
+    if (same(group, "user32")) return same_nocase(dll, "user32.dll") || same_nocase(dll, "user32");    /* (Ed9 V6) */
+    if (same(group, "gdi32")) return same_nocase(dll, "gdi32.dll") || same_nocase(dll, "gdi32");
     if (same(group, "crt"))
         return same_nocase(dll, "ucrtbase.dll") || same_nocase(dll, "msvcrt.dll") || starts_nocase(dll, "api-ms-win-crt-");
     return 0;
 }
-static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &ucrt_module, &crt_io_module };
+static const struct win_module *const modules[] = { &k32_module, &k32_file_module, &ucrt_module, &crt_io_module, &user32_module, &gdi_module };
 
 #define MISSING_MAX 256
 extern const BYTE win_missing_stubs[];

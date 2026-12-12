@@ -50,6 +50,7 @@ static void split_command_line(void) {
 
 static WINAPI int *p_argc(void) { return &argc_; }
 static WINAPI char ***p_argv(void) { return &argv_; }
+static WINAPI char **p_acmdln(void) { return &win_command_line; }   /* (Ed9 V6) the whole command line, for WinMain */
 static WINAPI char ***p_environ(void) { if (!environ_) environ_ = win_environ(); return &environ_; }
 static WINAPI int configure_narrow_argv(int mode) { (void)mode; split_command_line(); return 0; }
 static WINAPI int initialize_narrow_environment(void) { environ_ = win_environ(); return 0; }
@@ -290,6 +291,7 @@ static const struct win_export ucrt_list[] = {
     { "crt", "__C_specific_handler",            (void *)c_specific_handler },
     { "crt", "__getmainargs",                   (void *)getmainargs },
     { "crt", "__p___argc",                      (void *)p_argc },
+    { "crt", "__p__acmdln",                   (void *)p_acmdln },
     { "crt", "__p___argv",                      (void *)p_argv },
     { "crt", "__p__commode",                    (void *)p_commode },
     { "crt", "__p__environ",                    (void *)p_environ },

@@ -25,7 +25,7 @@ typedef unsigned long  size_t;
    dll_is() understands it), its name, and where it is. */
 struct win_export { const char *dll, *name; void *fn; };
 struct win_module { const struct win_export *list; int count; };
-extern const struct win_module k32_module, ucrt_module, k32_file_module, crt_io_module;
+extern const struct win_module k32_module, ucrt_module, k32_file_module, crt_io_module, user32_module, gdi_module;
 
 /* Called when a program calls a function Crimson doesn't have (missing.s):
    names it and ends the program. */
@@ -144,6 +144,14 @@ DWORD  k32_last_error(void);
 DWORD  k32_error_from(long crimson_error);                      /* Crimson's -N -> a Windows error */
 extern unsigned k32_output_cp;                                  /* console output code page: 437 or 65001 */
 extern int k32_eof_typed;                                       /* Ctrl+Z/Ctrl+D ended the console's input */
+
+/* ---------- (Ed9 V6) gdi32.c, for user32.c ---------- */
+struct gpic { int w, h; unsigned *px; int bottom_up; };   /* bottom_up: rows stored bottom first (DIBs) */
+void   gdi_set_window(unsigned *px, int w, int h);        /* the window's picture (its client area) */
+int    gdi_take_dirty(int *x, int *y, int *w, int *h);    /* what was drawn on it since the last time */
+HANDLE gdi_window_dc(void);
+int    gdi_brush_color(HANDLE brush, unsigned *rgb);      /* 0 = no brush (or a null one) */
+int    gdi_fill(HANDLE dc, const LONG *rc, unsigned rgb);
 
 /* printf.c: Windows-style formatting. `ap` is a Windows va_list: a pointer
    to the arguments, 8 bytes each. Output goes to `put`. Returns the

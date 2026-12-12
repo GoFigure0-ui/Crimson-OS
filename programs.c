@@ -277,6 +277,12 @@ static int wrap_exe(struct pkg *k, const char *path) {
     for (const char *c = path; *c; c++) if (*c == '/') base = c + 1;
     put(&t, "A Windows program, from "); put(&t, base);
     h.format = PKG_WINDOWS;
+    /* (Ed9 V6) A Windows program with windows (subsystem 2) is a windowed
+       app: it's listed under apps in the sidebar. */
+    if (k->size >= 0x40) {
+        uint32_t nt = (uint32_t)k->data[0x3C] | (uint32_t)k->data[0x3D] << 8 | (uint32_t)k->data[0x3E] << 16 | (uint32_t)k->data[0x3F] << 24;
+        if (nt < k->size && k->size - nt >= 24 + 70) h.windowed = k->data[nt + 24 + 68] == 2 && k->data[nt + 24 + 69] == 0;
+    }
     memcpy(data, &h, sizeof h);
     memcpy(data + PACKAGE_HEADER, k->data, k->size);
     pkg_free(k);

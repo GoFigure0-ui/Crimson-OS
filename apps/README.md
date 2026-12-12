@@ -671,3 +671,40 @@ Crimson OS can play sound now. It uses the Intel HD Audio sound card that UTM an
 - **Hardware:** tested on both the ICH6 and ICH9 controllers, with line-out and speaker codecs.
 
 **Not yet:** recording (the microphone), compressed sound (MP3, Ogg), sound in web pages, and remembering the volume across restarts.
+
+## Windows programs with windows (Edition 9 V6)
+
+Windows programs built with windows (`-mwindows`, "Windows GUI" programs) run now too. Crimson gives each one a window: Crimson's one window per program, opened when the program shows its window.
+
+**user32** (`apps/winrun/user32.c`):
+- **Window classes** (`RegisterClass(Ex)`) and `CreateWindowEx`, which sends `WM_NCCREATE`, `WM_CREATE`, `WM_SIZE` and `WM_MOVE` as Windows does.
+- **The message loop:** `GetMessage`, `PeekMessage`, `TranslateMessage`, `DispatchMessage`, `PostMessage`, `SendMessage` and `PostQuitMessage`.
+- **Crimson's events as Windows messages:**
+  - clicks (`WM_LBUTTONDOWN`/`UP`, and double clicks for classes that ask);
+  - the pointer (`WM_MOUSEMOVE`) and the wheel (`WM_MOUSEWHEEL`);
+  - keys: `WM_KEYDOWN`, then `WM_CHAR` from `TranslateMessage`, then `WM_KEYUP`. Arrows, Home, End and similar keys get their usual Windows codes.
+  - resizing: `WM_SIZE`, then a repaint;
+  - the close box: `WM_CLOSE`. `DefWindowProc` turns that into `WM_DESTROY`.
+- **Painting:** `BeginPaint` and `EndPaint`, `InvalidateRect`, `UpdateWindow` and `WM_ERASEBKGND` with the class's background. Whatever the program draws is shown each time it goes back for its next message.
+- **Timers:** `SetTimer` and `KillTimer`, with `WM_TIMER` or a timer function.
+- **`MessageBox`** in Crimson's own style, with every set of buttons Windows has (OK, Yes/No/Cancel, ...). Error, warning and information boxes beep. A program can ask a question before it has a window, or without ever having one: Crimson opens a small one for it.
+- **Also:** window text, `GetWindowLongPtr`/`SetWindowLongPtr` (including the window's own extra bytes), client and window rectangles, `AdjustWindowRect`, `GetSystemMetrics`, `MessageBeep`, `wsprintf`, and the rectangle helpers.
+
+**gdi32** (`apps/winrun/gdi32.c`):
+- **Drawing tools:** device contexts, pens, brushes (solid, stock and system colours) and fonts. Fonts are Crimson's 8x16, doubled or tripled for big sizes.
+- **Shapes:** `Rectangle`, `Ellipse`, `Polygon`, `MoveToEx`/`LineTo`, `Polyline` and `SetPixel`/`GetPixel`.
+- **Text:** `TextOut` and `ExtTextOut`, with alignment, transparent or opaque backgrounds, and accented letters. Also `DrawText` (centred, right-aligned, wrapped), `GetTextExtentPoint32` and `GetTextMetrics`.
+- **Bitmaps:** memory DCs, `CreateCompatibleBitmap`, 32-bit `CreateDIBSection`, `BitBlt`/`StretchBlt`/`PatBlt` with the common raster operations, and `StretchDIBits`/`SetDIBitsToDevice` for 32-, 24- and 8-bit pictures. Together these let programs draw off-screen first, as games do.
+- **Colours:** Windows keeps colours as blue-green-red. Crimson turns them around everywhere they come in, so red stays red.
+
+**Installing:** a Windows program with windows is listed under apps in the sidebar, like Crimson's own windowed programs.
+
+**Try it** (on the CD, built unchanged by MinGW-w64):
+- **`guiwin`** shows a red rectangle, a green circle and a blue line, and a clock that ticks. Clicks are counted, typed keys appear, M asks a question, and the close box ends it.
+- **`msgwin`** is just a MessageBox.
+
+**Not yet:**
+- **One window per program:** a second window, and Windows' own controls (buttons, text boxes and menus as child windows), are refused, and the program is told so.
+- **Mouse:** right and middle mouse buttons aren't passed on.
+- **Keys:** `GetKeyState` only knows the left mouse button.
+- **Fonts:** only Crimson's 8x16 one, at whole sizes.

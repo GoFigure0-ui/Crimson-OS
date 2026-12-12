@@ -447,8 +447,8 @@ static const char *pe_check(const void *file, uint32_t size, struct pe_facts *ou
     if (image == 0 || image > PE_IMAGE_MAX) return "it's too big";
     if (headers == 0 || headers > image || headers > size) return damaged;
     if (entry == 0 || entry >= image) return "its starting point is outside it";
-    if (subsystem == 2) return "it's a Windows program with windows; Crimson runs only terminal (console) ones so far";
-    if (subsystem != 3) return "it isn't a kind of Windows program Crimson can run (a driver or a service?)";
+    /* (Ed9 V6) 2: a program with windows (user32.c gives it one); 3: a terminal one. */
+    if (subsystem != 2 && subsystem != 3) return "it isn't a kind of Windows program Crimson can run (a driver or a service?)";
     out->image_size = image;
     return NULL;
 }

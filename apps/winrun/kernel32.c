@@ -31,6 +31,14 @@ static WINAPI void SetLastError(DWORD e) { k32_set_last_error(e); }
 static WINAPI __attribute__((noreturn)) void ExitProcess(DWORD code) { ucrt_exit((int)code); }
 
 /* ---------- The program and its thread ---------- */
+/* (Ed9 V6) STARTUPINFO (104 bytes): nothing special asked for, so a GUI
+   program shows its window the default way. */
+static WINAPI void GetStartupInfoA(BYTE *si) {
+    if (!si) return;
+    for (int i = 0; i < 104; i++) si[i] = 0;
+    *(DWORD *)si = 104;
+}
+static WINAPI BOOL IsDBCSLeadByte(BYTE c) { (void)c; return 0; }      /* (no double-byte code pages) */
 static WINAPI char *GetCommandLineA(void) { return win_command_line; }
 static WINAPI HANDLE GetModuleHandleA(const char *name) {
     if (!name) return win_image;              /* the program itself */
@@ -208,6 +216,9 @@ static const struct win_export k32_list[] = {
     { "kernel32", "GetCurrentThreadId",        (void *)GetCurrentThreadId },
     { "kernel32", "GetLastError",              (void *)GetLastError },
     { "kernel32", "GetModuleHandleA",          (void *)GetModuleHandleA },
+    { "kernel32", "GetStartupInfoA",           (void *)GetStartupInfoA },
+    { "kernel32", "GetStartupInfoW",           (void *)GetStartupInfoA },
+    { "kernel32", "IsDBCSLeadByte",            (void *)IsDBCSLeadByte },
     { "kernel32", "GetSystemTimeAsFileTime",   (void *)GetSystemTimeAsFileTime },
     { "kernel32", "GetTickCount",              (void *)GetTickCount },
     { "kernel32", "GetTickCount64",            (void *)GetTickCount64 },
