@@ -1098,3 +1098,62 @@ Pages now get the CSS written for today's browsers. Before, those rules were thr
   - `text-overflow: ellipsis`.
 - **GitHub's repository page:** the sidebar sits below the files instead of beside them, and its "Code" button is narrow.
 - **CNN** (not checked here) and **BBC** (its scripts: V5).
+
+## The Browser edition, V5: scripts (Edition 10 V5)
+
+**The Browser's crash, found and fixed** (`apps/browser.c`):
+- **The cause:** the bottom line of the window describes what's under the mouse ("A button: click it to send the form."). When a click on a button loaded a new page (DuckDuckGo's captcha does), the old page was freed but the Browser still pointed at the button, and the bottom line read it while the next page loaded.
+  - It needed the mouse over a button or box at that moment, and the freed memory already reused, so it seemed random.
+  - V4's crash lines found it: the report pointed straight at the bottom line's drawing code.
+- **The fix:** leaving a page forgets its button, link and text box under the mouse first.
+- **`--check-memory` couldn't catch this one:** freed memory filled with 0xEB made a count below zero, so the loop that would have crashed ran no times. The filler is now 0x5A, and it crashes at once.
+  - It also holds back at most 64 MB now (it was 8192 blocks, whatever their size, which went past the 512 MB limit).
+- `tests/web/hover-crash.html` is the test: the old Browser crashes on it with `--check-memory`, the new one doesn't.
+
+**Scripts run after the page shows** (`apps/browser.c`, `apps/web/js.c`):
+- The page is drawn first, then its scripts run one at a time between the things you do: you can scroll and click while they run.
+- **Esc stops them**, even in the middle of one: the engine asks every 0.1 s.
+- **A script may now run for 30 s** (it was 4). GitHub's main script takes about 8 s in QEMU, and was being cut off.
+- Timers wait until the page's scripts are done, as in a browser.
+- The console (about:console) says how long each slow script took, and errors show where they happened in full.
+
+**Scripts have their own stack** (`apps/web/js.c`):
+- A program's stack is 256 KB, and the script engine could use 160 KB of it: React's deep pages ran out ("stack overflow").
+- Scripts now run on a stack of their own, 8 MB reserved and given a page at a time as it's used (Ed9 V7's growing stacks), through a small piece of assembly that switches stacks.
+
+**Module scripts:**
+- `<script type="module">`, `import` and `export`, `import()`, `import.meta.url`: fetched as needed, run after the classic scripts (as `defer` would).
+- **Import maps** (`<script type="importmap">`): GitHub imports "react" by name.
+- `nomodule` scripts are skipped (they're stand-ins for browsers without modules).
+
+**More of the web's API** (`apps/web/prelude.js`):
+- **The CSS object model:** `<style>.sheet`, `insertRule`/`deleteRule`/`cssRules`, `document.styleSheets`. CSS-in-JS libraries (styled-components on BBC) put their styles there.
+  - Rules added that way are written back into the `<style>`, and when a script changes, adds or removes a `<style>` or stylesheet `<link>`, the Browser reads the page's styles again (keeping the linked sheets it already has).
+- **Custom elements:** `class X extends HTMLElement`, `customElements.define`, with `connectedCallback`, `disconnectedCallback` and `attributeChangedCallback`. GitHub builds much of its page from these.
+  - Element names can now be 31 letters long (they were cut at 15).
+- **Shadow roots:** `attachShadow` gives a root of its own, which isn't drawn (its styles stay in it). It used to give the element itself.
+- **`MutationObserver`, for real:** changes to the tree and its attributes are reported.
+- **The kinds of element:** `HTMLHeadingElement`, `HTMLInputElement`, `SVGElement` and the rest, about 70. `instanceof` checks the tag; it used to be true for any node, and kinds left out were "not defined".
+- **Also new:** `AbortController` and `AbortSignal` (with `timeout` and `any`), `DOMException`, `EventTarget` as a class, `structuredClone`, `crypto.getRandomValues` and `randomUUID` (from Crimson's random numbers), `Blob`, `File`, `FormData`, `MessageChannel`, `window.postMessage`, `TextEncoder`/`TextDecoder`, `<template>.content`, `URL.canParse`/`URL.parse`, `DOMRect`, `PerformanceObserver`, and the missing event kinds (`PromiseRejectionEvent` and others).
+- **`el.attributes`** can be asked by name too (`attributes['id']`), as jQuery 1 does.
+- **A small `Intl`** (QuickJS has none): English dates, numbers, plurals, relative times and lists.
+- `<video>`/`<audio>` refuse to play (as a browser refuses autoplay), and `<canvas>` has no drawing context: sites handle both.
+- **Why BBC's scripts were slow:** without `PromiseRejectionEvent`, the core-js library swapped the engine's own Promise for its slower copy.
+
+**Memory** (`apps/libmyos.c`):
+- **A leak in the memory allocator:** when it needed a fresh 1 MB piece, it threw away the rest of the old one. With blocks of 64 KB and a header (128 KB, half of it wasted), a big site lost tens of MB each visit, and after a few visits the Browser asked to use more than 512 MB. The rest of the piece is now cut into free blocks, and the style and layout pools fit in 64 KB.
+- **Checked:** three GitHub visits in a row now leave 18 MB in use between pages each time (it grew about 36 MB per visit).
+- **about:memory** shows where the Browser's memory is, and each page's line on about:console says how much is in use.
+
+**Checked in QEMU:**
+- **The scripts test page** (`tests/web/scripts.html`): all 28 boxes are green (in V4, 5 of its 14 were red).
+- **GitHub's front page:** its scripts run to the end with no errors (React, its custom elements, modules), in about 10 s.
+- **BBC News:** its scripts finish with no errors in about 3.5 s (18 s, 2 errors in V4).
+- **No changes elsewhere:** the selectors, hiding, values, flex, grid and at-rules pages pass as in V4; Hacker News, Wikipedia and DuckDuckGo's HTML results look as before.
+- **Esc** stops a script that loops forever (`tests/web/endless-script.html`).
+
+**Not done yet** (on the list):
+- **GitHub's big heading** wraps inside a word: the animation library measures each word with Crimson's layout.
+- **DuckDuckGo's main site** is still blank: jQuery now starts, but its later scripts stop on other errors. (Its captcha page wasn't checked here: it only comes when DuckDuckGo suspects a bot.)
+- **The layout work from V4's list:** Wikipedia's infobox, `z-index`, `overflow` clipping, `translate()`, grid areas, ellipsis, GitHub's repository sidebar.
+- **CNN** (not checked here).

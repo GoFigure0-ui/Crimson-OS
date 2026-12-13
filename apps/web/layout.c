@@ -47,7 +47,8 @@ static int item(int kind, int x, int y, int w, int h, unsigned color, struct dom
 
 static unsigned char *store(int n) {
     if (!L->mem || L->mem->used + n > L->mem->size) {
-        int size = n > 65536 ? n : 65536;
+        int room = 65536 - (int)sizeof(struct layout_block);      /* (Ed10 V5: header and all in 64 KB, not a 128 KB block) */
+        int size = n > room ? n : room;
         struct layout_block *b = malloc(sizeof *b + (size_t)size);
         if (!b) return 0;
         b->next = L->mem; b->used = 0; b->size = size;

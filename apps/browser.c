@@ -61,6 +61,7 @@ static const unsigned char *font;
 static struct web_page pg, res;            /* pages; their pictures and stylesheets */
 
 /* ---------- Tabs ---------- */
+struct kept_sheet { char *url, *text; long len; };   /* (Ed10 V5) a linked stylesheet, as it came */
 struct tab {
     char url[1100], title[160], base[1100];
     struct dom_node *dom;
@@ -73,6 +74,9 @@ struct tab {
     int restyle_due, relayout_due;         /* (a script changed the page / a picture's shape: redo when there's time) */
     long restyled_at, restyle_cost;        /* (when, and how long it took, in ms) */
     struct js_page *js;                    /* its scripts' world (0 = none) */
+    struct kept_sheet *kept; int nkept;    /* (Ed10 V5) its linked stylesheets, to read again without fetching */
+    int sheets_due;                        /* (Ed10 V5) a script changed a <style> or <link>: read the styles again */
+    char load_status[300];                 /* (Ed10 V5) the bottom line as loading left it, while scripts run */
     long pic_ms, pic_kb;
     char **hist; int hist_n, hist_at, hist_room;
     long seen;
@@ -303,12 +307,21 @@ static void set_title(void) { char t[200]; snprintf(t, sizeof t, "%s", T->title[
 
 /* ---------- A page: tree, styles, layout ---------- */
 static void free_page(struct tab *t) {
+    /* (Ed10 V5) Forget the old page's elements first: the bottom line is
+       drawn while the next page loads, and it read hover's freed element
+       (the Browser's crashes since Ed10 V1, e.g. DuckDuckGo's captcha). */
+    if (t == T) {
+        hover = chosen = field = 0;
+        if (focus == F_FIELD) focus = F_PAGE;
+    }
     layout_free(&t->lay);
     js_page_free(t->js);
     t->js = 0;
     css_free(t->css);
     dom_free(t->dom);
     t->css = 0; t->dom = 0;
+    for (int i = 0; i < t->nkept; i++) { free(t->kept[i].url); free(t->kept[i].text); }
+    free(t->kept); t->kept = 0; t->nkept = 0; t->sheets_due = 0;
     t->laid_w = 0;
 }
 
@@ -340,9 +353,20 @@ static void relayout(struct tab *t) {
 
 static long t_parse, t_style, t_layout;     /* (timings, for the bottom line while testing) */
 static long t_scripts;
+static void stylesheets(struct tab *t, int fetch);
 static void restyle(struct tab *t) {
     if (!t->dom) return;
     long a = uptime_ms();
+    if (t->sheets_due) {                    /* (Ed10 V5) scripts changed the styles themselves */
+        char was[300];
+        int was_bad = t->bad;
+        snprintf(was, sizeof was, "%s", t->status);
+        css_free(t->css);
+        stylesheets(t, !t->internal && is_web(t->url));
+        t->sheets_due = 0;
+        snprintf(t->status, sizeof t->status, "%s", was);   /* (not "Getting the page's styles..." for good) */
+        t->bad = was_bad;
+    }
     css_compute(t->dom, t->css, view_w() / zoom(), view_h() / zoom());
     long b = uptime_ms();
     relayout(t);
@@ -388,9 +412,11 @@ static void stylesheets(struct tab *t, int fetch) {
     sheets_got = sheets_failed = sheets_skipped = 0;
     for (struct dom_node *n = t->dom; n; n = dom_next(n, t->dom)) {
         if (n->type != DOM_ELEMENT) continue;
-        if (!strcmp(n->tag, "style") && n->first && n->first->text) {
+        if (!strcmp(n->tag, "style") && n->first) {
             const char *media = dom_attr(n, "media");
-            if (!media || !strstr(media, "print")) css_add(t->css, n->first->text, (long)strlen(n->first->text), w);
+            if (media && strstr(media, "print")) continue;
+            if (!n->first->next) { if (n->first->text) css_add(t->css, n->first->text, (long)strlen(n->first->text), w); }
+            else { char *all = dom_text_content(n); if (all) { css_add(t->css, all, (long)strlen(all), w); free(all); } }  /* (a rule per text node, from scripts) */
         }
         if (fetch && !strcmp(n->tag, "link")) {
             const char *rel = dom_attr(n, "rel"), *href = dom_attr(n, "href"), *media = dom_attr(n, "media");
@@ -399,10 +425,28 @@ static void stylesheets(struct tab *t, int fetch) {
             char url[1100], m[200];
             if (!web_resolve(t->base[0] ? t->base : t->url, href, url, sizeof url) || !is_web(url)) continue;
             tried++;
+            int k = 0;
+            while (k < t->nkept && strcmp(t->kept[k].url, url)) k++;
+            if (k < t->nkept) {                                  /* (had it already) */
+                if (t->kept[k].text) { css_add(t->css, t->kept[k].text, t->kept[k].len, w); got++; bytes += t->kept[k].len; }
+                else sheets_failed++;
+                continue;
+            }
             snprintf(m, sizeof m, "Getting the page's styles (%d)...  (Esc stops)", tried);
             say(m, 0);
-            if (web_resource(url, t->url, &res, "text/css,*/*", 2L << 20) == 0) { css_add(t->css, res.body, res.body_len, w); got++; bytes += res.body_len; }
-            else if (res.stopped) break;
+            int ok = web_resource(url, t->url, &res, "text/css,*/*", 2L << 20) == 0;
+            if (!ok && res.stopped) break;
+            struct kept_sheet *ks = realloc(t->kept, (size_t)(t->nkept + 1) * sizeof *ks);
+            if (ks) {
+                t->kept = ks;
+                ks = &t->kept[t->nkept];
+                ks->url = strdup_(url);
+                ks->text = ok ? malloc((size_t)res.body_len + 1) : 0;
+                ks->len = ks->text ? res.body_len : 0;
+                if (ks->text) { memcpy(ks->text, res.body, (size_t)res.body_len); ks->text[res.body_len] = 0; }
+                if (ks->url) t->nkept++; else free(ks->text);
+            }
+            if (ok) { css_add(t->css, res.body, res.body_len, w); got++; bytes += res.body_len; }
             else sheets_failed++;
         }
     }
@@ -412,22 +456,24 @@ static void stylesheets(struct tab *t, int fetch) {
 static void page_title(void);
 
 /* The page's tree from HTML, styled and laid out. */
+static long mem_between;                    /* (Ed10 V5) memory in use once the last page was freed (for the console) */
 static void build_page(const char *html, long len, int internal) {
     free_page(T);
+    { long tk = 0, fr = 0, hd = 0; malloc_stats(&tk, &fr, &hd); mem_between = tk - fr - hd; }
     T->internal = internal;
     long t0 = uptime_ms();
     T->dom = dom_parse(html, len);
     t_parse = uptime_ms() - t0;
     if (!T->dom) T->dom = dom_parse("<p>Not enough memory for this page.", 33);
     T->ads = set.ads && !internal ? remove_ads(T->dom) : 0;
-    /* Scripts first (they may change the page): web pages only, if allowed. */
+    /* Scripts: web pages only, if allowed. (Ed10 V5) They run after the page is
+       shown, one at a time from the main loop (run_one_script). */
+    t_scripts = 0;
+    T->load_status[0] = 0;
     if (!internal && set.scripts && is_web(T->url)) {
-        say("Running the page's scripts...  (Esc stops)", 0);
-        long t0 = uptime_ms();
         T->js = js_page_new(T->dom, T->url);
-        if (T->js) js_run_scripts(T->js);
-        t_scripts = uptime_ms() - t0;
-    } else t_scripts = 0;
+        js_scripts_begin(T->js);
+    }
     page_title();
     struct dom_node *base = dom_find(T->dom, "base");
     if (base && dom_attr(base, "href")) web_resolve(T->url, dom_attr(base, "href"), T->base, sizeof T->base);
@@ -436,6 +482,7 @@ static void build_page(const char *html, long len, int internal) {
     for (struct dom_node *n = T->dom; n; n = dom_next(n, T->dom))
         if (n->type == DOM_ELEMENT && !strcmp(n->tag, "script") && n->first && n->first->text) T->script_bytes += (long)strlen(n->first->text);
     stylesheets(T, !internal && is_web(T->url));
+    js_styles_changed(T->js);                       /* (read just now: clears it) */
     T->awake = 1;
     T->edited = 0;
     T->scroll = 0;
@@ -943,14 +990,37 @@ static void page_report(void) {
     ab_show();
 }
 
-/* What scripts said (console.log, errors): the last 60 things. */
-static char console_lines[60][240];
+/* What scripts said (console.log, errors): the last 100 things.
+   (Ed10 V5: longer lines, so an error's whole place in the script shows.) */
+#define CONSOLE_N 100
+static char console_lines[CONSOLE_N][700];
 static int console_n, console_at;
+/* (Ed10 V5) about:memory: where the Browser's memory is. */
+static void page_memory(void) {
+    long taken = 0, waiting = 0, held = 0;
+    malloc_stats(&taken, &waiting, &held);
+    char line[400];
+    ab_start();
+    ab_add("<title>Memory</title><h1>The Browser's memory</h1><ul>");
+    snprintf(line, sizeof line, "<li>Taken from Crimson OS: %ld MB</li><li>In use: %ld MB</li><li>Freed, waiting to be used again: %ld MB</li>",
+             taken >> 20, (taken - waiting - held) >> 20, waiting >> 20);
+    ab_add(line);
+    if (held) { snprintf(line, sizeof line, "<li>Held back by --check-memory: %ld MB</li>", held >> 20); ab_add(line); }
+    snprintf(line, sizeof line, "<li>The script engine (all tabs): %ld MB</li>", js_memory() >> 20);
+    ab_add(line);
+    int awake = 0;
+    for (int i = 0; i < ntabs; i++) awake += tabs[i]->awake;
+    snprintf(line, sizeof line, "<li>Tabs: %d (%d awake)</li></ul><p class=dim>Freed memory is kept for blocks of its own size, "
+             "so \"taken\" doesn't go down when a page is left.</p>", ntabs, awake);
+    ab_add(line);
+    ab_show();
+}
+
 static void page_console(void) {
     ab_start();
     ab_add("<title>Console</title><h1>What scripts said</h1><p class=dim>Newest last. Errors are a page's own problems, or "
            "something the Browser doesn't do yet.</p><pre style=\"white-space:pre-wrap\">");
-    for (int i = 0; i < console_n; i++) { ab_esc(console_lines[(console_at + 60 - console_n + i) % 60]); ab_add("\n"); }
+    for (int i = 0; i < console_n; i++) { ab_esc(console_lines[(console_at + CONSOLE_N - console_n + i) % CONSOLE_N]); ab_add("\n"); }
     if (!console_n) ab_add("Nothing yet.");
     ab_add("</pre>");
     ab_show();
@@ -1329,9 +1399,12 @@ static void open_page(const char *where, const char *post, int remember) {
             } else
                 snprintf(T->status, sizeof T->status, "Not encrypted (http): others on the network could read or change it. %ld KB in %ld ms%s", kb, pg.ms, head);
             remember_visit();
-            char tm[200];                                      /* (how long each part took: on the console page) */
-            snprintf(tm, sizeof tm, "%s: reading %ld ms, scripts %ld ms (%d errors), styles %ld ms (%d rules), layout %ld ms",
-                     T->url, t_parse, t_scripts, js_errors(T->js), t_style, css_rule_count(T->css), t_layout);
+            char tm[1400];                                     /* (how long each part took: on the console page) */
+            long mem_taken = 0, mem_free = 0, mem_held = 0;
+            malloc_stats(&mem_taken, &mem_free, &mem_held);
+            snprintf(tm, sizeof tm, "%s: reading %ld ms, styles %ld ms (%d rules), layout %ld ms; memory %ld MB in use of %ld (%ld between pages)%s",
+                     T->url, t_parse, t_style, css_rule_count(T->css), t_layout, (mem_taken - mem_free - mem_held) >> 20, mem_taken >> 20, mem_between >> 20,
+                     js_scripts_pending(T->js) ? "; its scripts run next" : "");
             js_console(0, tm);
             /* (Ed10 V1) For about:page. */
             memset(&rep, 0, sizeof rep);
@@ -1632,6 +1705,7 @@ static void about(const char *want) {
     else if (!strcmp(page, "programs")) page_programs();
     else if (!strcmp(page, "cookies")) page_cookies();
     else if (!strcmp(page, "console")) page_console();
+    else if (!strcmp(page, "memory")) page_memory();
     else if (!strcmp(page, "page")) page_report();
     else show_problem("No such page", "The Browser has no page by that name.");
     snprintf(T->status, sizeof T->status, "The Browser's own page.");
@@ -1730,10 +1804,35 @@ static int after_scripts_when(int now) {
     const char *to = js_navigation(T->js, &replace);
     if (to) { char u[1100]; snprintf(u, sizeof u, "%s", to); open_page(u, 0, replace ? 2 : 1); return 1; }
     if (js_changed(T->js)) T->restyle_due = 1;
+    if (js_styles_changed(T->js)) T->sheets_due = T->restyle_due = 1;   /* (Ed10 V5) */
     if (T->restyle_due && now) { restyle(T); page_title(); set_title(); T->images = set.pictures; }
     return 0;
 }
 static int after_scripts(void) { return after_scripts_when(1); }
+
+static int catch_up(void);
+/* (Ed10 V5) The page's next script (see the main loop); after the last, its load events. */
+static void run_one_script(void) {
+    if (!T->load_status[0]) snprintf(T->load_status, sizeof T->load_status, "%s", T->status[0] ? T->status : " ");
+    say("Running the page's scripts...  (Esc stops them)", 0);
+    int more = js_run_next(T->js);
+    if (after_scripts_when(0)) return;                      /* (a script sent the page elsewhere) */
+    if (!more) {
+        snprintf(T->status, sizeof T->status, "%s", T->load_status);
+        char tm[1400];
+        long mem_taken = 0, mem_free = 0, mem_held = 0;
+        malloc_stats(&mem_taken, &mem_free, &mem_held);
+        snprintf(tm, sizeof tm, "%s: scripts %ld ms (%d errors); memory %ld MB in use of %ld (scripts %ld)", T->url, js_script_ms(T->js), js_errors(T->js),
+                 (mem_taken - mem_free - mem_held) >> 20, mem_taken >> 20, js_memory() >> 20);
+        js_console(0, tm);
+        if (!strcmp(rep.url, T->url)) { rep.script_ms = js_script_ms(T->js); rep.js_errors = js_errors(T->js); }
+        T->restyle_due = 1;
+    }
+    if (T->restyle_due && (!more || catch_up())) {                /* (show what they changed, now and then) */
+        if (!more) { restyle(T); page_title(); set_title(); T->images = set.pictures; }
+        draw_all();
+    } else show_status();
+}
 
 /* Background changes (scripts' timers, pictures' shapes), done when the Browser is idle,
    no more often than four times what they cost (and at most every 1/3 s). 1 = did it. */
@@ -2248,9 +2347,21 @@ static void js_alert(const char *m) { tell("This page says", m); draw_all(); }
 static int js_confirm(const char *m) { int r = ask_choice("This page asks", m, "OK|Cancel") == 0; draw_all(); return r; }
 static int js_prompt(const char *m, char *a, int max) { int r = ask_text("This page asks", m, a, max); draw_all(); return r; }
 static void js_console(int level, const char *m) {
-    snprintf(console_lines[console_at], sizeof console_lines[0], "%s%.220s", level == 2 ? "ERROR: " : level == 1 ? "warning: " : "", m);
-    console_at = (console_at + 1) % 60;
-    if (console_n < 60) console_n++;
+    snprintf(console_lines[console_at], sizeof console_lines[0], "%s%.680s", level == 2 ? "ERROR: " : level == 1 ? "warning: " : "", m);
+    console_at = (console_at + 1) % CONSOLE_N;
+    if (console_n < CONSOLE_N) console_n++;
+}
+/* (Ed10 V5) Asked while a script runs: was Esc pressed? (Anything else
+   waits, the newest mouse move or the first other thing.) */
+static int js_stop(void) {
+    struct event e;
+    while (!stashed || stash.type == EVENT_MOUSE_MOVE) {
+        if (!wait_event(&e, 0)) return 0;
+        if (e.type == EVENT_KEY && e.key == KEY_ESCAPE) return 1;
+        if (e.type == EVENT_MOUSE_DOWN && ui_inside(e.x, e.y, btn_x(2), 6, 30, 24)) return 1;    /* (the X button) */
+        stash = e; stashed = 1;
+    }
+    return 0;
 }
 static int js_rect(struct dom_node *n, int r[4]) {
     int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
@@ -2299,7 +2410,7 @@ int main(int argc, char **argv) {
     web_cookie_in = cookies_in;
     web_hide_ads = set.ads;
     js_hooks.fetch = js_fetch; js_hooks.alert = js_alert; js_hooks.confirm = js_confirm; js_hooks.prompt = js_prompt;
-    js_hooks.console = js_console; js_hooks.rect = js_rect; js_hooks.scroll = js_scroll; js_hooks.scroll_y = js_scroll_y;
+    js_hooks.console = js_console; js_hooks.stop = js_stop; js_hooks.rect = js_rect; js_hooks.scroll = js_scroll; js_hooks.scroll_y = js_scroll_y;
     js_hooks.viewport = js_viewport; js_hooks.cookie_get = js_cookie_get; js_hooks.cookie_set = js_cookie_set;
     struct tab *first = make_tab("about:start");
     if (!first || add_tab(first, 0) < 0) return 1;
@@ -2310,6 +2421,11 @@ int main(int argc, char **argv) {
     for (;;) {
         struct event e;
         int got;
+        /* (Ed10 V5) The page's scripts, one at a time, when you aren't doing something. */
+        if (T->awake && js_scripts_pending(T->js) && !stashed) {
+            if (wait_event(&stash, 0)) stashed = 1;
+            else { run_one_script(); continue; }
+        }
         long wait = T->images && set.pictures ? 0 : 1000, due = T->awake ? js_next_timer(T->js) : -1;
         if (due >= 0 && due < wait) wait = due;
         if ((T->restyle_due || T->relayout_due) && wait > 100) wait = 100;

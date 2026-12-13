@@ -26,21 +26,70 @@ struct js_page {
     struct dom_node *doc, *graveyard;
     char url[1100];
     int changed, errors;
+    int styles;                              /* (Ed10 V5) a <style> or <link> came, went or changed */
     char nav[1100];
     int nav_replace;
     struct timer *timers; int ntimers, timers_room, next_id;
     struct dom_node **wrapped; int nwrapped, wrapped_room;
     JSValue proto;
+    char **im_key, **im_val; int nim;        /* (Ed10 V5) the page's import map: "react" -> an address */
+    struct dom_node **queue; int nq, at;     /* (Ed10 V5) its scripts, run one at a time */
+    int started, loaded, inline_n;
+    long script_ms;                          /* (time spent in them, the network's not counted) */
 };
 
 static JSRuntime *rt;
 static JSClassID node_class;
 static long deadline;                        /* a script running past this is stopped */
-#define SCRIPT_MS 4000
+#define SCRIPT_MS 30000                      /* (Ed10 V5: 30 s, was 4: the page shows meanwhile, and Esc stops one sooner) */
+static int stop_now;                         /* (Ed10 V5) Esc: stop this script and the ones after it */
+static long asked_at;
 
-static int interrupt(JSRuntime *r, void *opaque) { (void)r; (void)opaque; return uptime_ms() > deadline; }
+static int interrupt(JSRuntime *r, void *opaque) {
+    (void)r; (void)opaque;
+    long now = uptime_ms();
+    if (now > deadline || stop_now) return 1;
+    if (js_hooks.stop && now - asked_at >= 100) { asked_at = now; if (js_hooks.stop()) { stop_now = 1; return 1; } }
+    return 0;
+}
 
 static struct js_page *page_of(JSContext *ctx) { return JS_GetContextOpaque(ctx); }
+
+/* ---------- The scripts' own stack (Ed10 V5) ----------
+   A program's stack is 256 KB, and the engine could use 160 KB of it:
+   React's deep trees (GitHub) ran out ("stack overflow"). Scripts now run
+   on a stack of their own, 8 MB reserved and given a page at a time as
+   it's used (Ed9 V7's growing stacks). Every way into the engine from
+   outside goes through on_js_stack. */
+#define JS_STACK (8L << 20)
+static unsigned long js_stack_lo, js_stack_top;
+void js_switch_stack(unsigned long top, void (*fn)(void *), void *arg);
+__asm__(".pushsection .text\n"
+        ".globl js_switch_stack\n"
+        "js_switch_stack:\n"                       /* (top, fn, arg): fn(arg) with the stack at top */
+        "    push %rbp\n"
+        "    mov %rsp, %rbp\n"
+        "    mov %rdi, %rsp\n"
+        "    and $-16, %rsp\n"
+        "    mov %rdx, %rdi\n"
+        "    call *%rsi\n"
+        "    mov %rbp, %rsp\n"
+        "    pop %rbp\n"
+        "    ret\n"
+        ".popsection\n");
+static void on_js_stack(void (*fn)(void *), void *arg) {
+    if (!js_stack_top && !js_stack_lo) {                    /* (the first time: make it) */
+        long base = vm_alloc(0, JS_STACK, VM_RESERVE | VM_STACK_REGION, VM_READ_WRITE);
+        if (base >= 0 && vm_alloc((unsigned long)base + JS_STACK - 65536, 65536, VM_COMMIT, VM_READ_WRITE) >= 0) {
+            js_stack_lo = (unsigned long)base;
+            js_stack_top = (unsigned long)base + JS_STACK - 64;
+        } else js_stack_lo = 1;                             /* (couldn't: the program's own stack, and the old limit) */
+    }
+    char here;
+    unsigned long sp = (unsigned long)&here;
+    if (!js_stack_top || (sp >= js_stack_lo && sp < js_stack_top)) fn(arg);   /* (already on it: called back from inside a script) */
+    else js_switch_stack(js_stack_top, fn, arg);
+}
 
 /* ---------- Nodes as objects ---------- */
 static JSValue wrap(JSContext *ctx, struct dom_node *n) {
@@ -65,6 +114,17 @@ static JSValue wrap(JSContext *ctx, struct dom_node *n) {
 static struct dom_node *node(JSValueConst v) { return JS_GetOpaque(v, node_class); }
 #define THIS_NODE struct dom_node *n = node(this_val); if (!n) return JS_ThrowTypeError(ctx, "not a node")
 static void changed(JSContext *ctx) { page_of(ctx)->changed = 1; }
+/* (Ed10 V5) Is a <style> or stylesheet <link> in n (or n in a <style>)? Then
+   the Browser reads the page's styles again. */
+static int styling(struct dom_node *n) {
+    if (!n) return 0;
+    if (n->type == DOM_TEXT) return n->parent && n->parent->type == DOM_ELEMENT && !strcmp(n->parent->tag, "style");
+    int seen = 0;
+    for (struct dom_node *k = n; k && seen < 5000; k = dom_next(k, n), seen++)
+        if (k->type == DOM_ELEMENT && (!strcmp(k->tag, "style") || !strcmp(k->tag, "link"))) return 1;
+    return 0;
+}
+static void styles_maybe(JSContext *ctx, struct dom_node *n) { if (styling(n)) page_of(ctx)->styles = 1; }
 
 static JSValue str(JSContext *ctx, const char *s) { return JS_NewString(ctx, s ? s : ""); }
 
@@ -74,9 +134,9 @@ static JSValue get_nodeName(JSContext *ctx, JSValueConst this_val) {
     THIS_NODE;
     if (n->type == DOM_TEXT) return str(ctx, "#text");
     if (n->type == DOM_DOCUMENT) return str(ctx, "#document");
-    char up[16];
+    char up[32];
     int i = 0;
-    for (; n->tag[i] && i < 15; i++) up[i] = (n->tag[i] >= 'a' && n->tag[i] <= 'z') ? (char)(n->tag[i] - 32) : n->tag[i];
+    for (; n->tag[i] && i < 31; i++) up[i] = (n->tag[i] >= 'a' && n->tag[i] <= 'z') ? (char)(n->tag[i] - 32) : n->tag[i];
     up[i] = 0;
     return str(ctx, up);
 }
@@ -110,9 +170,11 @@ static JSValue set_textContent(JSContext *ctx, JSValueConst this_val, JSValueCon
         char *c = malloc(len + 1);
         if (c) { memcpy(c, s, len + 1); free(n->text); n->text = c; }
     } else {
+        styles_maybe(ctx, n);
         drop_children(page_of(ctx), n);
         if (len) { struct dom_node *t = dom_new_text(s, (long)len); if (t) dom_append(n, t); }
     }
+    if (n->type == DOM_TEXT) styles_maybe(ctx, n);
     JS_FreeCString(ctx, s);
     changed(ctx);
     return JS_UNDEFINED;
@@ -124,7 +186,11 @@ static JSValue set_innerHTML(JSContext *ctx, JSValueConst this_val, JSValueConst
     size_t len;
     const char *s = JS_ToCStringLen(ctx, &len, v);
     if (!s) return JS_EXCEPTION;
-    if (n->type == DOM_ELEMENT || n->type == DOM_DOCUMENT) dom_set_inner_html(n, s, (long)len, page_of(ctx)->graveyard);
+    if (n->type == DOM_ELEMENT || n->type == DOM_DOCUMENT) {
+        styles_maybe(ctx, n);                                   /* (what goes) */
+        dom_set_inner_html(n, s, (long)len, page_of(ctx)->graveyard);
+        styles_maybe(ctx, n);                                   /* (what comes) */
+    }
     JS_FreeCString(ctx, s);
     changed(ctx);
     return JS_UNDEFINED;
@@ -145,6 +211,8 @@ static JSValue get_value(JSContext *ctx, JSValueConst this_val) {
         if (dom_attr(pick, "value")) return str(ctx, dom_attr(pick, "value"));
         char *t = dom_text_content(pick); JSValue v = str(ctx, t); free(t); return v;
     }
+    const char *t = dom_attr(n, "type");
+    if (!dom_attr(n, "value") && t && (!strcmp(t, "checkbox") || !strcmp(t, "radio"))) return str(ctx, "on");   /* (Ed10 V5, as browsers do) */
     return str(ctx, dom_attr(n, "value"));
 }
 static JSValue set_value(JSContext *ctx, JSValueConst this_val, JSValueConst v) {
@@ -192,6 +260,7 @@ static JSValue fn_setAttribute(JSContext *ctx, JSValueConst this_val, int argc, 
         for (; k[i] && i < 63; i++) low[i] = (k[i] >= 'A' && k[i] <= 'Z') ? (char)(k[i] + 32) : k[i];
         low[i] = 0;
         dom_set_attr(n, low, v);
+        if (!strcmp(n->tag, "link") || !strcmp(n->tag, "style")) page_of(ctx)->styles = 1;
         if (!strcmp(low, "value") && !strcmp(n->tag, "input")) { free(n->value); n->value = 0; }
     }
     JS_FreeCString(ctx, k); JS_FreeCString(ctx, v);
@@ -219,6 +288,7 @@ static JSValue insert(JSContext *ctx, struct dom_node *parent, JSValueConst chil
     struct dom_node *c = node(childv);
     if (!c) return JS_ThrowTypeError(ctx, "not a node");
     if (is_ancestor(c, parent)) return JS_ThrowTypeError(ctx, "can't put a node inside itself");
+    styles_maybe(ctx, c);
     if (c->type == DOM_ELEMENT && !strcmp(c->tag, "#fragment")) {    /* a fragment: its children move */
         while (c->first) { struct dom_node *k = c->first; dom_remove(k); dom_insert_before(parent, k, before); }
     } else dom_insert_before(parent, c, before);
@@ -236,6 +306,7 @@ static JSValue fn_removeChild(JSContext *ctx, JSValueConst this_val, int argc, J
     THIS_NODE; (void)argc;
     struct dom_node *c = node(argv[0]);
     if (!c || c->parent != n) return JS_ThrowTypeError(ctx, "not a child of this node");
+    styles_maybe(ctx, c);
     dom_remove(c);
     dom_append(page_of(ctx)->graveyard, c);
     changed(ctx);
@@ -249,6 +320,7 @@ static JSValue fn_replaceChild(JSContext *ctx, JSValueConst this_val, int argc, 
     JSValue r = insert(ctx, n, argv[0], old);
     if (JS_IsException(r)) return r;
     JS_FreeValue(ctx, r);
+    styles_maybe(ctx, old);
     dom_remove(old);
     dom_append(page_of(ctx)->graveyard, old);
     return JS_DupValue(ctx, argv[1]);
@@ -535,6 +607,27 @@ static JSValue g_viewport(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     JS_SetPropertyUint32(ctx, a, 1, JS_NewInt32(ctx, h));
     return a;
 }
+/* (Ed10 V5) for crypto.getRandomValues: n random bytes, as an array of numbers */
+static JSValue g_randomBytes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val; (void)argc;
+    int32_t n = 0;
+    JS_ToInt32(ctx, &n, argv[0]);
+    if (n < 0 || n > 65536) return JS_ThrowRangeError(ctx, "at most 65536 random bytes at once");
+    unsigned char *b = malloc((size_t)n + 1);
+    if (!b) return JS_ThrowOutOfMemory(ctx);
+    static int warned;
+    for (int at = 0; at < n; at += 4096) {             /* (4096 at a time) */
+        int k = n - at < 4096 ? n - at : 4096;
+        if (random_bytes(b + at, k) < 0) {             /* no generator in this CPU: a weak stand-in, and a warning */
+            for (int i = 0; i < k; i++) b[at + i] = (unsigned char)(random_number() ^ (unsigned)uptime_ms());
+            if (!warned && js_hooks.console) { warned = 1; js_hooks.console(1, "This computer's CPU has no random number generator: crypto.getRandomValues isn't secure here."); }
+        }
+    }
+    JSValue a = JS_NewArray(ctx);
+    for (int i = 0; i < n; i++) JS_SetPropertyUint32(ctx, a, (uint32_t)i, JS_NewInt32(ctx, b[i]));
+    free(b);
+    return a;
+}
 static JSValue g_changed(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) { (void)this_val; (void)argc; (void)argv; changed(ctx); return JS_UNDEFINED; }
 
 static const JSCFunctionListEntry global_funcs[] = {
@@ -552,6 +645,7 @@ static const JSCFunctionListEntry global_funcs[] = {
     JS_CFUNC_DEF("__scroll", 1, g_scroll),
     JS_CFUNC_DEF("__viewport", 0, g_viewport),
     JS_CFUNC_DEF("__changed", 0, g_changed),
+    JS_CFUNC_DEF("__randomBytes", 1, g_randomBytes),
 };
 
 /* ---------- Running code ---------- */
@@ -561,8 +655,8 @@ static void report(JSContext *ctx, const char *where) {
     const char *s = JS_ToCString(ctx, e);
     JSValue stack = JS_IsObject(e) ? JS_GetPropertyStr(ctx, e, "stack") : JS_UNDEFINED;
     const char *st = JS_IsUndefined(stack) ? 0 : JS_ToCString(ctx, stack);
-    char m[600];
-    snprintf(m, sizeof m, "%s: %s%s%.300s", where, s ? s : "error", st ? "\n" : "", st ? st : "");
+    char m[1400];
+    snprintf(m, sizeof m, "%s: %s%s%.900s", where, s ? s : "error", st ? "\n" : "", st ? st : "");
     if (js_hooks.console) js_hooks.console(2, m);
     JS_FreeCString(ctx, s); JS_FreeCString(ctx, st);
     JS_FreeValue(ctx, stack); JS_FreeValue(ctx, e);
@@ -579,11 +673,129 @@ static void jobs(JSContext *ctx) {
 }
 
 static void run(struct js_page *p, const char *code, long len, const char *name) {
-    deadline = uptime_ms() + SCRIPT_MS;
+    long t0 = uptime_ms();
+    deadline = t0 + SCRIPT_MS;
     JSValue v = JS_Eval(p->ctx, code, (size_t)len, name, JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(v)) report(p->ctx, name);
     JS_FreeValue(p->ctx, v);
     jobs(p->ctx);
+    long took = uptime_ms() - t0;
+    if (took >= 500 && js_hooks.console) {             /* (Ed10 V5) which scripts are slow */
+        char m[300];
+        snprintf(m, sizeof m, "%ld ms, %ld KB: %.200s", took, len / 1024, name);
+        js_hooks.console(1, m);
+    }
+}
+
+/* ---------- Module scripts (Ed10 V5) ---------- */
+/* import "x": x found from the importing script's address (or the page's). */
+static char *mod_normalize(JSContext *ctx, const char *base, const char *name, void *opaque) {
+    (void)opaque;
+    struct js_page *p = page_of(ctx);
+    /* The import map first: an exact name, or the longest "prefix/". */
+    int best = -1;
+    size_t best_len = 0;
+    for (int i = 0; i < p->nim; i++) {
+        size_t kl = strlen(p->im_key[i]);
+        if (!strcmp(name, p->im_key[i])) { best = i; best_len = kl; break; }
+        if (kl && p->im_key[i][kl - 1] == '/' && !strncmp(name, p->im_key[i], kl) && kl > best_len) { best = i; best_len = kl; }
+    }
+    if (best >= 0) {
+        char mapped[1100], to[1100];
+        snprintf(mapped, sizeof mapped, "%s%s", p->im_val[best], name + best_len);
+        if (web_resolve(p->url, mapped, to, sizeof to) && starts_with_http(to)) return js_strdup(ctx, to);
+    }
+    if (!(name[0] == '/' || !strncmp(name, "./", 2) || !strncmp(name, "../", 3) || starts_with_http(name))) {
+        JS_ThrowTypeError(ctx, "can't import \"%.200s\": a bare name (import maps aren't supported)", name);
+        return 0;
+    }
+    char to[1100];
+    if (!web_resolve(base && starts_with_http(base) ? base : p->url, name, to, sizeof to) || !starts_with_http(to)) {
+        JS_ThrowTypeError(ctx, "can't import \"%.200s\"", name);
+        return 0;
+    }
+    return js_strdup(ctx, to);
+}
+static void set_meta(JSContext *ctx, JSValueConst fn, const char *url) {
+    JSModuleDef *m = JS_VALUE_GET_PTR(fn);
+    JSValue meta = JS_GetImportMeta(ctx, m);
+    if (JS_IsObject(meta)) JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, url));
+    JS_FreeValue(ctx, meta);
+}
+static JSModuleDef *mod_load(JSContext *ctx, const char *name, void *opaque) {
+    (void)opaque;
+    char *text = 0, ctype[100];
+    long len = 0;
+    int status = 0;
+    long left = deadline - uptime_ms();
+    int r = js_hooks.fetch ? js_hooks.fetch(name, "GET", 0, &text, &len, &status, ctype, sizeof ctype) : -1;
+    deadline = uptime_ms() + left;                      /* (waiting for the network doesn't count) */
+    if (r || status < 200 || status >= 300 || !text) {
+        free(text);
+        JS_ThrowTypeError(ctx, "couldn't fetch the module %.300s", name);
+        return 0;
+    }
+    JSValue fn = JS_Eval(ctx, text, (size_t)len, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(text);
+    if (JS_IsException(fn)) return 0;
+    set_meta(ctx, fn, name);
+    JSModuleDef *m = JS_VALUE_GET_PTR(fn);
+    JS_FreeValue(ctx, fn);
+    return m;
+}
+/* <script type="importmap">{"imports": {...}}</script> (its "scopes" aren't used). */
+static void import_map(struct js_page *p, const char *text) {
+    JSValue j = JS_ParseJSON(p->ctx, text, strlen(text), "the import map");
+    if (JS_IsException(j)) { report(p->ctx, "the page's import map"); return; }
+    JSValue im = JS_GetPropertyStr(p->ctx, j, "imports");
+    JSPropertyEnum *props = 0;
+    uint32_t np = 0;
+    if (JS_IsObject(im) && JS_GetOwnPropertyNames(p->ctx, &props, &np, im, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+        for (uint32_t i = 0; i < np && p->nim < 2000; i++) {
+            const char *k = JS_AtomToCString(p->ctx, props[i].atom);
+            JSValue v = JS_GetProperty(p->ctx, im, props[i].atom);
+            const char *vs = JS_IsString(v) ? JS_ToCString(p->ctx, v) : 0;
+            if (k && vs) {
+                char **mk = realloc(p->im_key, (size_t)(p->nim + 1) * sizeof *mk), **mv = mk ? realloc(p->im_val, (size_t)(p->nim + 1) * sizeof *mv) : 0;
+                if (mk) p->im_key = mk;
+                if (mv) {
+                    p->im_val = mv;
+                    p->im_key[p->nim] = malloc(strlen(k) + 1); p->im_val[p->nim] = malloc(strlen(vs) + 1);
+                    if (p->im_key[p->nim] && p->im_val[p->nim]) { strcpy(p->im_key[p->nim], k); strcpy(p->im_val[p->nim], vs); p->nim++; }
+                    else { free(p->im_key[p->nim]); free(p->im_val[p->nim]); }
+                }
+            }
+            JS_FreeCString(p->ctx, k); JS_FreeCString(p->ctx, vs); JS_FreeValue(p->ctx, v);
+        }
+        JS_FreePropertyEnum(p->ctx, props, np);
+    }
+    JS_FreeValue(p->ctx, im);
+    JS_FreeValue(p->ctx, j);
+}
+
+/* A module script: compiled, its imports fetched, then run. */
+static void run_module(struct js_page *p, const char *code, long len, const char *name, const char *url) {
+    long t0 = uptime_ms();
+    deadline = t0 + SCRIPT_MS;
+    JSValue fn = JS_Eval(p->ctx, code, (size_t)len, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(fn)) { report(p->ctx, url); return; }
+    set_meta(p->ctx, fn, url);
+    JSValue r = JS_EvalFunction(p->ctx, fn);
+    if (JS_IsException(r)) report(p->ctx, url);
+    else {
+        jobs(p->ctx);
+        if (JS_IsObject(r) && JS_PromiseState(p->ctx, r) == JS_PROMISE_REJECTED) {
+            JS_Throw(p->ctx, JS_PromiseResult(p->ctx, r));
+            report(p->ctx, url);
+        }
+    }
+    JS_FreeValue(p->ctx, r);
+    long took = uptime_ms() - t0;
+    if (took >= 500 && js_hooks.console) {
+        char m[300];
+        snprintf(m, sizeof m, "%ld ms (a module and its imports): %.200s", took, url);
+        js_hooks.console(1, m);
+    }
 }
 
 /* Calls a function the prelude defined: f(args...). */
@@ -602,13 +814,15 @@ static JSValue call_global(struct js_page *p, const char *fname, int argc, JSVal
     return r;
 }
 
-struct js_page *js_page_new(struct dom_node *doc, const char *url) {
+static struct js_page *js_page_new_here(struct dom_node *doc, const char *url) {
     if (!rt) {
         rt = JS_NewRuntime();
         if (!rt) return 0;
         JS_SetMemoryLimit(rt, 256u << 20);
-        JS_SetMaxStackSize(rt, 160 * 1024);
+        JS_UpdateStackTop(rt);                          /* (on the scripts' own stack, if it was made: see on_js_stack) */
+        JS_SetMaxStackSize(rt, js_stack_top ? JS_STACK - (512L << 10) : 160 * 1024);
         JS_SetInterruptHandler(rt, interrupt, 0);
+        JS_SetModuleLoaderFunc(rt, mod_normalize, mod_load, 0);
         JS_NewClassID(&node_class);
         JSClassDef def = { "Node", 0, 0, 0, 0 };
         JS_NewClass(rt, node_class, &def);
@@ -633,7 +847,7 @@ struct js_page *js_page_new(struct dom_node *doc, const char *url) {
     return p;
 }
 
-void js_page_free(struct js_page *p) {
+static void js_page_free_here(struct js_page *p) {
     if (!p) return;
     for (int i = 0; i < p->ntimers; i++) { JS_FreeValue(p->ctx, p->timers[i].fn); JS_FreeValue(p->ctx, p->timers[i].args); }
     free(p->timers);
@@ -643,6 +857,8 @@ void js_page_free(struct js_page *p) {
         if (v) { JS_SetOpaque(*v, 0); JS_FreeValue(p->ctx, *v); free(v); n->js = 0; }
     }
     free(p->wrapped);
+    for (int i = 0; i < p->nim; i++) { free(p->im_key[i]); free(p->im_val[i]); }
+    free(p->im_key); free(p->im_val);
     JS_FreeValue(p->ctx, p->proto);
     JS_FreeContext(p->ctx);
     JS_RunGC(rt);
@@ -651,7 +867,9 @@ void js_page_free(struct js_page *p) {
 }
 
 struct dom_node *js_graveyard(struct js_page *p) { return p ? p->graveyard : 0; }
+long js_memory(void) { if (!rt) return 0; JSMemoryUsage u; JS_ComputeMemoryUsage(rt, &u); return (long)u.malloc_size; }
 int js_errors(struct js_page *p) { return p ? p->errors : 0; }
+int js_styles_changed(struct js_page *p) { if (!p) return 0; int c = p->styles; p->styles = 0; return c; }
 int js_changed(struct js_page *p) { if (!p) return 0; int c = p->changed; p->changed = 0; return c; }
 const char *js_navigation(struct js_page *p, int *replace) {
     if (!p || !p->nav[0]) return 0;
@@ -662,48 +880,82 @@ const char *js_navigation(struct js_page *p, int *replace) {
     return to;
 }
 
-void js_run_scripts(struct js_page *p) {
+/* (Ed10 V5) The page's scripts, one at a time: js_scripts_begin makes the
+   list, and the Browser calls js_run_next between the things you do, so the
+   page is shown and usable while its scripts run. */
+static void js_scripts_begin_here(struct js_page *p) {
     if (!p) return;
-    /* The scripts, in page order (as a list first: scripts may change the page). */
-    struct dom_node **list = 0;
-    int n = 0, room = 0;
+    /* The scripts, in page order (as a list first: scripts may change the page):
+       classic ones, then the modules, which wait for the page like defer. */
+    int room = 0;
+    for (int pass = 0; pass < 2; pass++)
     for (struct dom_node *k = p->doc; k; k = dom_next(k, p->doc)) {
         if (k->type != DOM_ELEMENT || strcmp(k->tag, "script")) continue;
         const char *type = dom_attr(k, "type");
+        if (type && !strcmp(type, "importmap")) { if (!pass && k->first && k->first->text) import_map(p, k->first->text); continue; }
         if (type && *type && !strstr(type, "javascript") && !strstr(type, "ecmascript") && strcmp(type, "module")) continue;
-        if (n == room) { room = room ? room * 2 : 32; struct dom_node **m = realloc(list, (size_t)room * sizeof *m); if (!m) break; list = m; }
-        list[n++] = k;
+        if (dom_attr(k, "nomodule")) continue;                  /* (modules run, so their stand-ins needn't) */
+        if ((type && !strcmp(type, "module")) != pass) continue;
+        if (p->nq == room) { room = room ? room * 2 : 32; struct dom_node **m = realloc(p->queue, (size_t)room * sizeof *m); if (!m) break; p->queue = m; }
+        p->queue[p->nq++] = k;
     }
+    p->started = 1;
+}
+int js_scripts_pending(struct js_page *p) { return p && p->started && !p->loaded; }
+long js_script_ms(struct js_page *p) { return p ? p->script_ms : 0; }
+
+/* Runs the next script (or, after the last, the load events). 1 = there's more. */
+static int js_run_next_here(struct js_page *p) {
+    if (!js_scripts_pending(p)) return 0;
+    long t0 = uptime_ms();
+    if (p->at >= p->nq || p->nav[0] || stop_now) {
+        if (!stop_now && !p->nav[0]) call_global(p, "__loaded", 0, 0);
+        stop_now = 0;
+        p->loaded = 1;
+        free(p->queue); p->queue = 0;
+        p->script_ms += uptime_ms() - t0;
+        return 0;
+    }
+    struct dom_node *s = p->queue[p->at++];
     JSValue g = JS_GetGlobalObject(p->ctx);
-    for (int i = 0; i < n; i++) {
-        struct dom_node *s = list[i];
-        if (p->nav[0]) break;                                   /* it's going elsewhere */
-        JS_SetPropertyStr(p->ctx, g, "__currentScript", wrap(p->ctx, s));
-        const char *src = dom_attr(s, "src"), *type = dom_attr(s, "type");
-        int module = type && !strcmp(type, "module");
-        if (src && *src) {
-            char to[1100];
-            if (!web_resolve(p->url, src, to, sizeof to) || !starts_with_http(to) || !js_hooks.fetch) continue;
+    const char *src = dom_attr(s, "src"), *type = dom_attr(s, "type");
+    int module = type && !strcmp(type, "module");
+    JS_SetPropertyStr(p->ctx, g, "__currentScript", module ? JS_NULL : wrap(p->ctx, s));
+    if (src && *src) {
+        char to[1100];
+        if (web_resolve(p->url, src, to, sizeof to) && starts_with_http(to) && js_hooks.fetch) {
             char *text = 0, ctype[100];
-            long len = 0;
+            long len = 0, f0 = uptime_ms();
             int status = 0;
-            if (js_hooks.fetch(to, "GET", 0, &text, &len, &status, ctype, sizeof ctype) == 0 && status >= 200 && status < 300 && text) {
-                if (module) { char m[200]; snprintf(m, sizeof m, "skipped a module script (%.120s)", to); if (js_hooks.console) js_hooks.console(1, m); }
+            int r = js_hooks.fetch(to, "GET", 0, &text, &len, &status, ctype, sizeof ctype);
+            t0 += uptime_ms() - f0;                             /* (the network's time isn't the script's) */
+            if (r == 0 && status >= 200 && status < 300 && text) {
+                if (module) run_module(p, text, len, to, to);
                 else run(p, text, len, to);
             }
             free(text);
-        } else if (s->first && s->first->text && !module) {
-            run(p, s->first->text, (long)strlen(s->first->text), "a script in the page");
         }
+    } else if (s->first && s->first->text) {
+        if (module) {
+            char name[1200];                                    /* (each its own name: modules are kept by name) */
+            snprintf(name, sizeof name, "%s#module-in-page-%d", p->url, ++p->inline_n);
+            run_module(p, s->first->text, (long)strlen(s->first->text), name, p->url);
+        } else run(p, s->first->text, (long)strlen(s->first->text), "a script in the page");
     }
     JS_SetPropertyStr(p->ctx, g, "__currentScript", JS_NULL);
     JS_FreeValue(p->ctx, g);
-    free(list);
-    call_global(p, "__loaded", 0, 0);
+    p->script_ms += uptime_ms() - t0;
+    return 1;
 }
 
-int js_dispatch(struct js_page *p, struct dom_node *n, const char *type) {
+void js_run_scripts(struct js_page *p) {
+    js_scripts_begin(p);
+    while (js_run_next(p)) {}
+}
+
+static int js_dispatch_here(struct js_page *p, struct dom_node *n, const char *type) {
     if (!p || !n) return 0;
+    if (!js_scripts_pending(p)) stop_now = 0;
     JSValue args[2] = { wrap(p->ctx, n), JS_NewString(p->ctx, type) };
     JSValue r = call_global(p, "__dispatch", 2, args);
     JS_FreeValue(p->ctx, args[0]);
@@ -714,14 +966,15 @@ int js_dispatch(struct js_page *p, struct dom_node *n, const char *type) {
 }
 
 long js_next_timer(struct js_page *p) {
-    if (!p || !p->ntimers) return -1;
+    if (!p || !p->ntimers || js_scripts_pending(p)) return -1;   /* (timers wait for the page's scripts) */
     long now = uptime_ms(), best = -1;
     for (int i = 0; i < p->ntimers; i++) { long d = p->timers[i].due - now; if (d < 0) d = 0; if (best < 0 || d < best) best = d; }
     return best;
 }
 
-void js_run_timers(struct js_page *p) {
+static void js_run_timers_here(struct js_page *p) {
     if (!p) return;
+    stop_now = 0;                                   /* (an Esc earlier was for something else) */
     long now = uptime_ms();
     for (int round = 0; round < 50; round++) {
         int i, found = -1;
@@ -758,3 +1011,18 @@ void js_run_timers(struct js_page *p) {
         jobs(p->ctx);
     }
 }
+
+/* ---------- The ways in, each on the scripts' stack (Ed10 V5) ---------- */
+struct js_call { struct js_page *p; struct dom_node *n; const char *s; long r; };
+static void c_new(void *a) { struct js_call *c = a; c->p = js_page_new_here(c->n, c->s); }
+static void c_free(void *a) { js_page_free_here(((struct js_call *)a)->p); }
+static void c_begin(void *a) { js_scripts_begin_here(((struct js_call *)a)->p); }
+static void c_next(void *a) { struct js_call *c = a; c->r = js_run_next_here(c->p); }
+static void c_dispatch(void *a) { struct js_call *c = a; c->r = js_dispatch_here(c->p, c->n, c->s); }
+static void c_timers(void *a) { js_run_timers_here(((struct js_call *)a)->p); }
+struct js_page *js_page_new(struct dom_node *doc, const char *url) { struct js_call c = { 0, doc, url, 0 }; on_js_stack(c_new, &c); return c.p; }
+void js_page_free(struct js_page *p) { struct js_call c = { p, 0, 0, 0 }; if (p) on_js_stack(c_free, &c); }
+void js_scripts_begin(struct js_page *p) { struct js_call c = { p, 0, 0, 0 }; if (p) on_js_stack(c_begin, &c); }
+int  js_run_next(struct js_page *p) { struct js_call c = { p, 0, 0, 0 }; if (!p) return 0; on_js_stack(c_next, &c); return (int)c.r; }
+int  js_dispatch(struct js_page *p, struct dom_node *n, const char *type) { struct js_call c = { p, n, type, 0 }; if (!p || !n) return 0; on_js_stack(c_dispatch, &c); return (int)c.r; }
+void js_run_timers(struct js_page *p) { struct js_call c = { p, 0, 0, 0 }; if (p) on_js_stack(c_timers, &c); }

@@ -15,7 +15,7 @@ struct web_image;
 
 struct dom_node {
     int type;
-    char tag[16];                         /* elements: lower case, e.g. "div" */
+    char tag[32];                         /* elements: lower case, e.g. "div" (Ed10 V5: 31 letters, was 15: custom elements' names are long) */
     struct dom_attr *attrs;
     int nattrs, attrs_room;
     char *text;                           /* text nodes (and script/style contents) */

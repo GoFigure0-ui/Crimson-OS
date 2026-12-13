@@ -19,10 +19,25 @@ function tryit(id, f) { try { if (f()) pass(id); } catch (e) { console.log(id + 
 <div class="t" id="j8">8. &lt;template&gt; content cloned</div>
 <div class="t" id="j9" data-ok="yes">9. dataset</div>
 <div class="t" id="j10">10. CustomEvent</div>
-<div class="t" id="j11">11. URL and URLSearchParams</div>
+<div class="t" id="j11">11. URL and URLSearchParams (V5: and URL.canParse, URL.parse)</div>
 <div class="t" id="j12">12. TextEncoder / TextDecoder</div>
 <div class="t" id="j13">13. Promise.allSettled, async/await</div>
 <div class="t" id="j14">14. a 3-second busy script doesn't freeze the page (it ends green)</div>
+<div class="t" id="j15">15. (V5) a rule added with sheet.insertRule while loading</div>
+<div class="t" id="j16">16. (V5) a rule added with insertRule a second after loading</div>
+<div class="t" id="j17">17. (V5) the page's &lt;style&gt; taken out and put back by script, after loading (CSS-in-JS)</div>
+<div class="t" id="j18">18. (V5) document.styleSheets and ownerNode</div>
+<div class="t" id="j19">19. (V5) import by a name from an import map</div>
+<div class="t" id="j20">20. (V5) AbortController, AbortSignal.timeout</div>
+<div class="t" id="j21">21. (V5) custom elements: &lt;x-box&gt; upgraded, connected, attributes watched<x-box id="xb" mode="a"></x-box></div>
+<div class="t" id="j22">22. (V5) Intl: numbers, dates, plurals</div>
+<div class="t" id="j23">23. (V5) structuredClone, crypto.randomUUID</div>
+<div class="t" id="j24">24. (V5) FormData from a form<form id="f24"><input name="a" value="1"><input type="checkbox" name="b" checked><input type="checkbox" name="c"></form></div>
+<div class="t" id="j25">25. (V5) MessageChannel</div>
+<div class="t" id="j26">26. (V5) a custom element with a long name (31 letters)</div>
+<div class="t" id="j27">27. (V5) instanceof HTMLHeadingElement / HTMLInputElement / Text, by kind</div>
+<div class="t" id="j28">28. (V5) a function calling itself 3000 deep (scripts have their own 8 MB stack now)</div>
+<style id="ssr17">#j17 { background: #080; }</style>
 <template id="tpl"><span class="from-template">x</span></template>
 <script>
 pass("j1");
@@ -42,10 +57,70 @@ tryit("j7", function () {
 tryit("j8", function () { var c = document.getElementById("tpl").content.cloneNode(true); return c.querySelector(".from-template") != null; });
 tryit("j9", function () { return document.getElementById("j9").dataset.ok === "yes"; });
 tryit("j10", function () { var ok = false; document.addEventListener("hi", function (e) { ok = e.detail === 7; }); document.dispatchEvent(new CustomEvent("hi", { detail: 7 })); return ok; });
-tryit("j11", function () { var u = new URL("https://a.example/x?y=1&z=2"); return u.host === "a.example" && new URLSearchParams(u.search).get("z") === "2"; });
+tryit("j11", function () { var u = new URL("https://a.example/x?y=1&z=2"); return u.host === "a.example" && new URLSearchParams(u.search).get("z") === "2" &&
+  URL.canParse("https://b.example/") && !URL.canParse("/relative") && URL.parse("x", "https://c.example/a/").href === "https://c.example/a/x" && URL.parse("nope") === null; });
 tryit("j12", function () { return new TextDecoder().decode(new TextEncoder().encode("hé")) === "hé"; });
 tryit("j13", function () { (async function () { var r = await Promise.allSettled([Promise.resolve(1), Promise.reject(2)]); if (r[1].status === "rejected") pass("j13"); })(); return false; });
+tryit("j15", function () { var s = document.createElement("style"); document.head.appendChild(s); s.sheet.insertRule("#j15 { background: #080 }", 0); return false; });
+setTimeout(function () { var s = document.createElement("style"); document.head.appendChild(s); s.sheet.insertRule("#j16 { background: #080 }", 0); }, 1000);
+setTimeout(function () {
+  var old = document.getElementById("ssr17"), text = old.textContent;
+  old.parentNode.removeChild(old);
+  var s = document.createElement("style"); document.head.appendChild(s);
+  s.appendChild(document.createTextNode(""));
+  s.sheet.insertRule(text, s.sheet.cssRules.length);
+}, 1200);
+tryit("j20", function () {
+  var c = new AbortController(), seen = false; c.signal.addEventListener("abort", function () { seen = true; }); c.abort();
+  var t = AbortSignal.timeout(50); t.onabort = function () { if (seen && c.signal.reason.name === "AbortError" && t.reason.name === "TimeoutError") pass("j20"); };
+  return false;
+});
+tryit("j21", function () {
+  var log = [];
+  class XBox extends HTMLElement {
+    static get observedAttributes() { return ["mode"]; }
+    constructor() { super(); log.push("made"); }
+    connectedCallback() { log.push("in"); }
+    attributeChangedCallback(k, o, v) { log.push(k + "=" + v); }
+  }
+  customElements.define("x-box", XBox);
+  var el = document.getElementById("xb");
+  el.setAttribute("mode", "b");
+  var made = document.createElement("x-box"); document.body.appendChild(made);
+  return el instanceof XBox && log.join(",") === "made,mode=a,in,mode=b,made,in" && made instanceof XBox;
+});
+tryit("j22", function () {
+  return new Intl.NumberFormat("en-US").format(1234567.891) === "1,234,567.891" &&
+         new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric" }).format(new Date(2026, 11, 12)) === "Dec 12, 2026" &&
+         new Intl.PluralRules("en-US").select(1) === "one";
+});
+tryit("j23", function () {
+  var a = { d: new Date(5), m: new Map([[1, [2]]]), data: { nodeType: "issue" } }; a.self = a;
+  var b = structuredClone(a), u = crypto.randomUUID();
+  return b !== a && b.self === b && b.d.getTime() === 5 && b.m.get(1)[0] === 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u);
+});
+tryit("j24", function () { var f = new FormData(document.getElementById("f24")); return f.get("a") === "1" && f.get("b") === "on" && !f.has("c"); });
+tryit("j25", function () { var ch = new MessageChannel(); ch.port1.onmessage = function (e) { if (e.data === "hi") pass("j25"); }; ch.port2.postMessage("hi"); return false; });
+tryit("j26", function () {
+  class Long extends HTMLElement {}
+  customElements.define("a-very-long-custom-element-name", Long);
+  var d = document.createElement("div"); d.innerHTML = "<a-very-long-custom-element-name></a-very-long-custom-element-name>";
+  document.body.appendChild(d);
+  return d.firstChild instanceof Long && d.firstChild.localName === "a-very-long-custom-element-name";
+});
+tryit("j27", function () {
+  var h = document.createElement("h2"), i = document.createElement("input"), t = document.createTextNode("x");
+  return h instanceof HTMLHeadingElement && !(i instanceof HTMLHeadingElement) && i instanceof HTMLInputElement && i instanceof HTMLElement &&
+         t instanceof Text && t instanceof Node && !(t instanceof Element) && !(h instanceof SVGElement);
+});
+tryit("j28", function () { function f(n) { return n ? f(n - 1) + 1 : 0; } return f(3000) === 3000; });
+tryit("j18", function () { var l = document.styleSheets; for (var i = 0; i < l.length; i++) if (l[i].ownerNode === document.getElementById("ssr17")) return true; return false; });
 setTimeout(function () { var t = Date.now(); while (Date.now() - t < 3000) {} pass("j14"); }, 100);
+</script>
+<script type="importmap">{ "imports": { "testmod": "./mod.js" } }</script>
+<script type="module">
+import { ok as ok2 } from "testmod";
+if (ok2() === 42) document.getElementById("j19").className += " pass";
 </script>
 <script type="module">
 import { ok } from "./mod.js";

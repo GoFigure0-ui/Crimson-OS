@@ -109,7 +109,8 @@ static long drop_len;
 static void *arena(struct css_sheet *s, long n) {
     n = (n + 7) & ~7L;
     if (!s->mem || s->mem->used + n > s->mem->size) {
-        long size = n > 65536 ? n : 65536;
+        long room = 65536 - (long)sizeof(struct block);  /* (Ed10 V5: header and all in 64 KB; 64 KB + header took a 128 KB block) */
+        long size = n > room ? n : room;
         struct block *b = malloc(sizeof *b + size);
         if (!b) return 0;
         b->next = s->mem; b->used = 0; b->size = size;
@@ -133,7 +134,7 @@ void css_free(struct css_sheet *s) {
     if (!s) return;
     for (struct block *b = s->mem, *n; b; b = n) { n = b->next; free(b); }
     free(s->rules);
-    for (int i = 0; i < BUCKETS; i++) { free(s->ids[i].rules); free(s->classes[i].rules); free(s->tags[i].rules); }
+    for (int i = 0; i < BUCKETS; i++) { free(s->ids[i].rules); free(s->classes[i].rules); free(s->tags[i].rules); free(s->attrs[i].rules); }   /* (Ed10 V5: attrs were left) */
     free(s->any.rules);
     free(s);
 }

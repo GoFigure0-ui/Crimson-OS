@@ -162,8 +162,10 @@ static struct block *free_small[SMALL_CLASSES], *free_large;
 static char *piece;
 static long piece_left;
 
+static long from_os, free_bytes;                          /* (Ed10 V5) for malloc_stats */
 static void *more(long n) {                               /* fresh memory from MyOS */
     long got = syscall3(SYS_SBRK, n, 0, 0);
+    if (got != -1) from_os += n;
     return got == -1 ? 0 : (void *)got;
 }
 
@@ -182,9 +184,22 @@ static void *malloc_unlocked(long size) {
         long cs = 16;
         while (cs < size) { cs <<= 1; c++; }
         struct block *b = free_small[c];
-        if (b) { free_small[c] = b->next; return b + 1; }
+        if (b) { free_small[c] = b->next; free_bytes -= b->size; return b + 1; }
         long need = cs + (long)sizeof(struct block);
         if (piece_left < need) {
+            /* (Ed10 V5) What's left of the old piece goes on the free lists, cut
+               into the biggest blocks that fit: it used to be thrown away,
+               up to 1 MB each time, and a big site lost tens of MB that way. */
+            while (piece_left >= 16 + (long)sizeof(struct block)) {
+                int k = 0;
+                while (k + 1 < SMALL_CLASSES && (16L << (k + 1)) + (long)sizeof(struct block) <= piece_left) k++;
+                struct block *f = (struct block *)piece;
+                f->size = 16L << k;
+                piece += f->size + (long)sizeof(struct block);
+                piece_left -= f->size + (long)sizeof(struct block);
+                f->next = free_small[k]; free_small[k] = f;
+                free_bytes += f->size;
+            }
             long chunk = need > (1L << 20) ? need : (1L << 20);
             char *m = more(chunk);
             if (!m) return 0;
@@ -200,7 +215,7 @@ static void *malloc_unlocked(long size) {
     size = (size + 4095) & ~4095L;
     for (struct block **at = &free_large; *at; at = &(*at)->next) {
         struct block *b = *at;
-        if (b->size >= size && b->size <= size * 2) { *at = b->next; return b + 1; }
+        if (b->size >= size && b->size <= size * 2) { *at = b->next; free_bytes -= b->size; return b + 1; }
     }
     struct block *b = more((long)sizeof(struct block) + size);
     if (!b) return 0;
@@ -209,28 +224,31 @@ static void *malloc_unlocked(long size) {
 }
 
 /* (Ed10 V4) A debug mode for finding memory used after it was freed:
-   freed blocks are filled with 0xEB (a pointer made of those isn't an
+   freed blocks are filled with 0x5A (a pointer made of those isn't an
    address, so using one stops the program at once, where it happened),
-   and wait in a queue before they can be given out again. */
+   and wait in a queue before they can be given out again.
+   (Ed10 V5) 0x5A, not 0xEB: a count made of 0xEB bytes is below zero, so
+   a loop over a freed node's attributes ran no times and hid the bug. */
 static int heap_debug;
 #define QUARANTINE 8192
+#define QUARANTINE_BYTES (64L << 20)        /* (Ed10 V5) at most 64 MB held back: 8192 big blocks ran into the 512 MB limit */
+#define QUARANTINE_BIG (256L << 10)         /* (and blocks bigger than this aren't held at all) */
 static struct block *quarantine[QUARANTINE];
-static int quarantine_at;
+static int q_head, q_n;
+static long q_bytes;
 void malloc_debug(int on) { heap_debug = on; }
-
-void free(void *ptr) {
-    if (!ptr) return;
+/* (Ed10 V5) Memory taken from MyOS so far; how much of it is freed, waiting
+   to be used again (by a block of its own size); and held back by malloc_debug. */
+void malloc_stats(long *taken, long *waiting, long *held) {
     lock_take(&heap_lock);
-    struct block *b = (struct block *)ptr - 1;
-    if (heap_debug) {
-        unsigned long *w = (unsigned long *)ptr;
-        for (long i = 0; i < b->size / 8; i++) w[i] = 0xEBEBEBEBEBEBEBEBul;
-        struct block *old = quarantine[quarantine_at];
-        quarantine[quarantine_at] = b;
-        quarantine_at = (quarantine_at + 1) % QUARANTINE;
-        if (!old) { lock_give(&heap_lock); return; }
-        b = old;                                            /* (the oldest one goes back for reuse) */
-    }
+    if (taken) *taken = from_os;
+    if (waiting) *waiting = free_bytes + piece_left;
+    if (held) *held = q_bytes;
+    lock_give(&heap_lock);
+}
+
+static void release(struct block *b) {      /* (back to the free lists: the heap lock is held) */
+    free_bytes += b->size;
     if (b->size <= (16L << (SMALL_CLASSES - 1))) {
         int c = 0;
         while ((16L << c) < b->size) c++;
@@ -240,6 +258,27 @@ void free(void *ptr) {
         b->next = free_large;
         free_large = b;
     }
+}
+
+void free(void *ptr) {
+    if (!ptr) return;
+    lock_take(&heap_lock);
+    struct block *b = (struct block *)ptr - 1;
+    if (heap_debug) {
+        unsigned long *w = (unsigned long *)ptr;
+        for (long i = 0; i < b->size / 8; i++) w[i] = 0x5A5A5A5A5A5A5A5Aul;
+        if (b->size <= QUARANTINE_BIG) {
+            while (q_n && (q_n == QUARANTINE || q_bytes + b->size > QUARANTINE_BYTES)) {   /* (the oldest go back for reuse) */
+                struct block *old = quarantine[q_head];
+                q_head = (q_head + 1) % QUARANTINE; q_n--; q_bytes -= old->size;
+                release(old);
+            }
+            quarantine[(q_head + q_n) % QUARANTINE] = b; q_n++; q_bytes += b->size;
+            lock_give(&heap_lock);
+            return;
+        }
+    }
+    release(b);
     lock_give(&heap_lock);
 }
 long malloc_size(void *ptr) { return ptr ? ((struct block *)ptr - 1)->size : 0; }   /* (Ed8 V4: for realloc) */

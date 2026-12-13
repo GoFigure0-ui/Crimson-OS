@@ -35,7 +35,7 @@ struct dom_node *dom_new(int type, const char *tag) {
     n->checked = -1;
     if (tag) {
         int i = 0;
-        for (; tag[i] && i < 15; i++) n->tag[i] = lc(tag[i]);
+        for (; tag[i] && i < (int)sizeof n->tag - 1; i++) n->tag[i] = lc(tag[i]);
         n->tag[i] = 0;
     }
     return n;
@@ -319,9 +319,9 @@ static void parse_into(struct dom_node *root, const char *html, long len) {
         }
         int closing = c1 == '/';
         const char *t = s + 1 + closing;
-        char tag[16];
+        char tag[32];
         int k = 0;
-        while (t < end && is_name(*t)) { if (k < 15) tag[k++] = lc(*t); t++; }
+        while (t < end && is_name(*t)) { if (k < (int)sizeof tag - 1) tag[k++] = lc(*t); t++; }
         tag[k] = 0;
         if (closing) {
             while (t < end && *t != '>') t++;
