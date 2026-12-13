@@ -49,9 +49,10 @@ Each version is tested in QEMU on a fixed set of pages: Wikipedia, CNN (front pa
 - More of the web API frameworks expect: `MutationObserver`, `IntersectionObserver`, `requestAnimationFrame`, `<template>`, `dataset`, `CustomEvent`, `queueMicrotask`, `URL`/`URLSearchParams`, `TextEncoder`.
 - Goal: BBC and GitHub's scripts run to the end without errors.
 
-**V6: pictures.**
+**V6: pictures (and controls).**
 - `srcset`/`sizes` and `<picture>` (picking the right size saves time too), WebP, `background-size`/`-position`, SVG as `<img>`.
 - Decoding pictures on a second thread (Ed9 V8 gave programs threads), so scrolling doesn't wait.
+- (Added 2026-12-13, from testing) Controls as pages make them: `<button>` laid out from its contents and the page's CSS (GitHub's search bar is a styled button), and a click on a `<label>` (or the picture in it) ticks its box (DuckDuckGo's captcha squares).
 
 **V7: smooth.**
 - Scrolling moves what's already drawn and paints only the new strip.

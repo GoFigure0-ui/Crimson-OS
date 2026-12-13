@@ -4,11 +4,14 @@
 <style>
 .frame { display: inline-block; width: 120px; height: 120px; background: #d00; margin: 4px; vertical-align: top; }
 .frame img { width: 120px; height: 120px; display: block; }
+/* (Ed10 V6) a red box masked by an empty drawing: nothing of it shows */
+#mask { display: inline-block; width: 120px; height: 120px; margin: 4px; background: #080; vertical-align: top; }
+#mask div { width: 120px; height: 120px; background: #d00; -webkit-mask-image: url("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"12\"></svg>"); mask-image: url("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"12\"></svg>"); }
 #bg { width: 120px; height: 120px; background: #d00 url(green.png) center / cover no-repeat; display: inline-block; margin: 4px; }
 </style></head>
 <body>
 <h1>Pictures</h1>
-<p class="how">Every square should be green (red = the picture didn't show). Numbers are underneath.</p>
+<p class="how">Every square should be green (red = the picture didn't show). Numbers are underneath. (Ed10 V6: 4 and 5 are WebP.)</p>
 <div class="frame"><img src="green.png" alt="1"></div>
 <div class="frame"><img srcset="green.png 1x, nothing.png 2x" alt="2"></div>
 <div class="frame"><img src="nothing.png" srcset="green.png 120w" sizes="120px" alt="3"></div>
@@ -17,5 +20,6 @@
 <div class="frame"><img src="green.svg" alt="6"></div>
 <div class="frame"><img loading="lazy" src="green.png" alt="7"></div>
 <div id="bg"></div>
-<p>1 png &middot; 2 srcset 1x &middot; 3 srcset 120w &middot; 4 picture/source &middot; 5 WebP &middot; 6 SVG &middot; 7 lazy &middot; 8 background-size: cover</p>
+<div id="mask"><div></div></div>
+<p>1 png &middot; 2 srcset 1x &middot; 3 srcset 120w &middot; 4 picture/source &middot; 5 WebP &middot; 6 SVG &middot; 7 lazy &middot; 8 background-size: cover &middot; 9 mask-image (V6)</p>
 </body></html>

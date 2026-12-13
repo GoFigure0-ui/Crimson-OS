@@ -68,7 +68,7 @@ apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/
 # reading HTML, shared by fetch and the Browser.
 TLS_APPS    = fetch browser
 WEB_SRC     = apps/web/web.c apps/web/html.c apps/web/dom.c apps/web/css.c apps/web/layout.c apps/web/paint.c \
-              apps/web/image.c apps/web/cookies.c apps/web/svg.c
+              apps/web/image.c apps/web/webp.c apps/web/vp8.c apps/web/cookies.c apps/web/svg.c
 TLS_INC     = -Iapps/libc/include -Iapps/tls -Ithird_party/mbedtls/include -Iapps/build \
               '-DMBEDTLS_USER_CONFIG_FILE="crimson_tls_config.h"'
 TLS_SRC     = $(wildcard third_party/mbedtls/library/*.c) apps/tls/tls_platform.c apps/libc/libc.c apps/libc/libm.c

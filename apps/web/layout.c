@@ -101,7 +101,8 @@ static int to_cp437(const char *s, int len, unsigned char *out) {
 /* ---------- What kind of box ---------- */
 static const struct css_style *style(struct dom_node *n) { return n->type == DOM_ELEMENT ? n->style : 0; }
 static int is_control(struct dom_node *n) {
-    return n->type == DOM_ELEMENT && (!strcmp(n->tag, "input") || !strcmp(n->tag, "button") || !strcmp(n->tag, "select") || !strcmp(n->tag, "textarea"));
+    /* (Ed10 V6) not <button>: it's laid out like an inline-block, with what's in it and the page's CSS */
+    return n->type == DOM_ELEMENT && (!strcmp(n->tag, "input") || !strcmp(n->tag, "select") || !strcmp(n->tag, "textarea"));
 }
 static int block_level(int d) { return d == D_BLOCK || d == D_LIST_ITEM || d == D_TABLE || d == D_FLEX || d == D_ROW_GROUP || d == D_ROW || d == D_CELL; }
 
@@ -462,14 +463,14 @@ static int makes_bfc(struct dom_node *n) {
     const struct css_style *st = n->style;
     if (st->floating || st->bfc || st->grid || st->display == D_INLINE_BLOCK || st->display == D_TABLE || st->display == D_CELL || st->display == D_FLEX) return 1;
     /* (a box with a background or border is meant to hold what's in it: as if it had a clearfix) */
-    if (st->has_background || st->border[0] || st->border[1] || st->border[2] || st->border[3]) return 1;
+    if (st->has_background || st->bg_url || st->border[0] || st->border[1] || st->border[2] || st->border[3]) return 1;
     if (!n->parent || n->parent->type != DOM_ELEMENT || !strcmp(n->tag, "html")) return 1;
     return only_floats(n);                      /* (a row of floated boxes: what clearfixes are for) */
 }
 
 static void borders(const struct css_style *st, int x, int y, int w, int h, struct dom_node *n) {
     if (dark) {                                                      /* dark: thin grey lines only */
-        for (int i = 0; i < 4; i++) if (st->border[i]) {
+        for (int i = 0; i < 4; i++) if (st->border[i] && !(st->border_clear >> i & 1)) {
             if (i == 0) item(LI_RECT, x, y, w, 1, 0x444444, n);
             if (i == 2) item(LI_RECT, x, y + h - 1, w, 1, 0x444444, n);
             if (i == 3) item(LI_RECT, x, y, 1, h, 0x444444, n);
@@ -477,10 +478,11 @@ static void borders(const struct css_style *st, int x, int y, int w, int h, stru
         }
         return;
     }
-    if (st->border[0]) item(LI_RECT, x, y, w, st->border[0], st->border_color[0], n);
-    if (st->border[2]) item(LI_RECT, x, y + h - st->border[2], w, st->border[2], st->border_color[2], n);
-    if (st->border[3]) item(LI_RECT, x, y, st->border[3], h, st->border_color[3], n);
-    if (st->border[1]) item(LI_RECT, x + w - st->border[1], y, st->border[1], h, st->border_color[1], n);
+    int cl = st->border_clear;                                        /* (Ed10 V6: transparent sides aren't drawn) */
+    if (st->border[0] && !(cl & 1)) item(LI_RECT, x, y, w, st->border[0], st->border_color[0], n);
+    if (st->border[2] && !(cl & 4)) item(LI_RECT, x, y + h - st->border[2], w, st->border[2], st->border_color[2], n);
+    if (st->border[3] && !(cl & 8)) item(LI_RECT, x, y, st->border[3], h, st->border_color[3], n);
+    if (st->border[1] && !(cl & 2)) item(LI_RECT, x + w - st->border[1], y, st->border[1], h, st->border_color[1], n);
 }
 
 /* The box's width (border edge) and where it starts, from the room there is. */
@@ -544,7 +546,14 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
     int bt = st->border[0] * zoom, bb = st->border[2] * zoom, bl = st->border[3] * zoom, br = st->border[1] * zoom;
     int pt = st->padding[0] * zoom, pb = st->padding[2] * zoom, pl = st->padding[3] * zoom, pr = st->padding[1] * zoom;
     int bg = -1;
-    if (st->has_background && !dark && !st->hidden) bg = item(LI_RECT, x, y, bw, 0, st->background, n);   /* (visibility: hidden: not drawn, Ed9 V3.3) */
+    int bgi = -1;
+    if (st->mask_url && !st->hidden && !is_picture(n)) {                /* (Ed10 V6) a masked box (an icon): its colour through the mask */
+        if (st->has_background) { bgi = item(LI_BGIMAGE, x, y, bw, 0, dark ? 0xE0E0E0 : st->background, n); if (bgi >= 0) L->items[bgi].flags |= LF_MASK; }
+    } else {
+        if (st->has_background && !dark && !st->hidden) bg = item(LI_RECT, x, y, bw, 0, st->background, n);   /* (visibility: hidden: not drawn, Ed9 V3.3) */
+        /* (Ed10 V6) its background picture, over the colour */
+        if (st->bg_url && !dark && !st->hidden && !is_picture(n)) bgi = item(LI_BGIMAGE, x, y, bw, 0, 0, n);
+    }
     int cx = x + bl + pl, cy = y + bt + pt, cw2 = bw - bl - br - pl - pr;
     if (cw2 < 8) cw2 = 8;
     /* (Ed9 V3.3) Its absolute children: marked at its start for now (in a
@@ -563,6 +572,8 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
     else h = layout_flow(n, cx, cy, cw2, depth);
     if (bfc) { int fb = fc_end(began); if (fb - cy > h) h = fb - cy; }       /* (taller, to hold its floats) */
     if (st->height.unit == 'p' && st->height.v * zoom > h && strcmp(n->tag, "body") && strcmp(n->tag, "html")) h = st->height.v * zoom;
+    else if (st->min_height.unit == 'p' && st->min_height.v * zoom - bt - bb - (st->padding[0] + st->padding[2]) * zoom > h)   /* (Ed10 V6) min-height (taken as the whole box's) */
+        h = st->min_height.v * zoom - bt - bb - (st->padding[0] + st->padding[2]) * zoom;
     else if (st->aspect && !st->height.unit) {                   /* aspect-ratio: at least as tall as its shape says */
         int ah = (int)((long)(bw - bl - br) * 1000 / st->aspect) - bt - bb;
         if (ah > h && ah < 8000) h = ah;
@@ -585,6 +596,7 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
     }
     int total = bt + pt + h + pb + bb;
     if (bg >= 0) L->items[bg].h = total;
+    if (bgi >= 0) L->items[bgi].h = total;
     if ((bt || bb || bl || br) && !st->hidden) borders(st, x, y, bw, total, n);
     /* (Ed9 V3.3) A positioned box holds its absolute descendants. */
     if (st->pos != POS_STATIC && depth < 100) place_out(n, x + bl, y + bt, bw - bl - br, total - bt - bb, depth);
@@ -768,9 +780,15 @@ static void box_atom(struct dom_node *n, int avail, int depth) {
         image_size(n, avail, &w, &h);
         a = new_atom(A_BOX);
         if (!a) return;
-        a->node = n; a->st = st; a->w = w; a->h = h;
+        /* (Ed10 V6) its border and padding around it (a captcha marks a chosen picture with a border) */
+        int bt = st->border[0] * zoom, br = st->border[1] * zoom, bb = st->border[2] * zoom, bl = st->border[3] * zoom;
+        int pt = st->padding[0] * zoom, pr = st->padding[1] * zoom, pb = st->padding[2] * zoom, pl = st->padding[3] * zoom;
+        a->node = n; a->st = st; a->w = w + bl + pl + pr + br; a->h = h + bt + pt + pb + bb;
         a->first_item = L->n;
-        if (!st->hidden) item(LI_IMAGE, 0, 0, w, h, 0, n);
+        if (!st->hidden) {
+            item(LI_IMAGE, bl + pl, bt + pt, w, h, 0, n);              /* (first: the picture's own item) */
+            if (bt || br || bb || bl) borders(st, 0, 0, a->w, a->h, n);
+        }
         a->last_item = L->n;
         return;
     }
@@ -1136,6 +1154,7 @@ static int layout_table_in(struct dom_node *t, int x, int y, int w, int depth, s
             int h = flow_bfc(c, cx + pl + st->border[3], cy + pt + st->border[0], cwid - pl - pr - st->border[1] - st->border[3], depth + 1);
             h += pt + pb + st->border[0] + st->border[2];
             if (st->height.unit == 'p' && st->height.v * zoom > h) h = st->height.v * zoom;
+            if (st->min_height.unit == 'p' && st->min_height.v * zoom > h) h = st->min_height.v * zoom;
             cells[nc].bg = bg; cells[nc].first = first; cells[nc].last = L->n; cells[nc].h = h; cells[nc].n = c;
             nc++;
             if (h > rowh) rowh = h;

@@ -11,9 +11,10 @@
 struct dom_node;
 struct web_image;
 
-enum { LI_RECT, LI_TEXT, LI_IMAGE, LI_CONTROL, LI_MARKER };
+enum { LI_RECT, LI_TEXT, LI_IMAGE, LI_CONTROL, LI_MARKER, LI_BGIMAGE };   /* (LI_BGIMAGE: Ed10 V6, a box's background picture) */
 enum { LF_BOLD = 1, LF_ITALIC = 2, LF_UNDERLINE = 4, LF_STRIKE = 8 };
 #define LF_FIXED 0x80                 /* (Ed9 V3.3) position: fixed: stays put when the page scrolls */
+#define LF_MASK 0x40                  /* (Ed10 V6) LI_BGIMAGE: a mask; its colour painted where the picture is solid */
 
 /* (Ed9 V3.3) How tall the window onto the page is (for position: fixed
    and bottom: of the first screen). */

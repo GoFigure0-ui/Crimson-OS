@@ -668,6 +668,7 @@ static int media_ok(const char *a, const char *end, int vw) {
     }
     return any;
 }
+int css_media(const char *q, int vw) { return media_ok(q, q + strlen(q), vw); }   /* (Ed10 V6: for <source media> and sizes) */
 
 /* (Ed10 V3) @supports: a declaration is supported if the property is one
    the Browser understands (and, for display and position, the value too);
@@ -1421,7 +1422,7 @@ static void box4(const char *v, const struct ctx *c, short out[4], unsigned char
 static void border_side(struct css_style *st, int i, const char *v, const struct ctx *c) {
     char w[64];
     unsigned col = st->color;
-    int width = -1, style_none = 0;
+    int width = -1, style_none = 0, clear = (st->border_clear >> i) & 1, r;
     while (*v) {
         v = word(v, w, 64);
         if (!w[0]) break;
@@ -1432,12 +1433,14 @@ static void border_side(struct css_style *st, int i, const char *v, const struct
         else if (istarts(w, "medium")) width = 3;
         else if (istarts(w, "thick")) width = 5;
         else if (parse_len(w, c, &l) && l.unit == 'p') width = l.v;
-        else if (css_parse_color(w, &cc) == 1) col = cc;
+        else if ((r = css_parse_color(w, &cc)) == 1) { col = cc; clear = 0; }
+        else if (r == 2) clear = 1;                            /* (Ed10 V6) transparent */
         else if (istarts(w, "solid") || istarts(w, "dashed") || istarts(w, "dotted") || istarts(w, "double")) { if (width < 0) width = 3; }
     }
     if (style_none) { st->border[i] = 0; return; }
     if (width >= 0) st->border[i] = (unsigned char)(width > 8 ? 8 : width);
     st->border_color[i] = col;
+    st->border_clear = (unsigned char)((st->border_clear & ~(1 << i)) | clear << i);
 }
 
 /* ---------- Grids ---------- */
@@ -1559,13 +1562,125 @@ static int applying_inline;                              /* (Ed10 V4) 1 while ap
 /* (Ed10 V2) The properties apply() understands, by number, so a
    declaration's property is looked up once, not compared name by name
    every time (P_OTHER: anything else). */
-enum { P_NONE, P_color, P_background_color, P_background, P_display, P_visibility, P_font_weight, P_font_style, P_font_size, P_font, P_text_decoration, P_text_decoration_line, P_text_align, P_white_space, P_list_style_type, P_list_style, P_margin, P_padding, P_border, P_border_top, P_border_right, P_border_bottom, P_border_left, P_border_width, P_border_color, P_border_style, P_width, P_max_width, P_min_width, P_height, P_flex_direction, P_float, P_clear, P_overflow, P_overflow_y, P_grid_template_columns, P_grid_column, P_gap, P_grid_gap, P_column_gap, P_grid_column_gap, P_row_gap, P_grid_row_gap, P_clip, P_clip_path, P_aspect_ratio, P_object_fit, P_position, P_top, P_right, P_bottom, P_left, P_inset, P_max_height, P_flex_grow, P_flex, P_opacity, P_animation, P_animation_name, P_transition, P_transition_property, P_transition_duration, P_margin_inline, P_margin_inline_start, P_margin_inline_end, P_margin_block, P_margin_block_start, P_margin_block_end, P_padding_inline, P_padding_inline_start, P_padding_inline_end, P_padding_block, P_padding_block_start, P_padding_block_end, P_inset_inline, P_inset_inline_start, P_inset_inline_end, P_inset_block, P_inset_block_start, P_inset_block_end, P_inline_size, P_block_size, P_min_inline_size, P_max_inline_size, P_min_block_size, P_max_block_size, P_grid_column_start, P_grid_column_end, P_flex_basis, P_flex_shrink, P_flex_wrap, P_flex_flow, P_order, P_justify_content, P_align_items, P_align_self, P_OTHER };
-static const char *const prop_names[] = { "", "color", "background-color", "background", "display", "visibility", "font-weight", "font-style", "font-size", "font", "text-decoration", "text-decoration-line", "text-align", "white-space", "list-style-type", "list-style", "margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-color", "border-style", "width", "max-width", "min-width", "height", "flex-direction", "float", "clear", "overflow", "overflow-y", "grid-template-columns", "grid-column", "gap", "grid-gap", "column-gap", "grid-column-gap", "row-gap", "grid-row-gap", "clip", "clip-path", "aspect-ratio", "object-fit", "position", "top", "right", "bottom", "left", "inset", "max-height", "flex-grow", "flex", "opacity", "animation", "animation-name", "transition", "transition-property", "transition-duration", "margin-inline", "margin-inline-start", "margin-inline-end", "margin-block", "margin-block-start", "margin-block-end", "padding-inline", "padding-inline-start", "padding-inline-end", "padding-block", "padding-block-start", "padding-block-end", "inset-inline", "inset-inline-start", "inset-inline-end", "inset-block", "inset-block-start", "inset-block-end", "inline-size", "block-size", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "grid-column-start", "grid-column-end", "flex-basis", "flex-shrink", "flex-wrap", "flex-flow", "order", "justify-content", "align-items", "align-self" };
+enum { P_NONE, P_color, P_background_color, P_background, P_display, P_visibility, P_font_weight, P_font_style, P_font_size, P_font, P_text_decoration, P_text_decoration_line, P_text_align, P_white_space, P_list_style_type, P_list_style, P_margin, P_padding, P_border, P_border_top, P_border_right, P_border_bottom, P_border_left, P_border_width, P_border_color, P_border_style, P_width, P_max_width, P_min_width, P_height, P_flex_direction, P_float, P_clear, P_overflow, P_overflow_y, P_grid_template_columns, P_grid_column, P_gap, P_grid_gap, P_column_gap, P_grid_column_gap, P_row_gap, P_grid_row_gap, P_clip, P_clip_path, P_aspect_ratio, P_object_fit, P_position, P_top, P_right, P_bottom, P_left, P_inset, P_max_height, P_flex_grow, P_flex, P_opacity, P_animation, P_animation_name, P_transition, P_transition_property, P_transition_duration, P_margin_inline, P_margin_inline_start, P_margin_inline_end, P_margin_block, P_margin_block_start, P_margin_block_end, P_padding_inline, P_padding_inline_start, P_padding_inline_end, P_padding_block, P_padding_block_start, P_padding_block_end, P_inset_inline, P_inset_inline_start, P_inset_inline_end, P_inset_block, P_inset_block_start, P_inset_block_end, P_inline_size, P_block_size, P_min_inline_size, P_max_inline_size, P_min_block_size, P_max_block_size, P_grid_column_start, P_grid_column_end, P_flex_basis, P_flex_shrink, P_flex_wrap, P_flex_flow, P_order, P_justify_content, P_align_items, P_align_self, P_min_height, P_background_image, P_background_position, P_background_size, P_background_repeat, P_background_position_x, P_background_position_y, P_mask_image, P_webkit_mask_image, P_mask, P_webkit_mask, P_OTHER };
+static const char *const prop_names[] = { "", "color", "background-color", "background", "display", "visibility", "font-weight", "font-style", "font-size", "font", "text-decoration", "text-decoration-line", "text-align", "white-space", "list-style-type", "list-style", "margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-color", "border-style", "width", "max-width", "min-width", "height", "flex-direction", "float", "clear", "overflow", "overflow-y", "grid-template-columns", "grid-column", "gap", "grid-gap", "column-gap", "grid-column-gap", "row-gap", "grid-row-gap", "clip", "clip-path", "aspect-ratio", "object-fit", "position", "top", "right", "bottom", "left", "inset", "max-height", "flex-grow", "flex", "opacity", "animation", "animation-name", "transition", "transition-property", "transition-duration", "margin-inline", "margin-inline-start", "margin-inline-end", "margin-block", "margin-block-start", "margin-block-end", "padding-inline", "padding-inline-start", "padding-inline-end", "padding-block", "padding-block-start", "padding-block-end", "inset-inline", "inset-inline-start", "inset-inline-end", "inset-block", "inset-block-start", "inset-block-end", "inline-size", "block-size", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "grid-column-start", "grid-column-end", "flex-basis", "flex-shrink", "flex-wrap", "flex-flow", "order", "justify-content", "align-items", "align-self", "min-height", "background-image", "background-position", "background-size", "background-repeat", "background-position-x", "background-position-y", "mask-image", "-webkit-mask-image", "mask", "-webkit-mask" };
 static int prop_id(const char *p) {
     for (int i = 1; i < P_OTHER; i++) if (!strcmp(p, prop_names[i])) return i;
     return P_OTHER;
 }
 static int prop_known(const char *p) { return prop_id(p) != P_OTHER || !strncmp(p, "margin-", 7) || !strncmp(p, "padding-", 8); }
+
+/* (Ed10 V6) Background pictures. url(...) -> kept in the page's sheet (the value
+   may be a passing buffer); "none" -> 0. Gradients and image-set() aren't pictures here. */
+/* the first url(...) in v, unescaped (\" in a data: URL), kept in the sheet; 0 if none */
+static const char *css_url(const char *v) {
+    const char *u = strstr(v, "url(");
+    if (!u || !report_sheet) return 0;
+    u += 4;
+    while (sp(*u)) u++;
+    char q = (*u == '"' || *u == '\'') ? *u++ : 0;
+    static char buf[8192];
+    int n = 0;
+    for (const char *e = u; *e && n < (int)sizeof buf - 1; e++) {
+        if (q ? *e == q : (*e == ')' || sp(*e))) break;
+        if (*e == '\\' && e[1]) e++;
+        buf[n++] = *e;
+    }
+    if (!n) return 0;
+    return keep(report_sheet, buf, n);
+}
+static void bg_image(struct css_style *st, const char *v) {
+    if (!strstr(v, "url(")) { if (istarts(v, "none")) st->bg_url = 0; return; }
+    const char *u = css_url(v);
+    if (u) st->bg_url = u;
+}
+/* one position word: left/center/right/top/bottom, N%, Npx; which: 0 either, 1 x, 2 y */
+static int bg_pos_word(const char *w, struct ctx *c, struct css_len *out, int *axis) {
+    *axis = 0;
+    if (!strcmp(w, "left")) { out->v = 0; out->unit = '%'; *axis = 1; return 1; }
+    if (!strcmp(w, "right")) { out->v = 100; out->unit = '%'; *axis = 1; return 1; }
+    if (!strcmp(w, "top")) { out->v = 0; out->unit = '%'; *axis = 2; return 1; }
+    if (!strcmp(w, "bottom")) { out->v = 100; out->unit = '%'; *axis = 2; return 1; }
+    if (!strcmp(w, "center")) { out->v = 50; out->unit = '%'; return 1; }
+    if ((*w >= '0' && *w <= '9') || *w == '-' || *w == '.' || istarts(w, "calc(")) return parse_len(w, c, out);
+    return 0;
+}
+static void bg_position(struct css_style *st, const char *v, struct ctx *c) {
+    char w[64];
+    struct css_len got[2];
+    int axis[2], n = 0;
+    const char *s = v;
+    while (*s && n < 2) {
+        s = word(s, w, sizeof w);
+        if (!w[0] || w[0] == ',') break;
+        if (bg_pos_word(w, c, &got[n], &axis[n])) n++;
+    }
+    if (!n) return;
+    if (n == 1) { got[1].v = 50; got[1].unit = '%'; got[1].add = 0; axis[1] = 0; if (axis[0] == 2) { got[1] = got[0]; got[0].v = 50; got[0].unit = '%'; got[0].add = 0; } }
+    else if (axis[0] == 2 || axis[1] == 1) { struct css_len t = got[0]; got[0] = got[1]; got[1] = t; }   /* "top left" */
+    st->bg_x = got[0]; st->bg_y = got[1];
+}
+static void bg_sizes(struct css_style *st, const char *v, struct ctx *c) {
+    char w1[64], w2[64];
+    const char *rest = word(v, w1, sizeof w1);
+    word(rest, w2, sizeof w2);
+    if (!strcmp(w1, "cover")) { st->bg_size = BG_COVER; return; }
+    if (!strcmp(w1, "contain")) { st->bg_size = BG_CONTAIN; return; }
+    st->bg_size = BG_LENGTHS;
+    struct css_len z = { 0, 0, 0 };
+    st->bg_w = z; st->bg_h = z;
+    if (strcmp(w1, "auto")) parse_len(w1, c, &st->bg_w);
+    if (w2[0] && w2[0] != ',' && strcmp(w2, "auto")) parse_len(w2, c, &st->bg_h);
+}
+static void bg_repeat_word(struct css_style *st, const char *w) {
+    if (!strcmp(w, "no-repeat")) st->bg_repeat = 0;
+    else if (!strcmp(w, "repeat-x")) st->bg_repeat = 1;
+    else if (!strcmp(w, "repeat-y")) st->bg_repeat = 2;
+    else if (!strcmp(w, "repeat") || !strcmp(w, "round") || !strcmp(w, "space")) st->bg_repeat = 3;
+}
+static void add_word(char *to, int max, const char *w) {     /* to += w + " " (if it fits) */
+    int n = (int)strlen(to), l = (int)strlen(w);
+    if (n + l + 2 > max) return;
+    memcpy(to + n, w, (size_t)l); to[n + l] = ' '; to[n + l + 1] = 0;
+}
+/* the background shorthand's first layer: url(), position [/ size], repeat (the colour is done elsewhere) */
+static void bg_layer(struct css_style *st, const char *v, struct ctx *c) {
+    st->bg_url = 0; st->bg_repeat = 3; st->bg_size = BG_LENGTHS;
+    struct css_len z = { 0, 0, 0 };
+    st->bg_x = st->bg_y = st->bg_w = st->bg_h = z;
+    bg_image(st, v);
+    char sep[600];                                               /* (spaces around "/" and "," outside brackets) */
+    {
+        int k = 0, d = 0;
+        for (const char *q = v; *q && k < (int)sizeof sep - 4; q++) {
+            if (*q == '(') d++; else if (*q == ')' && d) d--;
+            if (!d && (*q == '/' || *q == ',')) { sep[k++] = ' '; sep[k++] = *q; sep[k++] = ' '; }
+            else sep[k++] = *q;
+        }
+        sep[k] = 0;
+        v = sep;
+    }
+    char pos[200] = "", size[200] = "";
+    int in_size = 0;
+    char w[160];
+    const char *s = v;
+    while (*s) {
+        s = word(s, w, sizeof w);
+        if (!w[0] || w[0] == ',') break;                         /* (only the first layer) */
+        if (istarts(w, "url(") || istarts(w, "linear-gradient") || istarts(w, "radial-gradient") || istarts(w, "image-set")) continue;
+        if (!strcmp(w, "/")) { in_size = 1; continue; }
+        if (!strcmp(w, "no-repeat") || !strcmp(w, "repeat-x") || !strcmp(w, "repeat-y") || !strcmp(w, "repeat") || !strcmp(w, "round") || !strcmp(w, "space")) { bg_repeat_word(st, w); continue; }
+        struct css_len l; int ax;
+        if (in_size && (bg_pos_word(w, c, &l, &ax) || !strcmp(w, "cover") || !strcmp(w, "contain") || !strcmp(w, "auto"))) {
+            add_word(size, sizeof size, w);
+            continue;
+        }
+        in_size = 0;
+        if (bg_pos_word(w, c, &l, &ax)) add_word(pos, sizeof pos, w);
+    }
+    if (pos[0]) bg_position(st, pos, c);
+    if (size[0]) bg_sizes(st, size, c);
+}
 
 static void apply(struct css_style *st, const char *prop, const char *raw, struct ctx *c) {
     if (prop[0] == '-' && prop[1] == '-') return;                    /* custom properties: handled earlier */
@@ -1608,6 +1723,7 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
     }
     else if (pid == P_color) { if (css_parse_color(v, &col) == 1) st->color = col; }
     else if (pid == P_background_color || pid == P_background) {
+        if (pid == P_background) bg_layer(st, v, c);                 /* (Ed10 V6) */
         if (pid == P_background && (istarts(v, "none") || strstr(v, "url(") || strstr(v, "gradient"))) {
             int r = 0;
             char w[64];
@@ -1718,11 +1834,23 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
     else if (pid == P_border_bottom) border_side(st, 2, v, c);
     else if (pid == P_border_left) border_side(st, 3, v, c);
     else if (pid == P_border_width) { short w[4] = { -1, -1, -1, -1 }; box4(v, c, w, 0); for (int i = 0; i < 4; i++) if (w[i] >= 0) st->border[i] = (unsigned char)(w[i] > 8 ? 8 : w[i]); }
-    else if (pid == P_border_color) { if (css_parse_color(v, &col) == 1) for (int i = 0; i < 4; i++) st->border_color[i] = col; }
+    else if (pid == P_border_color) {
+        int r = css_parse_color(v, &col);
+        if (r == 1) { for (int i = 0; i < 4; i++) st->border_color[i] = col; st->border_clear = 0; }
+        else if (r == 2) st->border_clear = 15;                         /* (Ed10 V6) transparent */
+    }
     else if (pid == P_border_style) { if (istarts(v, "none")) for (int i = 0; i < 4; i++) st->border[i] = 0; }
     else if (pid == P_width) { if (parse_len(v, c, &l)) st->width = l; }
     else if (pid == P_max_width) { if (parse_len(v, c, &l)) st->max_width = l; }
     else if (pid == P_min_width) { if (parse_len(v, c, &l)) st->min_width = l; }
+    else if (pid == P_min_height) { if (parse_len(v, c, &l)) st->min_height = l; }   /* (Ed10 V6) */
+    else if (pid == P_background_image) bg_image(st, v);
+    else if (pid >= P_mask_image && pid <= P_webkit_mask) st->mask_url = strstr(v, "url(") ? css_url(v) : 0;   /* (Ed10 V6) */
+    else if (pid == P_background_position) bg_position(st, v, c);
+    else if (pid == P_background_position_x) { struct css_len q; int ax; if (bg_pos_word(v, c, &q, &ax)) st->bg_x = q; }
+    else if (pid == P_background_position_y) { struct css_len q; int ax; if (bg_pos_word(v, c, &q, &ax)) st->bg_y = q; }
+    else if (pid == P_background_size) bg_sizes(st, v, c);
+    else if (pid == P_background_repeat) { char w[32]; word(v, w, sizeof w); bg_repeat_word(st, w); }
     else if (pid == P_height) { if (parse_len(v, c, &l)) st->height = l; }
     else if (pid == P_flex_direction) { st->flex_row = !istarts(v, "column"); st->freverse = strstr(v, "reverse") != 0; }
     /* (Ed10 V4) The rest of flexbox. */
@@ -1886,7 +2014,7 @@ static const char browser_sheet[] =
     "th{text-align:center}"
     "caption{display:block;text-align:center}"
     "img,input,button,select,textarea{display:inline-block}"
-    "button{padding:1px 6px}"
+    "button{padding:1px 6px;border:1px solid #767676;background:#e9e9ed;color:#000;text-align:center}"   /* (Ed10 V6: drawn from CSS, so a page can restyle it) */
     "mark{background-color:yellow;color:black}"
     "summary{font-weight:bold}";
 
@@ -1961,6 +2089,7 @@ static void initial(struct css_style *st, const struct css_style *parent) {
     st->flex_row = 1;                                                 /* (flex-direction's default: row) */
     st->fshrink = 100;                                                /* (Ed10 V4) flex-shrink: 1 */
     st->align_items = FA_STRETCH;
+    st->bg_repeat = 3;                                                /* (Ed10 V6) background-repeat: repeat */
     for (int i = 0; i < 4; i++) st->border_color[i] = st->color;
 }
 

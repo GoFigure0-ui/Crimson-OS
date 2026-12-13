@@ -85,6 +85,7 @@ static void picture(const struct web_image *im, int x, int y, int w, int h, int 
     }
     picture_part(im, 0, 0, (int)iw, (int)ih, x, y, w, h);
 }
+static int tint_on; static unsigned tint;               /* (Ed10 V6) a mask: this colour, the picture's alpha */
 static void picture_part(const struct web_image *im, int sx0, int sy0, int sw, int sh, int x, int y, int w, int h) {
     if (w <= 0 || h <= 0) return;
     int y0 = y < V->y ? V->y : y, y1 = y + h > V->y + V->h ? V->y + V->h : y + h;
@@ -114,9 +115,56 @@ static void picture_part(const struct web_image *im, int sx0, int sy0, int sw, i
                     }
                 p = (a / n) << 24 | (r / n) << 16 | (g / n) << 8 | (b / n);
             }
+            if (tint_on) p = (p & 0xFF000000u) | tint;
             row[xx] = blend(row[xx], p);
         }
     }
+}
+
+/* (Ed10 V6) A box's background picture (x, y, w, h: the box on the target): sized by
+   background-size, placed by background-position, tiled by background-repeat,
+   and kept inside the box. */
+static int bg_len(const struct css_len *l, int box) { return l->unit == '%' ? box * l->v / 100 + l->add : l->v + l->add; }
+static void background(const struct web_image *im, const struct css_style *st, int x, int y, int w, int h) {
+    if (!im || im->width <= 0 || im->height <= 0 || w <= 0 || h <= 0) return;
+    long iw = im->width, ih = im->height, tw = iw, th = ih;
+    if (st->bg_size == BG_COVER || st->bg_size == BG_CONTAIN) {
+        int wide = iw * h > ih * w;                               /* (wider in shape than the box) */
+        if ((st->bg_size == BG_COVER) == wide) { th = h; tw = iw * h / ih; }
+        else { tw = w; th = ih * w / iw; }
+    } else {
+        int has_w = st->bg_w.unit != 0, has_h = st->bg_h.unit != 0;
+        if (has_w) tw = bg_len(&st->bg_w, w);
+        if (has_h) th = bg_len(&st->bg_h, h);
+        if (has_w && !has_h) th = ih * tw / iw;
+        if (has_h && !has_w) tw = iw * th / ih;
+    }
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    /* position: a percentage lines that point of the picture up with that point of the box */
+    long px = st->bg_x.unit == '%' ? (w - tw) * st->bg_x.v / 100 + st->bg_x.add : st->bg_x.v + st->bg_x.add;
+    long py = st->bg_y.unit == '%' ? (h - th) * st->bg_y.v / 100 + st->bg_y.add : st->bg_y.v + st->bg_y.add;
+    /* clip to the box (and the window) */
+    struct paint_view clip = *V;
+    const struct paint_view *was = V;
+    int cx0 = x > V->x ? x : V->x, cy0 = y > V->y ? y : V->y;
+    int cx1 = x + w < V->x + V->w ? x + w : V->x + V->w, cy1 = y + h < V->y + V->h ? y + h : V->y + V->h;
+    if (cx1 <= cx0 || cy1 <= cy0) return;
+    clip.x = cx0; clip.y = cy0; clip.w = cx1 - cx0; clip.h = cy1 - cy0;
+    V = &clip;
+    long x0 = x + px, y0 = y + py;
+    if (st->bg_repeat & 1) { while (x0 > cx0) x0 -= tw; while (x0 + tw <= cx0) x0 += tw; }
+    if (st->bg_repeat & 2) { while (y0 > cy0) y0 -= th; while (y0 + th <= cy0) y0 += th; }
+    int tiles = 0;
+    for (long ty = y0; ty < cy1 && tiles < 4000; ty += th) {
+        for (long tx = x0; tx < cx1 && tiles < 4000; tx += tw) {
+            picture_part(im, 0, 0, (int)iw, (int)ih, (int)tx, (int)ty, (int)tw, (int)th);
+            tiles++;
+            if (!(st->bg_repeat & 1)) break;
+        }
+        if (!(st->bg_repeat & 2)) break;
+    }
+    V = was;
 }
 
 static int is_type(struct dom_node *n, const char *t) { const char *ty = dom_attr(n, "type"); return ty && !strcmp(ty, t); }
@@ -260,6 +308,14 @@ void paint_page(struct paint_target *t, const struct layout *L, const struct pai
             break;
         }
         case LI_CONTROL: control(it, x, y); break;
+        case LI_BGIMAGE:
+            if (!it->node->image || !it->node->style) break;
+            if (it->flags & LF_MASK) {                         /* (Ed10 V6) a mask: fitted in the box, centred, in the box's colour */
+                tint_on = 1; tint = it->color & 0xFFFFFF;
+                picture(it->node->image, x, y, it->w, it->h, 2);
+                tint_on = 0;
+            } else background(it->node->image, it->node->style, x, y, it->w, it->h);
+            break;
         }
     }
 }

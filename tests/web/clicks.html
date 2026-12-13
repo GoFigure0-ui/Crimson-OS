@@ -4,6 +4,10 @@
 <style>
 .b { display: block; width: 520px; padding: 8px; margin: 6px 0; background: #036; color: #fff; }
 img.pick { width: 100px; height: 60px; margin: 4px; border: 2px solid #999; }
+/* (Ed10 V6) a captcha's squares: a hidden box, ticked by clicking its picture */
+.sq input { display: none; }
+.sq img { width: 100px; height: 60px; margin: 4px; border: 6px solid #d00; }
+.sq input:checked + img { border-color: #080; }
 </style></head>
 <body>
 <h1>Clicks</h1>
@@ -17,6 +21,8 @@ img.pick { width: 100px; height: 60px; margin: 4px; border: 2px solid #999; }
 <div class="b" id="c6">6. (pictures above) each click swaps the pictures for new ones</div>
 <a class="b" id="c7" href="clicks.html?again">7. Changes the address in a script (goes to this page again)</a>
 <div class="b" id="c8"><input id="c8i" placeholder="8. type here: each letter rewrites this box"></div>
+<p>9. (Ed10 V6) Click each picture: its red frame turns green (a label ticks its hidden box, as in DuckDuckGo's captcha).</p>
+<div class="sq"><label for="k1"><input type="checkbox" id="k1" name="k1"><img src="green.png" alt=" "></label><label><input type="checkbox" name="k2"><img src="green.png" alt=" "></label></div>
 <script>
 document.getElementById('c1').addEventListener('click', function (e) { e.preventDefault(); this.remove(); });
 document.getElementById('c2').addEventListener('click', function () { this.setAttribute('href', '#y' + Math.random()); this.setAttribute('title', 'new ' + Date.now()); this.className = 'b changed x' + Math.random(); });

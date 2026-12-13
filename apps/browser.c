@@ -405,6 +405,41 @@ static int remove_ads(struct dom_node *doc) {
 #define SHEETS_MAX 48
 #define SHEETS_BYTES (16L << 20)
 static int sheets_got, sheets_failed, sheets_skipped;
+/* (Ed10 V6) A linked sheet's url(...)s made whole, from the sheet's own address
+   (they're relative to it, not to the page). A new string, or 0. */
+static char *sheet_urls(const char *css, long len, const char *sheet_url) {
+    long room = len * 2 + 1024, n = 0;
+    char *out = malloc((size_t)room);
+    if (!out) return 0;
+    for (long i = 0; i < len; ) {
+        if (i + 4 <= len && (css[i] == 'u' || css[i] == 'U') && !strncmp(css + i + 1, "rl(", 3) && (i == 0 || !isalnum((unsigned char)css[i - 1]))) {
+            long j = i + 4;
+            while (j < len && (css[j] == ' ' || css[j] == '\t')) j++;
+            char q = j < len && (css[j] == '"' || css[j] == '\'') ? css[j++] : 0;
+            long s0 = j;
+            while (j < len && (q ? css[j] != q : (css[j] != ')' && css[j] != ' '))) j++;
+            char u[1100], abs[1100];
+            long ul = j - s0;
+            if (ul > 0 && ul < (long)sizeof u) {
+                memcpy(u, css + s0, (size_t)ul); u[ul] = 0;
+                if (!starts_ci(u, "data:") && u[0] != '#' && web_resolve(sheet_url, u, abs, sizeof abs)) {
+                    long al = (long)strlen(abs);
+                    if (n + al + 8 + (len - i) >= room) { room = (n + al + 8 + (len - i)) * 2; char *m = realloc(out, (size_t)room); if (!m) { free(out); return 0; } out = m; }
+                    memcpy(out + n, "url(", 4); n += 4;
+                    if (q) out[n++] = q;
+                    memcpy(out + n, abs, (size_t)al); n += al;
+                    i = j;                                         /* (the rest: closing quote, bracket) */
+                    continue;
+                }
+            }
+        }
+        if (n + 2 >= room) { room *= 2; char *m = realloc(out, (size_t)room); if (!m) { free(out); return 0; } out = m; }
+        out[n++] = css[i++];
+    }
+    out[n] = 0;
+    return out;
+}
+
 static void stylesheets(struct tab *t, int fetch) {
     t->css = css_new();
     int w = view_w() / zoom(), got = 0, tried = 0;
@@ -436,18 +471,22 @@ static void stylesheets(struct tab *t, int fetch) {
             say(m, 0);
             int ok = web_resource(url, t->url, &res, "text/css,*/*", 2L << 20) == 0;
             if (!ok && res.stopped) break;
+            /* (Ed10 V6) its url()s made whole from its own address; kept to read again later */
+            char *text = ok ? sheet_urls(res.body, res.body_len, url) : 0;
+            long tl = text ? (long)strlen(text) : 0;
+            if (ok) {
+                if (text) css_add(t->css, text, tl, w); else { css_add(t->css, res.body, res.body_len, w); tl = res.body_len; }
+                got++; bytes += tl;
+            } else sheets_failed++;
             struct kept_sheet *ks = realloc(t->kept, (size_t)(t->nkept + 1) * sizeof *ks);
-            if (ks) {
-                t->kept = ks;
-                ks = &t->kept[t->nkept];
-                ks->url = strdup_(url);
-                ks->text = ok ? malloc((size_t)res.body_len + 1) : 0;
-                ks->len = ks->text ? res.body_len : 0;
-                if (ks->text) { memcpy(ks->text, res.body, (size_t)res.body_len); ks->text[res.body_len] = 0; }
-                if (ks->url) t->nkept++; else free(ks->text);
-            }
-            if (ok) { css_add(t->css, res.body, res.body_len, w); got++; bytes += res.body_len; }
-            else sheets_failed++;
+            char *ku = ks ? strdup_(url) : 0;
+            if (ks) t->kept = ks;
+            if (ks && ku) {
+                ks = &t->kept[t->nkept++];
+                ks->url = ku; ks->text = text; ks->len = text ? tl : 0;     /* (text 0: it failed, or no memory) */
+                text = 0;
+            } else free(ku);
+            free(text);
         }
     }
     sheets_got = got;
@@ -1448,7 +1487,116 @@ static void open_page(const char *where, const char *post, int remember) {
 }
 
 /* ---------- Pictures in a page, as they come into view ---------- */
+static double atof_(const char *s) {                  /* (Crimson's libc has no atof) "12.5" -> 12.5 */
+    double v = 0, f = 0.1;
+    int neg = 0;
+    while (*s == ' ') s++;
+    if (*s == '-') { neg = 1; s++; }
+    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+    if (*s == '.') for (s++; *s >= '0' && *s <= '9'; s++, f /= 10) v += (*s - '0') * f;
+    return neg ? -v : v;
+}
+/* (Ed10 V6) The width a picture will be shown at, from sizes="(max-width: 600px) 100vw, 50vw"
+   (the first whose media query holds; the last has none); 100vw without it. */
+static int sizes_width(const char *sizes) {
+    int vw = view_w() / zoom();
+    if (!sizes || !*sizes) return vw;
+    const char *p = sizes;
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        const char *q = p;
+        int depth = 0;
+        while (*q && (depth || *q != ',')) { if (*q == '(') depth++; else if (*q == ')' && depth) depth--; q++; }
+        /* this entry is [p, q): an optional "(...)" query, then a length (the last word) */
+        const char *len = q;
+        while (len > p && len[-1] == ' ') len--;
+        const char *end = len;
+        while (len > p && len[-1] != ' ' && len[-1] != ')') len--;
+        char cond[300];
+        int cl = (int)(len - p);
+        if (cl >= (int)sizeof cond) cl = sizeof cond - 1;
+        memcpy(cond, p, (size_t)cl); cond[cl] = 0;
+        int has_cond = 0;
+        for (int i = 0; i < cl; i++) if (cond[i] != ' ') has_cond = 1;
+        if (!has_cond || css_media(cond, vw)) {
+            double v = atof_(len);
+            int u = (int)(end - len);
+            if (u >= 2 && !strncmp(end - 2, "vw", 2)) return (int)(vw * v / 100);
+            if (u >= 2 && !strncmp(end - 2, "px", 2)) return (int)v;
+            if (u >= 3 && !strncmp(end - 3, "rem", 3)) return (int)(v * 16);
+            if (u >= 2 && !strncmp(end - 2, "em", 2)) return (int)(v * 16);
+            return vw;                                             /* (calc() and the like: the window) */
+        }
+        p = q;
+    }
+    return vw;
+}
+/* (Ed10 V6) The best of srcset="a.jpg 400w, b.jpg 800w" (or "1x, 2x") for a picture
+   shown slot_w wide: the smallest at least that wide (else the widest); for x, 1x. */
+static int pick_srcset(const char *ss, int slot_w, char *buf, int max) {
+    int best_w = -1, best_over = 0, got = 0;
+    double best_x = 0;
+    const char *p = ss;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\t') p++;
+        if (!*p) break;
+        const char *u = p;
+        while (*p && *p != ' ' && *p != '\n' && *p != '\t') p++;
+        const char *ue = p;
+        int no_desc = 0;
+        while (ue > u && ue[-1] == ',') { ue--; no_desc = 1; }      /* "a.jpg, b.jpg" */
+        double w = 0, x = 0;
+        if (!no_desc) {
+            while (*p && *p != ',') {
+                while (*p == ' ') p++;
+                const char *d = p;
+                while (*p && *p != ' ' && *p != ',') p++;
+                if (p > d && (p[-1] == 'w' || p[-1] == 'W')) w = atof_(d);
+                else if (p > d && (p[-1] == 'x' || p[-1] == 'X')) x = atof_(d);
+            }
+        }
+        if (!w && !x) x = 1;
+        int take = 0;
+        if (w > 0) {
+            int over = w >= slot_w;
+            if (best_w < 0 || (over && (!best_over || w < best_w)) || (!over && !best_over && w > best_w)) { take = 1; best_w = (int)w; best_over = over; }
+        } else if (best_w < 0) {
+            double d = x - 1, bd = best_x - 1;
+            if (!got || (d >= 0 && (bd < 0 || d < bd)) || (d < 0 && bd < 0 && x > best_x)) { take = 1; best_x = x; }
+        }
+        if (take && ue > u) {
+            int k = (int)(ue - u);
+            if (k > max - 1) k = max - 1;
+            memcpy(buf, u, (size_t)k); buf[k] = 0;
+            got = 1;
+        }
+    }
+    return got;
+}
+static int picture_type_ok(const char *t) {                     /* (<source type>: kinds we can decode) */
+    return !t || !*t || starts_ci(t, "image/png") || starts_ci(t, "image/jpeg") || starts_ci(t, "image/jpg") || starts_ci(t, "image/gif") ||
+           starts_ci(t, "image/svg") || starts_ci(t, "image/webp");
+}
+
 static const char *picture_src(struct dom_node *n, char *buf, int max) {
+    /* (Ed10 V6) <picture>: its first <source> whose media and type suit us */
+    if (n->parent && n->parent->type == DOM_ELEMENT && !strcmp(n->parent->tag, "picture")) {
+        for (struct dom_node *c = n->parent->first; c && c != n; c = c->next) {
+            if (c->type != DOM_ELEMENT || strcmp(c->tag, "source")) continue;
+            const char *media = dom_attr(c, "media"), *ss = dom_attr(c, "srcset");
+            if (!ss) ss = dom_attr(c, "data-srcset");
+            if (!ss || !picture_type_ok(dom_attr(c, "type")) || (media && *media && !css_media(media, view_w() / zoom()))) continue;
+            const char *sz = dom_attr(c, "sizes");
+            if (!sz) sz = dom_attr(n, "sizes");
+            if (pick_srcset(ss, sizes_width(sz), buf, max)) return buf;
+        }
+    }
+    /* (Ed10 V6) srcset: the size that suits, as browsers choose it over src */
+    {
+        const char *ss = dom_attr(n, "srcset");
+        if (!ss || !*ss) ss = dom_attr(n, "data-srcset");
+        if (ss && *ss && pick_srcset(ss, sizes_width(dom_attr(n, "sizes")), buf, max)) return buf;
+    }
     const char *s = dom_attr(n, "src");
     const char *lazy = dom_attr(n, "data-src");
     if (!lazy) lazy = dom_attr(n, "data-original");
@@ -1514,17 +1662,19 @@ static int load_one_picture(void) {
     if (!T->awake || !T->dom || !set.pictures) { T->images = 0; return 0; }
     long top = T->scroll - 300, bottom = T->scroll + view_h() + 900;
     struct dom_node *want = 0;
+    int want_bg = 0;
     for (int i = 0; i < T->lay.n; i++) {
         struct layout_item *it = &T->lay.items[i];
-        if (it->kind != LI_IMAGE || it->node->image_state || !strcmp(it->node->tag, "svg")) continue;   /* (<svg>: drawn by paint) */
+        if ((it->kind != LI_IMAGE && it->kind != LI_BGIMAGE) || it->node->image_state || !strcmp(it->node->tag, "svg")) continue;   /* (<svg>: drawn by paint) */
         if (it->y + it->h < top || it->y > bottom) continue;
         want = it->node;
+        want_bg = it->kind == LI_BGIMAGE ? ((it->flags & LF_MASK) ? 2 : 1) : 0;
         break;
     }
     if (!want) { T->images = 0; return 0; }
     char buf[1100], url[1100], why[120];
     why[0] = 0;
-    const char *src = picture_src(want, buf, sizeof buf);
+    const char *src = want_bg ? (want->style ? (want_bg == 2 ? want->style->mask_url : want->style->bg_url) : 0) : picture_src(want, buf, sizeof buf);   /* (Ed10 V6: or its background, or mask) */
     want->image_state = 3;
     if (!src || !*src) return 1;
     struct web_image *im = 0;
@@ -1562,7 +1712,7 @@ static int load_one_picture(void) {
         web_poll = idle_poll;
         cookies_enabled = set.cookies;
         long t0 = uptime_ms();
-        int r = web_resource(url, T->url, &res, "image/png,image/jpeg,image/gif,image/*;q=0.5", 6L << 20);
+        int r = web_resource(url, T->url, &res, "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.5", 6L << 20);
         web_poll = 0;
         if (r && res.stopped) { want->image_state = 0; return 1; }   /* you did something: try again later */
         long t1 = uptime_ms();
@@ -1575,6 +1725,7 @@ static int load_one_picture(void) {
     T->pics_ok++;
     want->image = shrink(im);
     want->image_state = 2;
+    if (want_bg) return 1;                                     /* (a background: its box keeps its shape) */
     const char *aw = dom_attr(want, "width"), *ah = dom_attr(want, "height");
     long w = aw ? atoi(aw) : 0, h = ah ? atoi(ah) : 0;
     long said = w > 0 && h > 0 ? w * 1000 / h : 0, real = want->image->height ? (long)want->image->width * 1000 / want->image->height : 0;
@@ -1693,6 +1844,21 @@ static void about(const char *want) {
             return;
         }
         page = "programs";
+    } else if (!strcmp(name, "source")) {          /* (Ed10 V6) the page as it is now (scripts' changes too), as HTML */
+        char *h = T->dom && !T->internal ? dom_html(T->dom, 0) : 0;
+        char from[1100];
+        snprintf(from, sizeof from, "%s", T->url);
+        ab_start();
+        ab_add("<title>Source</title><p class=dim>");
+        ab_esc(from);
+        ab_add(" as it is now, with its scripts' changes:</p><pre style=\"white-space:pre-wrap\">");
+        if (h) ab_esc(h); else ab_add("(No web page in this tab.)");
+        ab_add("</pre>");
+        free(h);
+        ab_show();
+        snprintf(T->url, sizeof T->url, "about:source");
+        snprintf(T->status, sizeof T->status, "The Browser's own page.");
+        return;
     } else page = name[0] ? name : "start";
 
     snprintf(T->url, sizeof T->url, "about:%s", page);
@@ -1963,7 +2129,13 @@ static void submit(struct dom_node *by) {
 /* Clicking (or Enter on) a form control. */
 static void use_control(struct dom_node *n) {
     if (is_typing_box(n)) { focus = F_FIELD; field = n; if (!n->value) n->value = strdup_(control_value(n)); return; }
-    if (!strcmp(n->tag, "input") && input_type(n, "checkbox")) { n->checked = !(n->checked >= 0 ? n->checked : dom_attr(n, "checked") != 0); T->edited = 1; return; }
+    if (!strcmp(n->tag, "input") && input_type(n, "checkbox")) {
+        n->checked = !(n->checked >= 0 ? n->checked : dom_attr(n, "checked") != 0);
+        T->edited = 1;
+        T->restyle_due = 1;                                   /* (Ed10 V6: for :checked styles) */
+        if (T->js) { js_dispatch(T->js, n, "input"); js_dispatch(T->js, n, "change"); after_scripts(); }
+        return;
+    }
     if (!strcmp(n->tag, "input") && input_type(n, "radio")) {
         const char *name = dom_attr(n, "name");
         struct dom_node *form = dom_ancestor(n, "form");
@@ -1972,6 +2144,8 @@ static void use_control(struct dom_node *n) {
             if (o->type == DOM_ELEMENT && !strcmp(o->tag, "input") && input_type(o, "radio") && name && dom_attr(o, "name") && !strcmp(dom_attr(o, "name"), name)) o->checked = 0;
         n->checked = 1;
         T->edited = 1;
+        T->restyle_due = 1;
+        if (T->js) { js_dispatch(T->js, n, "input"); js_dispatch(T->js, n, "change"); after_scripts(); }
         return;
     }
     if (!strcmp(n->tag, "select")) {                          /* the next choice */
@@ -2011,6 +2185,14 @@ static struct dom_node *node_at(int x, int y) {
 }
 
 /* What's at a point on screen: the link or control (0 = nothing to use). */
+/* (Ed10 V6) The control a <label> is for: its for="id", else the first one inside it. */
+static struct dom_node *label_control(struct dom_node *lb) {
+    const char *id = dom_attr(lb, "for");
+    if (id && *id) { struct dom_node *c = dom_by_id(T->dom, id); return c && is_control(c) ? c : 0; }
+    for (struct dom_node *c = lb; c; c = dom_next(c, lb))
+        if (c != lb && c->type == DOM_ELEMENT && is_control(c)) return c;
+    return 0;
+}
 static struct dom_node *thing_at(int x, int y) {
     if (y < TOP_Y || y >= pic.height - STATUS_H || x >= view_w()) return 0;
     long py = y - TOP_Y + T->scroll;
@@ -2020,8 +2202,14 @@ static struct dom_node *thing_at(int x, int y) {
         long iy = (it->flags & LF_FIXED) ? py - T->scroll : py;    /* (Ed9 V3.3) */
         if (x < it->x || x >= it->x + it->w || iy < it->y || iy >= it->y + it->h) continue;
         if (it->kind == LI_CONTROL) return it->node;
+        struct dom_node *bt = dom_ancestor(it->node, "button");   /* (Ed10 V6) a <button>: anything in it */
+        if (bt) return bt;
         struct dom_node *a = dom_ancestor(it->node, "a");
         if (a && dom_attr(a, "href")) return a;
+        /* (Ed10 V6) Anything in a <label> (a captcha's picture) stands for its control,
+           even a hidden one: clicking it ticks the box. */
+        struct dom_node *lb = dom_ancestor(it->node, "label");
+        if (lb) return label_control(lb);
         return 0;
     }
     return 0;
@@ -2039,7 +2227,7 @@ static void next_link(void) {
     if (chosen) {
         for (int i = 0; i < T->lay.n; i++) {
             struct layout_item *it = &T->lay.items[i];
-            struct dom_node *t = it->kind == LI_CONTROL ? it->node : dom_ancestor(it->node, "a");
+            struct dom_node *t = it->kind == LI_CONTROL ? it->node : dom_ancestor(it->node, "button") ? dom_ancestor(it->node, "button") : dom_ancestor(it->node, "a");
             if (t == chosen) start = i + 1;
         }
     } else {
@@ -2049,7 +2237,10 @@ static void next_link(void) {
         struct layout_item *it = &T->lay.items[i];
         struct dom_node *t = 0;
         if (it->kind == LI_CONTROL) t = it->node;
-        else if (it->kind == LI_TEXT || it->kind == LI_IMAGE) { t = dom_ancestor(it->node, "a"); if (t && !dom_attr(t, "href")) t = 0; }
+        else if (it->kind == LI_TEXT || it->kind == LI_IMAGE) {
+            t = dom_ancestor(it->node, "button");                  /* (Ed10 V6) */
+            if (!t) { t = dom_ancestor(it->node, "a"); if (t && !dom_attr(t, "href")) t = 0; }
+        }
         if (!t || t == chosen) continue;
         chosen = t;
         scroll_to_item(i);

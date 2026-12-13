@@ -37,6 +37,7 @@ struct css_style {
     unsigned char border[4];                       /* widths in px */
     unsigned border_color[4];
     struct css_len width, min_width, max_width, height;
+    struct css_len min_height;                     /* (Ed10 V6) */
     struct css_var *vars;                          /* custom properties (--x), passed down */
     unsigned char clear;                           /* 1 left, 2 right, 3 both */
     unsigned char bfc;                             /* 1 overflow not visible, 2 display:flow-root: contains its floats */
@@ -67,7 +68,16 @@ struct css_style {
     struct css_len basis;
     unsigned char fwrap, freverse, justify, align_items, align_self;
     short order;
+    /* (Ed10 V6) background-image (its first url()) and how it's placed. */
+    const char *bg_url;
+    struct css_len bg_x, bg_y;                     /* background-position ('%' or px; unit 0 = 0) */
+    struct css_len bg_w, bg_h;                     /* background-size lengths (unit 0 = auto) */
+    unsigned char bg_size;                         /* BG_LENGTHS, BG_COVER, BG_CONTAIN */
+    unsigned char bg_repeat;                       /* 1 across, 2 down (3: repeat, the default) */
+    unsigned char border_clear;                    /* (Ed10 V6) sides (bit i) whose border is transparent: space, not drawn */
+    const char *mask_url;                          /* (Ed10 V6) mask-image: the box's colour shows only where it's solid (icons) */
 };
+enum { BG_LENGTHS, BG_COVER, BG_CONTAIN };
 enum { POS_STATIC, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED, POS_STICKY };
 enum { FJ_START, FJ_END, FJ_CENTER, FJ_BETWEEN, FJ_AROUND, FJ_EVENLY };
 enum { FA_AUTO, FA_STRETCH, FA_START, FA_END, FA_CENTER };      /* (align-self auto: the container's align-items) */
@@ -85,6 +95,7 @@ int  css_rule_count(const struct css_sheet *s);
    "div.card > a, #top")? 1 yes, 0 no, -1 a selector we can't read. And the
    elements under root that match, in page order (how many; -1 as before). */
 int css_matches(struct dom_node *n, const char *sel);
+int css_media(const char *query, int viewport_w);            /* (Ed10 V6) does a media query (list) hold? */
 int css_query(struct dom_node *root, const char *sel, struct dom_node **out, int max);
 
 /* (Ed10 V1) What the page's styles asked for that wasn't understood (for

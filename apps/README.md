@@ -1157,3 +1157,47 @@ Pages now get the CSS written for today's browsers. Before, those rules were thr
 - **DuckDuckGo's main site** is still blank: jQuery now starts, but its later scripts stop on other errors. (Its captcha page wasn't checked here: it only comes when DuckDuckGo suspects a bot.)
 - **The layout work from V4's list:** Wikipedia's infobox, `z-index`, `overflow` clipping, `translate()`, grid areas, ellipsis, GitHub's repository sidebar.
 - **CNN** (not checked here).
+
+## The Browser edition, V6: pictures and controls (Edition 10 V6)
+
+**WebP pictures, with Crimson's own decoder** (`apps/web/webp.c`, `apps/web/vp8.c`):
+- **Lossless (VP8L):** prefix codes, back-references and the colour cache, then its four transforms (prediction from neighbours, colour decorrelation, green subtracted, palettes).
+- **Lossy (VP8):** a key frame of the VP8 codec: the boolean decoder, intra prediction (whole macroblocks and each 4x4 block), the coefficient tokens, the inverse DCT and Walsh-Hadamard transforms, the loop filter, then YUV to RGB with smooth chroma.
+- **With transparency** (VP8X with ALPH, raw or lossless-coded, filtered), and the first frame of an animated one.
+- Written from the published descriptions: the lossless format's specification and RFC 6386 for VP8. VP8's big constant tables (`apps/web/vp8_tables.h`) were generated from the RFC's text by a script; where they come from, and the BSD-style licence of the RFC's reference decoder, are at the top of that file. No libwebp code.
+- **Checked on the Mac against macOS's own WebP reader,** on Google's five WebP samples (lossy, lossless, lossy with alpha):
+  - lossy pictures match within 1 in every channel;
+  - lossless ones match exactly, apart from nearly-transparent pixels (macOS keeps them premultiplied, which loses their colour);
+  - a 1024x772 photo takes 23 ms on the Mac.
+- **Broken files can't crash it:** 3,600 cut-short and damaged copies, under AddressSanitizer and UBSan: no memory errors, no undefined behaviour.
+- The Browser now asks sites for WebP first, as other browsers do.
+
+**The right picture** (`apps/browser.c`):
+- `srcset` with widths (`400w`) or densities (`2x`): the smallest picture at least as wide as it will be shown (from `sizes`, its media queries and lengths), as browsers choose it over `src`.
+- `<picture>`: its first `<source>` whose `media` holds and whose `type` the Browser can read (PNG, JPEG, GIF, SVG, WebP).
+
+**Background pictures** (`apps/web/css.c`, `layout.c`, `paint.c`):
+- `background-image` and the `background` shorthand's `url()`, with `background-size` (`cover`, `contain`, lengths), `background-position` (keywords, percentages, lengths) and `background-repeat`, kept inside their box.
+- A linked stylesheet's `url()`s are made whole from the stylesheet's own address (they're relative to it, not to the page).
+- **`mask-image`:** a box's colour shows only where its mask picture is solid. Many sites draw their icons this way (Wikipedia's menu and table of contents).
+
+**Controls as pages make them:**
+- **`<button>`** is laid out from what's in it (icons, spans) and the page's CSS, like any box, with a plain grey look only when the page doesn't style it. GitHub's menu, search bar and sign-up button follow its design now.
+- **Labels:** clicking anything in a `<label>` (even a picture, with the box itself hidden) ticks its checkbox or picks its radio button, as in DuckDuckGo's captcha squares ("Click to tick or untick it."). The page is styled again after each tick, for `:checked`.
+- Ticking a box tells the page's scripts (`input` and `change` events).
+- **Borders around pictures** are drawn now (a captcha marks a chosen square that way), and **transparent borders** take their space without being drawn.
+- **`min-height`.**
+
+**about:source** shows the page as it is now, with its scripts' changes, as HTML (that's how the captcha's squares were found).
+
+**Checked in QEMU:**
+- **The pictures test page:** all 9 boxes green (`srcset`, `<picture>`, WebP, SVG, lazy, `background-size: cover`, `mask-image`).
+- **Google's WebP samples:** lossy, lossless and transparent ones all show correctly.
+- **The clicks test page:** captcha-style squares turn from red to green when their pictures are clicked.
+- **No changes elsewhere:** the selectors, hiding, values, flex, grid, at-rules and scripts pages pass as before; GitHub, BBC, Wikipedia and Hacker News look as before or better.
+
+**Not done yet** (on the list):
+- **Decoding pictures on a second thread** (the plan's other V6 item): they're still decoded between the things you do.
+- **DuckDuckGo's real captcha:** the way it works is handled, but it didn't come up during testing, so sending one hasn't been tried.
+- **GitHub's search icon** inside its button doesn't show yet.
+- **From before:** GitHub's big heading, DuckDuckGo's main site, and V4's layout list.
