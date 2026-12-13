@@ -339,7 +339,8 @@ static void measure_now(struct dom_node *n, int *mn, int *mx, int depth) {
             if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
             int a = 0, b = 0;
             measure(c, &a, &b, depth + 1);
-            *mn += a; *mx += b;
+            if (st->fwrap) { if (a > *mn) *mn = a; } else *mn += a;   /* (Ed10 V4) a wrapping row is as narrow as its widest item */
+            *mx += b;
         }
     } else measure_children(n, mn, mx, depth);
     int extra = box_extra(st);
@@ -482,11 +483,20 @@ static void borders(const struct css_style *st, int x, int y, int w, int h, stru
 }
 
 /* The box's width (border edge) and where it starts, from the room there is. */
+/* (Ed10 V4) A flex item's width is the flex layout's: box_width takes it
+   (the whole room it's given, less margins) instead of width/max-width. */
+static struct dom_node *force_node;
 static void box_width(struct dom_node *n, int avail, int *bx, int *bw, int shrink) {
     const struct css_style *st = n->style;
     int ml = st->margin[3] * zoom, mr = st->margin[1] * zoom;
     int pad = (st->padding[1] + st->padding[3] + st->border[1] + st->border[3]) * zoom;
     int w;
+    if (n == force_node) {
+        force_node = 0;
+        w = avail - ml - mr;
+        *bx = ml; *bw = w < 0 ? 0 : w;
+        return;
+    }
     if (st->width.unit == 'p' && st->width.v > 0) w = st->width.v * zoom + pad;
     else if (st->width.unit == '%') w = avail * st->width.v / 100 + st->width.add * zoom;
     else if (shrink) { int a, b; measure(n, &a, &b, 0); w = b - (st->margin[1] + st->margin[3]); if (w > avail - ml - mr) w = avail - ml - mr; if (w < a - ml - mr) w = a - ml - mr; }
@@ -548,7 +558,7 @@ static int layout_block(struct dom_node *n, int x, int y, int avail, int depth, 
     if (bfc) began = fc_begin();
     if (st->display == D_TABLE) h = layout_table(n, cx, cy, cw2, depth);
     else if (is_grid(st)) h = layout_grid(n, cx, cy, cw2, depth);
-    else if (st->display == D_FLEX && st->flex_row) h = layout_flex(n, cx, cy, cw2, depth);
+    else if (st->display == D_FLEX) h = layout_flex(n, cx, cy, cw2, depth);   /* (Ed10 V4: rows and columns) */
     else h = layout_flow(n, cx, cy, cw2, depth);
     if (bfc) { int fb = fc_end(began); if (fb - cy > h) h = fb - cy; }       /* (taller, to hold its floats) */
     if (st->height.unit == 'p' && st->height.v * zoom > h && strcmp(n->tag, "body") && strcmp(n->tag, "html")) h = st->height.v * zoom;
@@ -1145,65 +1155,205 @@ static int layout_table_in(struct dom_node *t, int x, int y, int w, int depth, s
 }
 
 /* ---------- Flex rows ---------- */
-static int layout_flex_in(struct dom_node *n, int x, int y, int w, int depth, struct dom_node **kids, int *mins, int *maxs, int *widths);
+/* ---------- (Ed10 V4) Flexbox ----------
+   Items in order (order:), each starting from its basis (flex-basis, else
+   width, else its content's width); rows wrap into lines if flex-wrap
+   says so; each line's room left over goes to the items that grow, or
+   room missing is taken from those that shrink (no smaller than their
+   content, unless min-width says so); then justify-content places them
+   and align-items stretches or centres them in the line. A column stacks
+   them, as wide as it is (or centred), and shares out a set height. */
+static void stretch_box(int first, int last, struct dom_node *n, int top, int oldh, int newh);
+#define FLEX_MAX 256
+struct flex_work {
+    struct dom_node *kids[FLEX_MAX];
+    int mins[FLEX_MAX], maxs[FLEX_MAX], base[FLEX_MAX], size[FLEX_MAX], lo[FLEX_MAX], hi[FLEX_MAX];
+    int first[FLEX_MAX], last[FLEX_MAX], top[FLEX_MAX], h[FLEX_MAX], mt[FLEX_MAX], mb[FLEX_MAX];
+};
+static int layout_flex_in(struct dom_node *n, int x, int y, int w, int depth, struct flex_work *fw);
 static int layout_flex(struct dom_node *n, int x, int y, int w, int depth) {
     if (depth > 40) return layout_flow(n, x, y, w, depth);
-    struct dom_node **kids = malloc(64 * sizeof *kids);
-    int *nums = malloc(3 * 64 * sizeof *nums);
-    int h = kids && nums ? layout_flex_in(n, x, y, w, depth, kids, nums, nums + 64, nums + 128) : layout_flow(n, x, y, w, depth);
-    free(kids); free(nums);
+    struct flex_work *fw = malloc(sizeof *fw);
+    int h = fw ? layout_flex_in(n, x, y, w, depth, fw) : layout_flow(n, x, y, w, depth);
+    free(fw);
     return h;
 }
-static int layout_flex_in(struct dom_node *n, int x, int y, int w, int depth, struct dom_node **kids, int *mins, int *maxs, int *widths) {
+static int flex_align(const struct css_style *box, const struct css_style *item) {
+    return item->align_self != FA_AUTO ? item->align_self : box->align_items;
+}
+/* Lays out one item (its outer width `ow`) at (x, y); its height (margins in). */
+static int flex_item(struct flex_work *fw, int i, struct dom_node *box, int x, int y, int ow, int depth) {
+    struct dom_node *c = fw->kids[i];
+    int first = L->n, mt = 0, mb = 0, h;
+    if (is_block(c) || c->style->display == D_INLINE_BLOCK || is_picture(c) || is_control(c)) {
+        want_bfc = 1;
+        force_node = c;
+        h = layout_block(c, 0, 0, ow, depth + 1, &mt, &mb);
+        force_node = 0;
+        shift_items(first, x, y + mt);
+    } else h = run_bfc(box, c, c->next, x, y, ow, depth + 1);
+    fw->first[i] = first; fw->last[i] = L->n; fw->top[i] = y + mt; fw->h[i] = h; fw->mt[i] = mt; fw->mb[i] = mb;
+    return h + mt + mb;
+}
+static void flex_stretch(struct flex_work *fw, int i, int newh) {
+    if (newh <= fw->h[i]) return;
+    stretch_box(fw->first[i], fw->last[i], fw->kids[i], fw->top[i], fw->h[i], newh);
+    fw->h[i] = newh;
+}
+static int layout_flex_in(struct dom_node *n, int x, int y, int w, int depth, struct flex_work *fw) {
+    const struct css_style *st = n->style;
     int nk = 0;
-    for (struct dom_node *c = n->first; c && nk < 64; c = c->next) {
+    for (struct dom_node *c = n->first; c; c = c->next) {
         if (c->type == DOM_TEXT) { const char *t = c->text; while (*t == ' ' || *t == '\n' || *t == '\t' || *t == '\r') t++; if (*t) return layout_flow(n, x, y, w, depth); continue; }
         if (c->type != DOM_ELEMENT || is_hidden(c)) continue;
-        kids[nk] = c;
-        measure(c, &mins[nk], &maxs[nk], 0);
-        nk++;
+        if (nk == FLEX_MAX) return layout_flow(n, x, y, w, depth);
+        fw->kids[nk++] = c;
     }
     if (!nk) return 0;
-    int summax = 0, summin = 0;
-    for (int i = 0; i < nk; i++) { summax += maxs[i]; summin += mins[i]; }
-    if (summin > w) return layout_flow(n, x, y, w, depth);       /* won't fit side by side: one under another */
-    for (int i = 0; i < nk; i++) {
-        if (summax <= w) widths[i] = maxs[i];
-        else widths[i] = mins[i] + (summax > summin ? (w - summin) * (maxs[i] - mins[i]) / (summax - summin) : 0);
+    for (int i = 1; i < nk; i++) {                                    /* order: (a stable sort) */
+        struct dom_node *k = fw->kids[i];
+        int j = i;
+        while (j > 0 && fw->kids[j - 1]->style->order > k->style->order) { fw->kids[j] = fw->kids[j - 1]; j--; }
+        fw->kids[j] = k;
     }
-    int align = n->style->align;
-    int used = 0;
-    for (int i = 0; i < nk; i++) used += widths[i];
-    {   /* (Ed9 V3.3) flex-grow: what's left over is shared out */
-        int grow = 0;
-        for (int i = 0; i < nk; i++) grow += kids[i]->style->grow;
-        if (grow && used < w) {
-            int left = w - used, given = 0;
-            for (int i = 0; i < nk; i++) {
-                int g = kids[i]->style->grow;
-                if (!g) continue;
-                int add = left * g / grow;
-                widths[i] += add; given += add;
+    if (st->freverse) for (int i = 0; i < nk / 2; i++) { struct dom_node *t = fw->kids[i]; fw->kids[i] = fw->kids[nk - 1 - i]; fw->kids[nk - 1 - i] = t; }
+    int cg = st->col_gap * zoom, rg = st->row_gap * zoom;
+    int fixed_h = st->height.unit == 'p' && st->height.v > 0 ? st->height.v * zoom : 0;
+    int justify = st->justify;
+    if (st->freverse && st->flex_row) justify = justify == FJ_START ? FJ_END : justify == FJ_END ? FJ_START : justify;
+
+    if (!st->flex_row) {                                              /* ---- a column ---- */
+        int cy = y, total = 0;
+        for (int i = 0; i < nk; i++) {
+            struct dom_node *c = fw->kids[i];
+            const struct css_style *cs = c->style;
+            int a = flex_align(st, cs), ow = w, cx = x;
+            if (a != FA_STRETCH || cs->width.unit || is_picture(c) || is_control(c)) {   /* as wide as its content, placed across */
+                int mn, mx;
+                measure(c, &mn, &mx, 0);
+                if (cs->width.unit == 'p') mx = cs->width.v * zoom + (cs->padding[1] + cs->padding[3] + cs->border[1] + cs->border[3] + cs->margin[1] + cs->margin[3]) * zoom;
+                else if (cs->width.unit == '%') mx = w * cs->width.v / 100 + cs->width.add * zoom;
+                ow = mx < w ? mx : w;
+                if (ow < mn && mn < w) ow = mn;
+                cx = x + (a == FA_CENTER ? (w - ow) / 2 : a == FA_END ? w - ow : 0);
             }
-            for (int i = nk - 1; i >= 0 && given < left; i--) if (kids[i]->style->grow) { widths[i] += left - given; given = left; }
-            used = w;
+            int hh = flex_item(fw, i, n, cx, cy, ow, depth);
+            cy += hh + (i + 1 < nk ? rg : 0);
+            total = cy - y;
         }
+        if (fixed_h > total) {                                        /* a set height: shared out, or placed */
+            int extra = fixed_h - total, grow = 0;
+            for (int i = 0; i < nk; i++) grow += fw->kids[i]->style->fgrow;
+            int shift = 0;
+            for (int i = 0; i < nk; i++) {
+                if (shift) shift_range(fw->first[i], fw->last[i], 0, shift);
+                fw->top[i] += shift;
+                if (grow) {
+                    int add = (int)((long)extra * fw->kids[i]->style->fgrow / grow);
+                    if (add) { flex_stretch(fw, i, fw->h[i] + add); shift += add; }
+                }
+            }
+            if (!grow && (justify == FJ_CENTER || justify == FJ_END)) {
+                int d = justify == FJ_CENTER ? extra / 2 : extra;
+                shift_range(fw->first[0], fw->last[nk - 1], 0, d);
+            }
+            total = fixed_h;
+        }
+        return total;
     }
-    int cx = x + (align == TA_CENTER ? (w - used) / 2 : align == TA_RIGHT ? w - used : 0), maxh = 0;
+
+    /* ---- a row ---- */
+    long summin = 0;
     for (int i = 0; i < nk; i++) {
-        int first = L->n, mt, mb, h;
-        if (is_block(kids[i]) || kids[i]->style->display == D_INLINE_BLOCK) {
-            want_bfc = 1;
-            h = layout_block(kids[i], 0, 0, widths[i], depth + 1, &mt, &mb);
-            shift_items(first, cx, y + mt);
-            h += mt + mb;
-        } else {
-            h = run_bfc(n, kids[i], kids[i]->next, cx, y, widths[i], depth + 1);
-        }
-        if (h > maxh) maxh = h;
-        cx += widths[i];
+        struct dom_node *c = fw->kids[i];
+        const struct css_style *cs = c->style;
+        measure(c, &fw->mins[i], &fw->maxs[i], 0);
+        int edge = (cs->padding[1] + cs->padding[3] + cs->border[1] + cs->border[3] + cs->margin[1] + cs->margin[3]) * zoom;
+        int b;
+        if (cs->basis.unit == 'p') b = cs->basis.v * zoom + edge;
+        else if (cs->basis.unit == '%') b = w * cs->basis.v / 100 + cs->basis.add * zoom + edge;
+        else if (cs->width.unit == 'p' && !is_picture(c)) b = cs->width.v * zoom + edge;
+        else if (cs->width.unit == '%' && !is_picture(c)) b = w * cs->width.v / 100 + cs->width.add * zoom + edge;
+        else b = fw->maxs[i];
+        /* No smaller than its content (min-width: auto), unless min-width
+           (or overflow) says it may be; no larger than max-width. */
+        int lo = cs->min_width.unit == 'p' ? cs->min_width.v * zoom + edge : cs->bfc == 1 ? edge : fw->mins[i];
+        int hi = cs->max_width.unit == 'p' && cs->max_width.v > 0 ? cs->max_width.v * zoom + edge : 1 << 28;
+        if (cs->width.unit == 'p' && cs->basis.unit && cs->fgrow == 0 && cs->fshrink == 0) lo = hi = b;
+        /* (Crimson can't cut text off with "...", so text is never squeezed
+           below its longest word, whatever min-width says; pictures may be.) */
+        if (!is_picture(c) && lo < fw->mins[i]) lo = fw->mins[i];
+        if (lo > hi) lo = hi;
+        if (b < lo) b = lo;
+        if (b > hi) b = hi;
+        fw->base[i] = b; fw->lo[i] = lo; fw->hi[i] = hi;
+        summin += lo;
     }
-    return maxh;
+    int wrap = st->fwrap || summin + (long)cg * (nk - 1) > w;          /* (too wide even at their smallest: wrapped, one under another) */
+    int cy = y, height = 0;
+    for (int start = 0; start < nk; ) {
+        /* The line: as many as fit (at least one). */
+        int end = start, used = 0;
+        while (end < nk) {
+            int add = fw->base[end] + (end > start ? cg : 0);
+            if (wrap && end > start && used + add > w) break;
+            used += add;
+            end++;
+        }
+        /* Grow or shrink. */
+        int free_ = w - used;
+        for (int i = start; i < end; i++) fw->size[i] = fw->base[i];
+        if (free_ > 0) {
+            long grow = 0;
+            for (int i = start; i < end; i++) grow += fw->kids[i]->style->fgrow;
+            if (grow) for (int i = start; i < end; i++) {
+                int add = (int)((long)free_ * fw->kids[i]->style->fgrow / grow);
+                fw->size[i] += add;
+                if (fw->size[i] > fw->hi[i]) fw->size[i] = fw->hi[i];
+            }
+        } else if (free_ < 0) {
+            long weight = 0;
+            for (int i = start; i < end; i++) weight += (long)fw->kids[i]->style->fshrink * fw->base[i];
+            if (weight) for (int i = start; i < end; i++) {
+                long cut = (long)(-free_) * fw->kids[i]->style->fshrink * fw->base[i] / weight;
+                fw->size[i] -= (int)cut;
+                if (fw->size[i] < fw->lo[i]) fw->size[i] = fw->lo[i];
+            }
+        }
+        for (int i = start; i < end; i++) if (fw->size[i] > w) fw->size[i] = w;   /* (never wider than the line: what doesn't fit wraps inside it) */
+        int sum = 0;
+        for (int i = start; i < end; i++) sum += fw->size[i] + (i > start ? cg : 0);
+        int left = w - sum, cnt = end - start, gap0 = 0, gapi = 0;
+        if (left > 0) switch (justify) {
+            case FJ_END: gap0 = left; break;
+            case FJ_CENTER: gap0 = left / 2; break;
+            case FJ_BETWEEN: if (cnt > 1) gapi = left / (cnt - 1); else gap0 = 0; break;
+            case FJ_AROUND: gapi = left / cnt; gap0 = gapi / 2; break;
+            case FJ_EVENLY: gapi = left / (cnt + 1); gap0 = gapi; break;
+        }
+        /* Lay them out, then make them the line's height. */
+        int cx = x + gap0, lineh = 0;
+        for (int i = start; i < end; i++) {
+            int hh = flex_item(fw, i, n, cx, cy, fw->size[i], depth);
+            if (hh > lineh) lineh = hh;
+            cx += fw->size[i] + cg + gapi;
+        }
+        if (fixed_h && !wrap && cy == y && fixed_h > lineh) lineh = fixed_h;   /* (one line in a box of set height: the line is that tall) */
+        for (int i = start; i < end; i++) {
+            const struct css_style *cs = fw->kids[i]->style;
+            int a = flex_align(st, cs), outer = fw->h[i] + fw->mt[i] + fw->mb[i];
+            if (a == FA_STRETCH && !(cs->height.unit == 'p' && cs->height.v > 0) && !is_picture(fw->kids[i]) && !is_control(fw->kids[i]))
+                flex_stretch(fw, i, lineh - fw->mt[i] - fw->mb[i]);
+            else if ((a == FA_CENTER || a == FA_END) && outer < lineh) {
+                int d = a == FA_CENTER ? (lineh - outer) / 2 : lineh - outer;
+                shift_range(fw->first[i], fw->last[i], 0, d);
+            }
+        }
+        cy += lineh + (end < nk ? rg : 0);
+        height = cy - y;
+        start = end;
+    }
+    return height;
 }
 
 /* ---------- Grids ----------

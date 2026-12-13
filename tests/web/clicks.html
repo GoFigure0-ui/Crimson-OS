@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Clicks</title>
+<link rel="stylesheet" href="test.css">
+<style>
+.b { display: block; width: 520px; padding: 8px; margin: 6px 0; background: #036; color: #fff; }
+img.pick { width: 100px; height: 60px; margin: 4px; border: 2px solid #999; }
+</style></head>
+<body>
+<h1>Clicks</h1>
+<p class="how">(Ed10 V4) Each box changes the page when clicked, the way a captcha or a menu does. Click them all: the Browser must not crash. Run it with <code>browser --check-memory</code>.</p>
+<a class="b" id="c1" href="#x">1. Removes itself when clicked (a link)</a>
+<a class="b" id="c2" href="#y" title="old">2. Changes its own href, title and class when clicked</a>
+<div class="b" id="c3"><a href="#z" id="c3a">3. Replaces its parent's innerHTML when clicked</a></div>
+<div class="b" id="c4">4. Removes all its attributes when clicked</div>
+<form id="f5" action="clicks.html"><input name="q" value="duck"><button class="b" id="c5" type="submit">5. Submits a form that a script cancels, then rewrites</button></form>
+<div id="grid"><img class="pick" src="green.png" alt="a"><img class="pick" src="green.png" alt="b"><img class="pick" src="green.png" alt="c"></div>
+<div class="b" id="c6">6. (pictures above) each click swaps the pictures for new ones</div>
+<a class="b" id="c7" href="clicks.html?again">7. Changes the address in a script (goes to this page again)</a>
+<div class="b" id="c8"><input id="c8i" placeholder="8. type here: each letter rewrites this box"></div>
+<script>
+document.getElementById('c1').addEventListener('click', function (e) { e.preventDefault(); this.remove(); });
+document.getElementById('c2').addEventListener('click', function () { this.setAttribute('href', '#y' + Math.random()); this.setAttribute('title', 'new ' + Date.now()); this.className = 'b changed x' + Math.random(); });
+document.getElementById('c3a').addEventListener('click', function (e) { e.preventDefault(); document.getElementById('c3').innerHTML = '<a href="#w" id="c3a2">3. (replaced) click me again</a>'; });
+document.getElementById('c4').addEventListener('click', function () { while (this.attributes.length) this.removeAttribute(this.attributes[0].name); this.textContent = '4. (no attributes now)'; });
+document.getElementById('f5').addEventListener('submit', function (e) { e.preventDefault(); this.innerHTML = '<input name="q2" value="goose"><button class="b" type="submit">5. (rewritten) again</button>'; });
+function swap() { var g = document.getElementById('grid'); g.innerHTML = ''; for (var i = 0; i < 3; i++) { var im = document.createElement('img'); im.className = 'pick'; im.src = 'green.png?' + Math.random(); im.alt = 'p' + i; im.onclick = swap; g.appendChild(im); } }
+document.querySelectorAll('img.pick').forEach(function (im) { im.onclick = swap; });
+document.getElementById('c6').addEventListener('click', swap);
+document.getElementById('c7').addEventListener('click', function (e) { e.preventDefault(); location.href = 'clicks.html?moved'; });
+document.getElementById('c8i').addEventListener('input', function () { var v = this.value; this.parentNode.setAttribute('data-v', v); this.setAttribute('placeholder', v); });
+</script>
+</body></html>

@@ -2282,6 +2282,9 @@ static void js_cookie_get(char *out, int max) {
 static void js_cookie_set(const char *v) { struct web_url u; if (web_parse_url(T->url, &u)) cookies_in(&u, v); }
 
 int main(int argc, char **argv) {
+    /* (Ed10 V4) "browser --check-memory [address]": a slower mode that stops
+       at once if the Browser uses memory after freeing it. */
+    if (argc > 1 && !strcmp(argv[1], "--check-memory")) { malloc_debug(1); argc--; argv++; }
     if (window_open_resizable(980, 680, "Browser", &pic) != 0) {
         print("The Browser needs the desktop. (In a terminal, `fetch <address>` shows pages as text.)\n");
         return 1;

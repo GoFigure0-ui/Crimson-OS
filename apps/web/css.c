@@ -1520,6 +1520,15 @@ static void grid_columns(struct css_style *st, const char *v, const struct ctx *
 static void grid_column(struct css_style *st, const char *v) {
     while (sp(*v)) v++;
     st->grid_span = 0;
+    if (istarts(v, "auto")) {                                         /* (Ed10 V4) "auto / span 12" */
+        const char *q = v + 4;
+        while (sp(*q)) q++;
+        if (*q != '/') return;
+        q++;
+        while (sp(*q)) q++;
+        if (istarts(q, "span")) { q += 4; int n = (int)num(&q); st->grid_span = (unsigned char)(n < 1 ? 1 : n > 254 ? 254 : n); }
+        return;
+    }
     if (istarts(v, "span")) { const char *q = v + 4; int n = (int)num(&q); st->grid_span = (unsigned char)(n < 1 ? 1 : n > 254 ? 254 : n); return; }
     const char *q = v;
     int a = (int)num(&q);
@@ -1545,11 +1554,12 @@ static void gap_len(const char *w, const struct ctx *c, short *out) {
 static struct css_sheet *report_sheet;                   /* (Ed10 V1) the page's, while working out styles */
 static struct decl *cur_decl;                            /* (and the declaration being applied) */
 static int page_decls;                                   /* (1 while applying the page's own rules) */
+static int applying_inline;                              /* (Ed10 V4) 1 while applying style="" */
 /* (Ed10 V2) The properties apply() understands, by number, so a
    declaration's property is looked up once, not compared name by name
    every time (P_OTHER: anything else). */
-enum { P_NONE, P_color, P_background_color, P_background, P_display, P_visibility, P_font_weight, P_font_style, P_font_size, P_font, P_text_decoration, P_text_decoration_line, P_text_align, P_white_space, P_list_style_type, P_list_style, P_margin, P_padding, P_border, P_border_top, P_border_right, P_border_bottom, P_border_left, P_border_width, P_border_color, P_border_style, P_width, P_max_width, P_min_width, P_height, P_flex_direction, P_float, P_clear, P_overflow, P_overflow_y, P_grid_template_columns, P_grid_column, P_gap, P_grid_gap, P_column_gap, P_grid_column_gap, P_row_gap, P_grid_row_gap, P_clip, P_clip_path, P_aspect_ratio, P_object_fit, P_position, P_top, P_right, P_bottom, P_left, P_inset, P_max_height, P_flex_grow, P_flex, P_opacity, P_animation, P_animation_name, P_transition, P_transition_property, P_transition_duration, P_margin_inline, P_margin_inline_start, P_margin_inline_end, P_margin_block, P_margin_block_start, P_margin_block_end, P_padding_inline, P_padding_inline_start, P_padding_inline_end, P_padding_block, P_padding_block_start, P_padding_block_end, P_inset_inline, P_inset_inline_start, P_inset_inline_end, P_inset_block, P_inset_block_start, P_inset_block_end, P_inline_size, P_block_size, P_min_inline_size, P_max_inline_size, P_min_block_size, P_max_block_size, P_OTHER };
-static const char *const prop_names[] = { "", "color", "background-color", "background", "display", "visibility", "font-weight", "font-style", "font-size", "font", "text-decoration", "text-decoration-line", "text-align", "white-space", "list-style-type", "list-style", "margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-color", "border-style", "width", "max-width", "min-width", "height", "flex-direction", "float", "clear", "overflow", "overflow-y", "grid-template-columns", "grid-column", "gap", "grid-gap", "column-gap", "grid-column-gap", "row-gap", "grid-row-gap", "clip", "clip-path", "aspect-ratio", "object-fit", "position", "top", "right", "bottom", "left", "inset", "max-height", "flex-grow", "flex", "opacity", "animation", "animation-name", "transition", "transition-property", "transition-duration", "margin-inline", "margin-inline-start", "margin-inline-end", "margin-block", "margin-block-start", "margin-block-end", "padding-inline", "padding-inline-start", "padding-inline-end", "padding-block", "padding-block-start", "padding-block-end", "inset-inline", "inset-inline-start", "inset-inline-end", "inset-block", "inset-block-start", "inset-block-end", "inline-size", "block-size", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size" };
+enum { P_NONE, P_color, P_background_color, P_background, P_display, P_visibility, P_font_weight, P_font_style, P_font_size, P_font, P_text_decoration, P_text_decoration_line, P_text_align, P_white_space, P_list_style_type, P_list_style, P_margin, P_padding, P_border, P_border_top, P_border_right, P_border_bottom, P_border_left, P_border_width, P_border_color, P_border_style, P_width, P_max_width, P_min_width, P_height, P_flex_direction, P_float, P_clear, P_overflow, P_overflow_y, P_grid_template_columns, P_grid_column, P_gap, P_grid_gap, P_column_gap, P_grid_column_gap, P_row_gap, P_grid_row_gap, P_clip, P_clip_path, P_aspect_ratio, P_object_fit, P_position, P_top, P_right, P_bottom, P_left, P_inset, P_max_height, P_flex_grow, P_flex, P_opacity, P_animation, P_animation_name, P_transition, P_transition_property, P_transition_duration, P_margin_inline, P_margin_inline_start, P_margin_inline_end, P_margin_block, P_margin_block_start, P_margin_block_end, P_padding_inline, P_padding_inline_start, P_padding_inline_end, P_padding_block, P_padding_block_start, P_padding_block_end, P_inset_inline, P_inset_inline_start, P_inset_inline_end, P_inset_block, P_inset_block_start, P_inset_block_end, P_inline_size, P_block_size, P_min_inline_size, P_max_inline_size, P_min_block_size, P_max_block_size, P_grid_column_start, P_grid_column_end, P_flex_basis, P_flex_shrink, P_flex_wrap, P_flex_flow, P_order, P_justify_content, P_align_items, P_align_self, P_OTHER };
+static const char *const prop_names[] = { "", "color", "background-color", "background", "display", "visibility", "font-weight", "font-style", "font-size", "font", "text-decoration", "text-decoration-line", "text-align", "white-space", "list-style-type", "list-style", "margin", "padding", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-color", "border-style", "width", "max-width", "min-width", "height", "flex-direction", "float", "clear", "overflow", "overflow-y", "grid-template-columns", "grid-column", "gap", "grid-gap", "column-gap", "grid-column-gap", "row-gap", "grid-row-gap", "clip", "clip-path", "aspect-ratio", "object-fit", "position", "top", "right", "bottom", "left", "inset", "max-height", "flex-grow", "flex", "opacity", "animation", "animation-name", "transition", "transition-property", "transition-duration", "margin-inline", "margin-inline-start", "margin-inline-end", "margin-block", "margin-block-start", "margin-block-end", "padding-inline", "padding-inline-start", "padding-inline-end", "padding-block", "padding-block-start", "padding-block-end", "inset-inline", "inset-inline-start", "inset-inline-end", "inset-block", "inset-block-start", "inset-block-end", "inline-size", "block-size", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "grid-column-start", "grid-column-end", "flex-basis", "flex-shrink", "flex-wrap", "flex-flow", "order", "justify-content", "align-items", "align-self" };
 static int prop_id(const char *p) {
     for (int i = 1; i < P_OTHER; i++) if (!strcmp(p, prop_names[i])) return i;
     return P_OTHER;
@@ -1567,7 +1577,10 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
     unsigned col;
     struct css_len l;
     /* (Ed10 V3) opacity, and whether it's animated */
-    if (pid == P_opacity) { double o = numstr(v); if (strchr(v, '%')) o /= 100; st->opacity0 = o <= 0.01 && (v[0] == '0' || v[0] == '.' || v[0] == '-'); }
+    /* (Ed10 V4) opacity: 0 in an element's own style="" is where a script's
+       fade-in starts (GitHub's front page: style="opacity:0", then faded in
+       frame by frame). We don't run those, so it's taken as shown. */
+    if (pid == P_opacity) { double o = numstr(v); if (strchr(v, '%')) o /= 100; st->opacity0 = !applying_inline && o <= 0.01 && (v[0] == '0' || v[0] == '.' || v[0] == '-'); }
     else if (pid == P_animation || pid == P_animation_name) st->animated = !istarts(v, "none") && !istarts(v, "initial") && !istarts(v, "unset");
     else if (pid == P_transition || pid == P_transition_property || pid == P_transition_duration) {
         if (!istarts(v, "none") && !istarts(v, "0s") && !istarts(v, "0ms") && !istarts(v, "initial") && !istarts(v, "all 0s") && strcmp(v, "0")) st->animated = 1;
@@ -1710,12 +1723,44 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
     else if (pid == P_max_width) { if (parse_len(v, c, &l)) st->max_width = l; }
     else if (pid == P_min_width) { if (parse_len(v, c, &l)) st->min_width = l; }
     else if (pid == P_height) { if (parse_len(v, c, &l)) st->height = l; }
-    else if (pid == P_flex_direction) st->flex_row = !istarts(v, "column");
+    else if (pid == P_flex_direction) { st->flex_row = !istarts(v, "column"); st->freverse = strstr(v, "reverse") != 0; }
+    /* (Ed10 V4) The rest of flexbox. */
+    else if (pid == P_flex_wrap) st->fwrap = istarts(v, "wrap");
+    else if (pid == P_flex_flow) {
+        char w[40];
+        for (const char *q = v; *q; ) {
+            q = word(q, w, sizeof w);
+            if (!w[0]) break;
+            if (istarts(w, "row") || istarts(w, "column")) { st->flex_row = !istarts(w, "column"); st->freverse = strstr(w, "reverse") != 0; }
+            else if (istarts(w, "wrap")) st->fwrap = 1;
+            else if (istarts(w, "nowrap")) st->fwrap = 0;
+        }
+    }
+    else if (pid == P_flex_basis) { if (istarts(v, "auto") || istarts(v, "content")) st->basis.unit = 0; else parse_len(v, c, &st->basis); }
+    else if (pid == P_flex_shrink) { double f = numstr(v); st->fshrink = (unsigned short)(f < 0 ? 0 : f > 600 ? 60000 : f * 100 + 0.5); }
+    else if (pid == P_order) { int o = atoi(v); st->order = (short)(o < -9999 ? -9999 : o > 9999 ? 9999 : o); }
+    else if (pid == P_justify_content) {
+        st->justify = (istarts(v, "center")) ? FJ_CENTER : (istarts(v, "flex-end") || istarts(v, "end") || istarts(v, "right")) ? FJ_END
+                    : istarts(v, "space-between") ? FJ_BETWEEN : istarts(v, "space-around") ? FJ_AROUND : istarts(v, "space-evenly") ? FJ_EVENLY : FJ_START;
+    }
+    else if (pid == P_align_items || pid == P_align_self) {
+        unsigned char a = istarts(v, "center") ? FA_CENTER : (istarts(v, "flex-start") || istarts(v, "start") || istarts(v, "baseline") || istarts(v, "self-start")) ? FA_START
+                        : (istarts(v, "flex-end") || istarts(v, "end") || istarts(v, "self-end")) ? FA_END : istarts(v, "stretch") || istarts(v, "normal") ? FA_STRETCH : FA_AUTO;
+        if (pid == P_align_items) st->align_items = a == FA_AUTO ? FA_STRETCH : a; else st->align_self = a;
+    }
     else if (pid == P_float) st->floating = istarts(v, "left") ? 1 : istarts(v, "right") ? 2 : 0;
     else if (pid == P_clear) st->clear = istarts(v, "left") ? 1 : istarts(v, "right") ? 2 : istarts(v, "both") ? 3 : 0;
     else if (pid == P_overflow || pid == P_overflow_y) st->bfc = (unsigned char)((st->bfc & ~1) | (istarts(v, "visible") ? 0 : 1));
     else if (pid == P_grid_template_columns) grid_columns(st, v, c);
     else if (pid == P_grid_column) grid_column(st, v);
+    /* (Ed10 V4) The two halves: only "span N" (and "-1": to the row's end) matter here. */
+    else if (pid == P_grid_column_end) {
+        const char *q = v;
+        while (sp(*q)) q++;
+        if (istarts(q, "span")) { q += 4; int n = (int)num(&q); st->grid_span = (unsigned char)(n < 1 ? 1 : n > 254 ? 254 : n); }
+        else if (q[0] == '-' && q[1] == '1') st->grid_span = 255;
+    }
+    else if (pid == P_grid_column_start) { }
     else if (pid == P_gap || pid == P_grid_gap) {
         char w[64];
         const char *s = word(v, w, 64);
@@ -1775,11 +1820,27 @@ static void apply(struct css_style *st, const char *prop, const char *raw, struc
     }
     /* (Ed9 V3.3) flex-grow, and the flex shorthand's first number ("flex: 1", "flex: 1 1 0%"; "none" 0, "auto" 1). */
     else if (pid == P_max_height) { if (parse_len(v, c, &l)) st->collapsed = l.v == 0 && l.unit != 0; else st->collapsed = 0; }
-    else if (pid == P_flex_grow) { int g = atoi(v); st->grow = (unsigned char)(g < 0 ? 0 : g > 99 ? 99 : g); }
+    else if (pid == P_flex_grow) { int g = atoi(v); st->grow = (unsigned char)(g < 0 ? 0 : g > 99 ? 99 : g); double f = numstr(v); st->fgrow = (unsigned short)(f < 0 ? 0 : f > 600 ? 60000 : f * 100 + 0.5); }
     else if (pid == P_flex) {
-        if (istarts(v, "none")) st->grow = 0;
-        else if (istarts(v, "auto")) st->grow = 1;
-        else if (*v >= '0' && *v <= '9') { int g = atoi(v); if (g == 0 && v[0] == '0' && v[1] == '.' && v[2] > '0') g = 1; st->grow = (unsigned char)(g > 99 ? 99 : g); }
+        if (istarts(v, "none")) { st->grow = 0; st->fgrow = 0; st->fshrink = 0; st->basis.unit = 0; }
+        else if (istarts(v, "auto")) { st->grow = 1; st->fgrow = 100; st->fshrink = 100; st->basis.unit = 0; }
+        else if (istarts(v, "initial")) { st->grow = 0; st->fgrow = 0; st->fshrink = 100; st->basis.unit = 0; }
+        else if ((*v >= '0' && *v <= '9') || *v == '.') {
+            int g = atoi(v); if (g == 0 && v[0] == '0' && v[1] == '.' && v[2] > '0') g = 1; st->grow = (unsigned char)(g > 99 ? 99 : g);
+            /* (Ed10 V4) "grow [shrink] [basis]": "1" is 1 1 0%; "0 0 150px" */
+            char w[40];
+            const char *q = word(v, w, sizeof w);
+            double f = numstr(w); st->fgrow = (unsigned short)(f < 0 ? 0 : f > 600 ? 60000 : f * 100 + 0.5);
+            st->fshrink = 100;
+            st->basis.unit = '%'; st->basis.v = 0; st->basis.add = 0;
+            q = word(q, w, sizeof w);
+            if (w[0]) {
+                const char *e = w; double s2 = num(&e);
+                if (e != w && !*e) { st->fshrink = (unsigned short)(s2 < 0 ? 0 : s2 > 600 ? 60000 : s2 * 100 + 0.5); word(q, w, sizeof w); }
+                if (w[0]) { if (istarts(w, "auto") || istarts(w, "content")) st->basis.unit = 0; else parse_len(w, c, &st->basis); }
+            }
+        }
+        else { parse_len(v, c, &st->basis); st->fgrow = 100; st->fshrink = 100; st->grow = 1; }   /* "flex: 200px" */
     }
     else if (cur_decl) {                                                /* not understood: */
         cur_decl->unknown = 1;                                          /* (Ed10 V2) skipped from now on */
@@ -1897,6 +1958,8 @@ static void initial(struct css_style *st, const struct css_style *parent) {
     } else { st->color = 0x000000; st->size = 16; }
     st->display = D_INLINE;
     st->flex_row = 1;                                                 /* (flex-direction's default: row) */
+    st->fshrink = 100;                                                /* (Ed10 V4) flex-shrink: 1 */
+    st->align_items = FA_STRETCH;
     for (int i = 0; i < 4; i++) st->border_color[i] = st->color;
 }
 
@@ -1997,7 +2060,7 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
             if (st->display != d0) { hid_by = st->display == D_NONE ? hits[i].r : 0; hid_inline = 0; }
         }
         page_decls = 1;
-        if (ninl) { unsigned char d0 = st->display; apply_decls(s, st, inl, ninl, 0, &c); if (st->display != d0) { hid_by = 0; hid_inline = st->display == D_NONE; } }
+        if (ninl) { unsigned char d0 = st->display; applying_inline = 1; apply_decls(s, st, inl, ninl, 0, &c); applying_inline = 0; if (st->display != d0) { hid_by = 0; hid_inline = st->display == D_NONE; } }
         /* (Ed10 V3) !important: layers the other way round (an earlier layer's wins) */
         int layered = 0;
         for (int i = 0; i < nh; i++) if (hits[i].r->layer != 255) layered = 1;
@@ -2016,7 +2079,7 @@ void css_compute(struct dom_node *doc, struct css_sheet *s, int vw, int vh) {
         } else
         for (int i = 0; i < nh; i++) { unsigned char d0 = st->display; page_decls = hits[i].sheet; apply_decls(s, st, hits[i].r->decls, hits[i].r->ndecls, 1, &c); if (st->display != d0) { hid_by = st->display == D_NONE ? hits[i].r : 0; hid_inline = 0; } }
         page_decls = 1;
-        if (ninl) { unsigned char d0 = st->display; apply_decls(s, st, inl, ninl, 1, &c); if (st->display != d0) { hid_by = 0; hid_inline = st->display == D_NONE; } }
+        if (ninl) { unsigned char d0 = st->display; applying_inline = 1; apply_decls(s, st, inl, ninl, 1, &c); applying_inline = 0; if (st->display != d0) { hid_by = 0; hid_inline = st->display == D_NONE; } }
         page_decls = 0;
         t1 = cycles(); T[CSS_T_APPLY] += t1 - t0; t0 = t1;
         int why = st->display == D_NONE ? CSS_HID_DISPLAY : -1;  /* (Ed10 V1) what hid it, for the report */

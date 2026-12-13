@@ -12,7 +12,7 @@
 #define CRASH_FILE "/system/crashes.log"
 #define CRASH_FILE_MAX (64 * 1024)
 #define KEEP 16
-#define LINE 240
+#define LINE 400
 static char recent[KEEP][LINE];
 static int next, count;
 static struct mutex lock = MUTEX_INIT;

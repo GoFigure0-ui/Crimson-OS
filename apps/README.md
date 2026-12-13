@@ -1050,3 +1050,51 @@ Pages now get the CSS written for today's browsers. Before, those rules were thr
 - **BBC** spends 18 s on its scripts (V5).
 - **`::before` and `::after`** still make no boxes.
 - **Styles are a little slower** than in V2 (Wikipedia 210 → 330 ms), because many more rules are kept and matched.
+
+## The Browser edition, V4: crashes traced, flexbox, GitHub's front page (Edition 10 V4)
+
+**Crashes, traced** (`process.c`, `apps/libmyos.c`):
+- **"Called from":** when one of Crimson's own programs crashes, the kernel now also writes down where the crashing code was called from, both on screen and in the crash log. For example: `crash: it touched memory that isn't its own (address 0x0...), at instruction 0x80000000ED, called from 0x800000000A`.
+  - Those are return addresses found on the program's stack, right after call instructions. With the program's build, `x86_64-elf-addr2line -e apps/build/<program> <address>` names each function.
+  - (The kernel may read a program's memory only after opening SMAP's gate. The first try didn't, and hung the crash path; that's fixed.)
+- **The Browser's crashes** (all of them since V1: "did something only Crimson OS may do") are one bug. `strcmp` is given a pointer that isn't an address, which is the sign of memory being used after it was freed. Which function passes it isn't known yet. It doesn't happen in QEMU here, even on a test page (`tests/web/clicks.html`) that does what captchas and menus do when clicked.
+- **`browser --check-memory [address]`:** a slower mode for catching it.
+  - Freed memory is filled with 0xEB and held back from reuse for a while, so using it stops the Browser at once, at the guilty line.
+  - The crash log then says where it came from.
+  - (`malloc_debug(1)` in libmyos turns this on for any program.)
+
+**GitHub's front page** was blank below its header. Two causes:
+- **Scripts' fade-ins.** It arrives as `style="opacity:0"`, and a script fades it in frame by frame. V3 had made `opacity: 0` hide content, so it stayed hidden.
+  - **Now:** `opacity: 0` in an element's own `style=""` is taken as a script's fade-in and shown. From a stylesheet, it still hides (unless animated).
+- **Grid spans.** `grid-column-end: span N` (and `auto / span N`) weren't understood, so its 12-column grid squeezed the page into one column.
+
+**Flexbox, rewritten** (`apps/web/layout.c`):
+- **Items:**
+  - each starts from `flex-basis`, else `width`, else its content;
+  - they grow (`flex-grow`) or shrink (`flex-shrink`) to fill each line;
+  - `flex-wrap` breaks them into lines, and `order` reorders them;
+  - `row-reverse` and `column-reverse` work.
+- **Placing:**
+  - `justify-content` (start, end, center, space-between, space-around, space-evenly);
+  - `align-items` and `align-self`: stretch to the line's height, start, end or center;
+  - gaps between items and lines.
+- **Columns:** items are stacked, as wide as the box or placed across it, and a box with a set height shares it out by `flex-grow`.
+- **The CSS:** the `flex` shorthand is now read in full (`flex: 1` is 1 1 0%, `flex: 0 0 150px`), plus `flex-flow`, `flex-basis`, `flex-shrink`, `order`, `justify-content`, `align-items` and `align-self`.
+- **Text is never squeezed below its longest word,** because Crimson can't cut text off with "...". An item is never wider than its line.
+
+**Checked in QEMU:**
+- **Test pages:** all 10 flex tests pass (5 in V3), and grid test 6 now passes. The selectors, hiding and at-rules pages still pass.
+- **GitHub:** the front page shows its heading and sign-up form, centred. The repository page lays out, and its title and tabs read properly.
+- **No changes on other sites:** Hacker News, DuckDuckGo's HTML results and Wikipedia look as before.
+
+**Not done yet** (on the list):
+- **The Browser's crash itself:** waiting on a crash report from `--check-memory`.
+- **Wikipedia's infobox:** some rows overlap (multi-line labels, edit icons), so it ends early and the text below runs under it.
+- **Layout:**
+  - `z-index`;
+  - `overflow: hidden` clipping;
+  - `translate()`;
+  - grid template areas and row spans;
+  - `text-overflow: ellipsis`.
+- **GitHub's repository page:** the sidebar sits below the files instead of beside them, and its "Code" button is narrow.
+- **CNN** (not checked here) and **BBC** (its scripts: V5).

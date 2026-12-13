@@ -208,10 +208,29 @@ static void *malloc_unlocked(long size) {
     return b + 1;
 }
 
+/* (Ed10 V4) A debug mode for finding memory used after it was freed:
+   freed blocks are filled with 0xEB (a pointer made of those isn't an
+   address, so using one stops the program at once, where it happened),
+   and wait in a queue before they can be given out again. */
+static int heap_debug;
+#define QUARANTINE 8192
+static struct block *quarantine[QUARANTINE];
+static int quarantine_at;
+void malloc_debug(int on) { heap_debug = on; }
+
 void free(void *ptr) {
     if (!ptr) return;
     lock_take(&heap_lock);
     struct block *b = (struct block *)ptr - 1;
+    if (heap_debug) {
+        unsigned long *w = (unsigned long *)ptr;
+        for (long i = 0; i < b->size / 8; i++) w[i] = 0xEBEBEBEBEBEBEBEBul;
+        struct block *old = quarantine[quarantine_at];
+        quarantine[quarantine_at] = b;
+        quarantine_at = (quarantine_at + 1) % QUARANTINE;
+        if (!old) { lock_give(&heap_lock); return; }
+        b = old;                                            /* (the oldest one goes back for reuse) */
+    }
     if (b->size <= (16L << (SMALL_CLASSES - 1))) {
         int c = 0;
         while ((16L << c) < b->size) c++;

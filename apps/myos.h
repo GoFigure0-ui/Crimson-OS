@@ -82,6 +82,7 @@ long uptime_ms(void);
 void *malloc(long size);             /* 0 if there's no more */
 void  free(void *ptr);
 long  malloc_size(void *ptr);        /* how big a block from malloc() is (at least what was asked) */
+void  malloc_debug(int on);          /* (Ed10 V4) freed memory filled with 0xEB and held back a while: finds use after free */
 
 /* Files and folders. Paths work like in the shell ("notes", "/a/b", "../x"),
    starting from the folder the program was run in. Functions returning

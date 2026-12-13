@@ -61,8 +61,16 @@ struct css_style {
        space), unless it's animated (we don't animate: it would stay hidden).
        A closed <details> shows only its <summary>. */
     unsigned char opacity0, animated, transparent, closed_details;
+    /* (Ed10 V4) Flexbox. grow and shrink are x100 (flex-grow: 1 is 100);
+       basis unit 0 = auto. justify: FJ_*; align (items and self): FA_*. */
+    unsigned short fgrow, fshrink;
+    struct css_len basis;
+    unsigned char fwrap, freverse, justify, align_items, align_self;
+    short order;
 };
 enum { POS_STATIC, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED, POS_STICKY };
+enum { FJ_START, FJ_END, FJ_CENTER, FJ_BETWEEN, FJ_AROUND, FJ_EVENLY };
+enum { FA_AUTO, FA_STRETCH, FA_START, FA_END, FA_CENTER };      /* (align-self auto: the container's align-items) */
 
 struct css_sheet;
 struct css_sheet *css_new(void);

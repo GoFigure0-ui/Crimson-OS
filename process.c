@@ -815,6 +815,40 @@ static const char *fault_name(uint64_t n, uint64_t err, uint64_t addr, const str
     }
 }
 
+/* (Ed10 V4) Where a crashed program had been called from: values on its
+   stack that point into its code just after a call instruction (they're
+   return addresses). Only pages that are there and the program's own are
+   read. Fills out[] (up to max); how many. */
+static bool user_peek(const struct process *p, uint64_t va, uint64_t len) {
+    for (uint64_t pg = va & ~(uint64_t)(PAGE_SIZE - 1); pg < va + len; pg += PAGE_SIZE) {
+        const uint64_t *pte = pte_of(p->cr3, pg);
+        if (!pte || !(*pte & PTE_PRESENT) || !(*pte & PTE_USER)) return false;
+    }
+    return true;
+}
+static bool after_call(const struct process *p, uint64_t a) {
+    if (a < p->code_lo + 6 || a >= p->code_hi || !user_peek(p, a - 6, 6)) return false;
+    const uint8_t *c = (const uint8_t *)(uintptr_t)a;
+    if (c[-5] == 0xE8) return true;                                   /* call rel32 */
+    if (c[-2] == 0xFF && ((c[-1] >> 3) & 7) == 2 && (c[-1] >> 6) == 3) return true;   /* call reg */
+    if (c[-3] == 0xFF && ((c[-2] >> 3) & 7) == 2 && (c[-2] >> 6) == 1) return true;   /* call [reg+d8] */
+    if (c[-6] == 0xFF && ((c[-5] >> 3) & 7) == 2 && ((c[-5] >> 6) == 2 || (c[-5] & 0xC7) == 5)) return true;   /* call [reg+d32], [rip+d32] */
+    if (c[-2] == 0xFF && ((c[-1] >> 3) & 7) == 2 && (c[-1] >> 6) == 0) return true;   /* call [reg] */
+    return false;
+}
+static int called_from(const struct process *p, uint64_t rsp, uint64_t *out, int max) {
+    int n = 0;
+    if (!p || p->pe || p->code_hi <= p->code_lo) return 0;
+    rsp &= ~7ull;
+    for (int i = 0; i < 2048 && n < max; i++) {                       /* (16 KB of stack at most) */
+        uint64_t va = rsp + (uint64_t)i * 8;
+        if (!user_peek(p, va, 8)) break;
+        uint64_t v = *(const uint64_t *)(uintptr_t)va;
+        if (after_call(p, v)) out[n++] = v;
+    }
+    return n;
+}
+
 void process_fault(struct registers *r) {
     __asm__ volatile ("sti");               /* we're just a thread that's ending */
     struct process *p = current_process();
@@ -831,7 +865,7 @@ void process_fault(struct registers *r) {
     kprint(". Crimson OS is fine.]\n");
     console_set_color(colour);
     /* (Ed10 V1) Written down too: the window it was in may close now. */
-    char note[200], hex[20];
+    char note[380], hex[20];
     size_t n = 0;
     for (const char *s = why; *s && n < 120; s++) note[n++] = *s;
     if (r->int_no == 14) {
@@ -843,6 +877,27 @@ void process_fault(struct registers *r) {
     const char *at = ", at instruction 0x";
     for (const char *s = at; *s; s++) note[n++] = *s;
     for (int k = 15; k >= 0; k--) { int d = (int)(r->rip >> (4 * k) & 15); hex[0] = (char)(d < 10 ? '0' + d : 'A' + d - 10); note[n++] = hex[0]; }
+    /* (Ed10 V4) and how it got there */
+    uint64_t from[6];
+    int nf = 0;
+    if ((r->cs & 3) == 3) {                                           /* (SMAP: reading its memory is allowed only now) */
+        user_access_open();
+        nf = called_from(p, r->rsp, from, 6);
+        user_access_close();
+    }
+    for (int i = 0; i < nf && n < sizeof note - 24; i++) {
+        const char *c = i ? ", 0x" : ", called from 0x";
+        for (const char *s = c; *s; s++) note[n++] = *s;
+        int started = 0;
+        for (int k = 15; k >= 0; k--) { int d = (int)(from[i] >> (4 * k) & 15); if (!d && !started && k > 0) continue; started = 1; note[n++] = (char)(d < 10 ? '0' + d : 'A' + d - 10); }
+    }
+    if (nf) {                                                         /* (on the screen too) */
+        console_set_color(0x0C);
+        kprint("[It was called from:");
+        for (int i = 0; i < nf; i++) { kputc(' '); kprint_hex64(from[i]); }
+        kprint("]\n");
+        console_set_color(colour);
+    }
     note[n] = 0;
     crash_note(p ? p->name : "program", note);
     if (p) { p->crashed = true; p->exit_code = 255; proc_exit(p); }   /* (Ed9 V8) all its threads */
