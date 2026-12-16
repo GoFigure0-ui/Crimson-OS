@@ -1,0 +1,7 @@
+<!doctype html><title>resize while loading</title>
+<p>(Ed10 V6.1) Resize or maximize the window while this page's script waits 15 s for an answer (run tools/slow.py on this computer: port 8081). The Browser must not crash.</p>
+<script>
+for (var i = 0; i < 300; i++) { var d = document.createElement('div'); d.textContent = 'added ' + i; document.body.appendChild(d); }
+var x = new XMLHttpRequest(); x.open('GET', 'http://10.0.2.2:8081/slow', false); x.send();
+document.body.appendChild(document.createTextNode('done: ' + x.responseText.length));
+</script>

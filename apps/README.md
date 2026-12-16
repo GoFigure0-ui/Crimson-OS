@@ -1201,3 +1201,10 @@ Pages now get the CSS written for today's browsers. Before, those rules were thr
 - **DuckDuckGo's real captcha:** the way it works is handled, but it didn't come up during testing, so sending one hasn't been tried.
 - **GitHub's search icon** inside its button doesn't show yet.
 - **From before:** GitHub's big heading, DuckDuckGo's main site, and V4's layout list.
+
+## The Browser edition, V6.1: a crash while a page loads (Edition 10 V6.1)
+
+**The crash** (reported from V6: "it touched memory that isn't its own (address 0x0A)", in `layout_inline_run`):
+- **What happened:** while a page's script waited for something from the network (a module, or `XMLHttpRequest`), the Browser kept handling what you did. A window resize laid the page out again, but elements the script had just added had no style worked out yet, and laying them out read a style that wasn't there.
+- **The fix** (`apps/browser.c`): before laying a page out again, the Browser works out the styles of any element that has none.
+- **The test:** `tests/web/resize-crash.html`. Its script adds 300 elements, then waits 15 seconds on `tests/web/tools/slow.py` (a small server that answers slowly, port 8081) while the window is maximized. In QEMU, V6 crashes on it with the same address and "called from" addresses as the report; V6.1 doesn't.

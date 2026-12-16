@@ -332,6 +332,11 @@ static void js_console(int level, const char *text);
 
 static void relayout(struct tab *t) {
     if (!t->dom) return;
+    /* (Ed10 V6.1) Elements a script added since the last restyle have no style yet;
+       laying them out read a null style (the Browser's crash of 2026-12-13, 23:28).
+       Then their styles are worked out first. */
+    for (struct dom_node *n = t->dom; n; n = dom_next(n, t->dom))
+        if (n->type == DOM_ELEMENT && !n->style && t->css) { css_compute(t->dom, t->css, view_w() / zoom(), view_h() / zoom()); break; }
     layout_set_view_height(view_h());               /* (Ed9 V3.3) for position: fixed */
     layout_page(&t->lay, t->dom, view_w(), set.dark, zoom());
     if (layoutlog && t == T) {
