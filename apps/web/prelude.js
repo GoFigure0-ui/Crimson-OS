@@ -1105,7 +1105,7 @@ function Response(r) {
     this.status = r[0]; this.ok = r[0] >= 200 && r[0] < 300; this.statusText = this.ok ? 'OK' : '';
     this._t = r[1]; this.url = r[3];
     var type = r[2];
-    this.headers = { get: function (k) { return String(k).toLowerCase() === 'content-type' ? type : null; }, has: function (k) { return String(k).toLowerCase() === 'content-type'; }, forEach: function () {} };
+    this.headers = new Headers(type ? { 'content-type': type } : undefined);   /* (Ed10 V7: a real Headers) */
 }
 Response.prototype = {
     text: function () { return Promise.resolve(this._t); },
@@ -1115,11 +1115,55 @@ Response.prototype = {
     arrayBuffer: function () { return Promise.reject(new TypeError('not supported')); }
 };
 G.Response = Response;
-G.Headers = function (h) { this._h = h || {}; };
+// (Ed10 V7) Headers and Request, as the fetch API has them (GitHub's scripts make Requests).
+function Headers(init) {
+    this._m = {};
+    if (!init) return;
+    var self = this;
+    if (init instanceof Headers) init.forEach(function (v, k) { self.append(k, v); });
+    else if (Array.isArray(init)) init.forEach(function (kv) { self.append(kv[0], kv[1]); });
+    else for (var k in init) this.append(k, init[k]);
+}
+Headers.prototype = {
+    append: function (k, v) { k = String(k).toLowerCase(); this._m[k] = k in this._m ? this._m[k] + ', ' + v : String(v); },
+    set: function (k, v) { this._m[String(k).toLowerCase()] = String(v); },
+    get: function (k) { k = String(k).toLowerCase(); return k in this._m ? this._m[k] : null; },
+    has: function (k) { return String(k).toLowerCase() in this._m; },
+    delete: function (k) { delete this._m[String(k).toLowerCase()]; },
+    forEach: function (f, t) { for (var k in this._m) f.call(t, this._m[k], k, this); },
+    entries: function () { var m = this._m; return Object.keys(m).sort().map(function (k) { return [k, m[k]]; })[Symbol.iterator](); },
+    keys: function () { return Object.keys(this._m).sort()[Symbol.iterator](); },
+    values: function () { var m = this._m; return Object.keys(m).sort().map(function (k) { return m[k]; })[Symbol.iterator](); }
+};
+Headers.prototype[Symbol.iterator] = Headers.prototype.entries;
+Headers.prototype.constructor = Headers;
+G.Headers = Headers;
+function Request(input, init) {
+    init = init || {};
+    var from = input instanceof Request ? input : null;
+    this.url = new URL(from ? from.url : String(input), __url()).href;
+    this.method = String(init.method || (from ? from.method : 'GET')).toUpperCase();
+    this.headers = new Headers(init.headers || (from ? from.headers : undefined));
+    this._body = init.body !== undefined ? init.body : from ? from._body : null;
+    this.signal = init.signal || (from ? from.signal : new AbortSignal());
+    this.credentials = init.credentials || (from ? from.credentials : 'same-origin');
+    this.mode = init.mode || (from ? from.mode : 'cors');
+    this.cache = init.cache || 'default'; this.redirect = init.redirect || 'follow'; this.referrer = 'about:client';
+    this.bodyUsed = false;
+}
+Request.prototype.clone = function () { return new Request(this); };
+Request.prototype.text = function () { return Promise.resolve(this._body == null ? '' : String(this._body)); };
+Request.prototype.json = function () { return this.text().then(JSON.parse); };
+G.Request = Request;
 G.fetch = function (input, init) {
     init = init || {};
-    var url = typeof input === 'string' ? input : (input && input.url) || String(input);
-    var method = (init.method || 'GET').toUpperCase(), body = init.body === undefined ? null : String(init.body);
+    var req = input instanceof Request ? input : null;
+    var url = req ? req.url : typeof input === 'string' ? input : (input && input.url) || String(input);
+    var method = String(init.method || (req ? req.method : 'GET')).toUpperCase();
+    var rawBody = init.body !== undefined ? init.body : req ? req._body : null;
+    var body = rawBody === undefined || rawBody === null ? null : rawBody instanceof FormData ? rawBody.toString() : String(rawBody);
+    var signal = init.signal || (req ? req.signal : null);
+    if (signal && signal.aborted) return Promise.reject(signal.reason || new DOMException('aborted', 'AbortError'));
     return new Promise(function (ok, fail) {
         setTimeout(function () {
             var r = __fetch(url, method, body);

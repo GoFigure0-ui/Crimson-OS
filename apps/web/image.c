@@ -367,8 +367,8 @@ static struct web_image *gif_decode(const unsigned char *d, long len, char *why,
         long k = 0;
         while (p < end && *p) { int n = *p++; if (end - p < n) n = (int)(end - p); memcpy(data + k, p, (size_t)n); k += n; p += n; }
         /* LZW */
-        static unsigned short prefix[4096];
-        static unsigned char suffix[4096], stackb[4097];
+        unsigned short prefix[4096];                         /* (Ed10 V7: not static: pictures are decoded on a thread too) */
+        unsigned char suffix[4096], stackb[4097];
         int clear = 1 << min_code, eoi = clear + 1, avail = clear + 2, size = min_code + 1, old = -1, first = 0;
         for (int i = 0; i < clear; i++) { prefix[i] = 0xFFFF; suffix[i] = (unsigned char)i; }
         long bitpos = 0, pix = 0, total = (long)iw * ih;

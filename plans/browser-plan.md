@@ -54,7 +54,7 @@ Each version is tested in QEMU on a fixed set of pages: Wikipedia, CNN (front pa
 - Decoding pictures on a second thread (Ed9 V8 gave programs threads), so scrolling doesn't wait.
 - (Added 2026-12-13, from testing) Controls as pages make them: `<button>` laid out from its contents and the page's CSS (GitHub's search bar is a styled button), and a click on a `<label>` (or the picture in it) ticks its box (DuckDuckGo's captcha squares).
 
-**V7: smooth.**
+**V7: smooth.** (Done 2026-12-16 as: compressed transfers, scrolling that moves what's drawn, pictures decoded on a thread. Pages appearing while they arrive, partial layout and parallel fetches moved to later: see the README.)
 - Scrolling moves what's already drawn and paints only the new strip.
 - Pages appear while they arrive (first screen first), and pictures fill in after.
 - Laying out again only the part that changed.

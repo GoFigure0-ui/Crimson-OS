@@ -37,6 +37,7 @@ function tryit(id, f) { try { if (f()) pass(id); } catch (e) { console.log(id + 
 <div class="t" id="j26">26. (V5) a custom element with a long name (31 letters)</div>
 <div class="t" id="j27">27. (V5) instanceof HTMLHeadingElement / HTMLInputElement / Text, by kind</div>
 <div class="t" id="j28">28. (V5) a function calling itself 3000 deep (scripts have their own 8 MB stack now)</div>
+<div class="t" id="j29">29. (V7) Request and Headers (fetch API)</div>
 <style id="ssr17">#j17 { background: #080; }</style>
 <template id="tpl"><span class="from-template">x</span></template>
 <script>
@@ -114,6 +115,11 @@ tryit("j27", function () {
          t instanceof Text && t instanceof Node && !(t instanceof Element) && !(h instanceof SVGElement);
 });
 tryit("j28", function () { function f(n) { return n ? f(n - 1) + 1 : 0; } return f(3000) === 3000; });
+tryit("j29", function () {
+  var h = new Headers({ "X-A": "1" }); h.append("x-a", "2");
+  var r = new Request("mod.js", { method: "post", headers: h });
+  return h.get("X-A") === "1, 2" && r.method === "POST" && /\/mod\.js$/.test(r.url) && r.headers.has("x-a") && r.clone().url === r.url;
+});
 tryit("j18", function () { var l = document.styleSheets; for (var i = 0; i < l.length; i++) if (l[i].ownerNode === document.getElementById("ssr17")) return true; return false; });
 setTimeout(function () { var t = Date.now(); while (Date.now() - t < 3000) {} pass("j14"); }, 100);
 </script>

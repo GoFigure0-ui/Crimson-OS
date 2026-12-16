@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include "myos.h"
 #include "web.h"
+#include "image.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
@@ -342,11 +343,54 @@ static int request(char *req, int max, const struct web_url *u, const char *post
     char cookie[4096] = "";
     if (web_cookie_out) web_cookie_out(u, first_party, cookie, sizeof cookie);
     int n = snprintf(req, (size_t)max, "%s %s HTTP/1.%d\r\nHost: %s\r\nUser-Agent: CrimsonOS/8 (Browser)\r\n"
-                     "Accept: %s\r\nAccept-Language: en\r\nConnection: %s\r\n%s",
+                     "Accept: %s\r\nAccept-Encoding: gzip, deflate\r\nAccept-Language: en\r\nConnection: %s\r\n%s",
                      post ? "POST" : "GET", u->path, keep ? 1 : 0, u->host, accept, keep ? "keep-alive" : "close", cookie);
     if (post) n += snprintf(req + n, (size_t)(max - n), "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n", (int)strlen(post));
     n += snprintf(req + n, (size_t)(max - n), "\r\n");
     return n;
+}
+
+/* (Ed10 V7) "Content-Encoding: gzip" (or deflate): the body unpacked into a
+   buffer of its own (pages are 4 to 8 times smaller on the way). 0 = fine
+   (or nothing to do); -1 = it couldn't be unpacked. */
+#define UNPACKED_MAX (24L << 20)
+static int unpack(struct web_page *pg, const char *hdr_end) {
+    char ce[40] = "";
+    if (!header(pg->data, hdr_end, "Content-Encoding", ce, sizeof ce)) return 0;
+    int gz = starts_ci(ce, "gzip") || starts_ci(ce, "x-gzip"), zl = starts_ci(ce, "deflate");
+    if (!gz && !zl) return starts_ci(ce, "identity") || !ce[0] ? 0 : -1;   /* (one we didn't ask for) */
+    const unsigned char *in = (const unsigned char *)pg->body;
+    long inlen = pg->body_len, size = 0;
+    if (gz) {                                   /* the gzip wrapper: 10 bytes, then optional fields */
+        if (inlen < 18 || in[0] != 0x1F || in[1] != 0x8B || in[2] != 8) return -1;
+        int flags = in[3];
+        long at = 10;
+        if (flags & 4) { if (at + 2 > inlen) return -1; at += 2 + (in[at] | in[at + 1] << 8); }
+        if (flags & 8) { while (at < inlen && in[at]) at++; at++; }
+        if (flags & 16) { while (at < inlen && in[at]) at++; at++; }
+        if (flags & 2) at += 2;
+        if (at >= inlen - 8) return -1;
+        size = (long)(in[inlen - 4] | in[inlen - 3] << 8 | in[inlen - 2] << 16 | (unsigned long)in[inlen - 1] << 24);   /* (its size, mod 4 GB) */
+        in += at; inlen -= at + 8;
+    }
+    long room = size > 0 && size < UNPACKED_MAX ? size : (inlen * 8 + 4096 < UNPACKED_MAX ? inlen * 8 + 4096 : UNPACKED_MAX);
+    for (;;) {
+        char *out = malloc((size_t)room + 1);
+        if (!out) return -1;
+        long n = image_inflate(in, inlen, (unsigned char *)out, room, zl);
+        if (n < 0 && zl) n = image_inflate(in, inlen, (unsigned char *)out, room, 0);   /* (some send raw deflate) */
+        if (n >= 0 && (n < room || (size > 0 && n == size))) {
+            out[n] = 0;
+            free(pg->unpacked);
+            pg->unpacked = out;
+            pg->body = out;
+            pg->body_len = n;
+            return 0;
+        }
+        free(out);
+        if (n < 0 || room >= UNPACKED_MAX) return -1;            /* broken, or too big */
+        room = room * 4 < UNPACKED_MAX ? room * 4 : UNPACKED_MAX;  /* (it filled the room: maybe more) */
+    }
 }
 
 /* "Transfer-Encoding: chunked": the pieces joined up, in place. */
@@ -374,7 +418,10 @@ static long get_once(const struct web_url *u, const char *post, struct web_page 
     struct conn *c = &main_conn;
     say(note, u->https ? "Connecting securely to %s...  (Esc stops)" : "Connecting to %s...  (Esc stops)", u->host);
     if (web_poll && web_poll()) { stopping = 1; return -1; }
+    long t0 = uptime_ms();
     if (open_conn(c, u, pg)) return -1;
+    pg->connect_ms = uptime_ms() - t0;
+    long t1 = uptime_ms();
     static char req[8192];
     int n = request(req, sizeof req, u, post, 0, 1, "text/html, text/plain, */*");
     int plen = post ? (int)strlen(post) : 0;
@@ -399,6 +446,7 @@ static long get_once(const struct web_url *u, const char *post, struct web_page 
             if (!total) { snprintf(pg->error, sizeof pg->error, "No answer came from %s.", u->host); close_conn(c); return -1; }
             break;
         }
+        if (!total) pg->wait_ms = uptime_ms() - t1;
         total += r;
     }
     close_conn(c);
@@ -411,6 +459,7 @@ int web_get(const char *address, struct web_page *pg, void (*note)(const char *)
 int web_send(const char *address, const char *post, struct web_page *pg, void (*note)(const char *)) {
     pg->error[0] = pg->secure[0] = pg->type[0] = 0;
     pg->status = 0; pg->refused = 0; pg->stopped = 0; pg->body = 0; pg->body_len = pg->len = 0;
+    free(pg->unpacked); pg->unpacked = 0;
     stopping = 0;
     if (!pg->data && !(pg->data = malloc(WEB_PAGE_MAX))) { snprintf(pg->error, sizeof pg->error, "Not enough memory."); return -1; }
     struct web_url u;
@@ -449,6 +498,7 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
         char te[40] = "";
         if (header(pg->data, hdr_end, "Transfer-Encoding", te, sizeof te) && starts_ci(te, "chunked"))
             pg->body_len = unchunk(pg->body, pg->body_len);
+        if (unpack(pg, hdr_end) < 0) { snprintf(pg->error, sizeof pg->error, "The page came packed in a way that couldn't be unpacked."); return -1; }
         pg->ms = uptime_ms() - start;
         return 0;
     }
@@ -528,6 +578,7 @@ static long read_answer(struct conn *c, struct web_page *pg, long max, int *keep
 int web_resource(const char *address, const char *page_url, struct web_page *pg, const char *accept, long max) {
     pg->error[0] = pg->type[0] = 0;
     pg->status = 0; pg->body = 0; pg->body_len = pg->len = 0; pg->stopped = 0;
+    free(pg->unpacked); pg->unpacked = 0;
     stopping = 0;
     if (max > WEB_PAGE_MAX) max = WEB_PAGE_MAX;
     if (!pg->data && !(pg->data = malloc(WEB_PAGE_MAX))) { snprintf(pg->error, sizeof pg->error, "Not enough memory."); return -1; }
@@ -574,6 +625,7 @@ int web_resource(const char *address, const char *page_url, struct web_page *pg,
             char te[40] = "";
             if (header(pg->data, hdr_end, "Transfer-Encoding", te, sizeof te) && starts_ci(te, "chunked"))
                 pg->body_len = unchunk(pg->body, pg->body_len);
+            if (unpack(pg, hdr_end) < 0) return -1;
             char loc[1100];
             if (pg->status >= 300 && pg->status < 400 && header(pg->data, hdr_end, "Location", loc, sizeof loc)) {
                 char cur[1100], next[1100];

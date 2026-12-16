@@ -77,6 +77,7 @@ struct tab {
     struct kept_sheet *kept; int nkept;    /* (Ed10 V5) its linked stylesheets, to read again without fetching */
     int sheets_due;                        /* (Ed10 V5) a script changed a <style> or <link>: read the styles again */
     char load_status[300];                 /* (Ed10 V5) the bottom line as loading left it, while scripts run */
+    long gen;                              /* (Ed10 V7) which page this is (new each time one is freed) */
     long pic_ms, pic_kb;
     char **hist; int hist_n, hist_at, hist_room;
     long seen;
@@ -168,6 +169,7 @@ static void text_at(int x, int y, const char *s, unsigned fg, int max_chars) {
 static long max_scroll(void) { long m = (long)T->lay.height + 16 - view_h(); return m < 0 ? 0 : m; }
 static void keep_in_range(void) { if (T->scroll > max_scroll()) T->scroll = max_scroll(); if (T->scroll < 0) T->scroll = 0; }
 
+static void draw_scrollbar(void);
 static void draw_page(void) {
     keep_in_range();
     struct paint_target t = { pic.width, pic.height, pic.pixels };
@@ -178,7 +180,10 @@ static void draw_page(void) {
     if (focus == F_FIND) { v.marks = finds; v.nmarks = nfinds; }
     if (T->awake && T->dom) paint_page(&t, &T->lay, &v);
     else { block(0, TOP_Y, view_w(), view_h(), set.dark ? 0 : 0xFFFFFF); text_at(12, TOP_Y + 8, "Loading...", 0x888888, 20); }
-    /* the scroll bar */
+    draw_scrollbar();
+}
+
+static void draw_scrollbar(void) {
     int x = pic.width - SCROLL_W - 2, h = view_h();
     block(x, TOP_Y, SCROLL_W + 2, h, 0x101010);
     long total = T->lay.height + 16;
@@ -291,6 +296,7 @@ static void draw_menu(void) {
     }
 }
 
+static long scroll_draws, scroll_page_ms, scroll_worst;  /* (Ed10 V7) scrolling's draws, for about:page */
 static void draw_all(void) {
     draw_page();
     draw_bar();
@@ -300,13 +306,41 @@ static void draw_all(void) {
     window_show(&pic);
 }
 
+/* (Ed10 V7) After a scroll from `was`: what's already drawn is moved, and only
+   the newly shown strip is painted (a page with fixed parts is drawn whole:
+   they stay put while the rest moves). */
+static void draw_scrolled(long was) {
+    long dy = T->scroll - was;
+    int h = view_h(), w = view_w();
+    if (!dy) return;
+    int whole = !T->awake || !T->dom || focus == F_FIND || dy >= h || -dy >= h;
+    for (int i = 0; !whole && i < T->lay.n; i++) if (T->lay.items[i].flags & LF_FIXED) whole = 1;
+    if (whole) { draw_page(); window_show_part(&pic, 0, TOP_Y, pic.width, h); return; }
+    int d = (int)(dy < 0 ? -dy : dy);
+    unsigned *px = pic.pixels;
+    if (dy > 0) for (int r = 0; r < h - d; r++) memcpy(px + (long)(TOP_Y + r) * pic.width, px + (long)(TOP_Y + r + d) * pic.width, (size_t)w * 4);
+    else for (int r = h - 1; r >= d; r--) memcpy(px + (long)(TOP_Y + r) * pic.width, px + (long)(TOP_Y + r - d) * pic.width, (size_t)w * 4);
+    struct paint_target t = { pic.width, pic.height, pic.pixels };
+    struct paint_view v;
+    memset(&v, 0, sizeof v);
+    v.x = 0; v.w = w; v.font = font;
+    v.hover = hover; v.focus = focus == F_FIELD ? field : 0; v.chosen = chosen; v.dark = set.dark;
+    if (dy > 0) { v.y = TOP_Y + h - d; v.h = d; v.scroll = (int)(T->scroll + h - d); }
+    else { v.y = TOP_Y; v.h = d; v.scroll = (int)T->scroll; }
+    paint_page(&t, &T->lay, &v);
+    draw_scrollbar();
+    window_show_part(&pic, 0, TOP_Y, pic.width, h);
+}
+
 static void show_status(void) { draw_status(); window_show_part(&pic, 0, pic.height - STATUS_H, pic.width, STATUS_H); }
 static void say(const char *m, int bad) { snprintf(T->status, sizeof T->status, "%s", m); T->bad = bad; show_status(); }
 static void loading_note(const char *m) { say(m, 0); }
 static void set_title(void) { char t[200]; snprintf(t, sizeof t, "%s", T->title[0] ? T->title : "Browser"); window_title(t, "Browser"); }
 
 /* ---------- A page: tree, styles, layout ---------- */
+static long page_gens;
 static void free_page(struct tab *t) {
+    t->gen = ++page_gens;                  /* (Ed10 V7: a picture decoded for the old page isn't for this one) */
     /* (Ed10 V5) Forget the old page's elements first: the bottom line is
        drawn while the next page loads, and it read hover's freed element
        (the Browser's crashes since Ed10 V1, e.g. DuckDuckGo's captcha). */
@@ -949,7 +983,7 @@ static void page_cookies(void) {
    Browser learns next. */
 struct page_report {
     char url[300];
-    long net_ms, kb, parse_ms, script_ms, style_ms, layout_ms;
+    long net_ms, kb, wire_kb, connect_ms, wait_ms, parse_ms, script_ms, style_ms, layout_ms;
     int js_errors, rules;
     int sheets_got, sheets_failed, sheets_skipped;            /* (Ed10 V3) linked stylesheets */
     struct css_report css;
@@ -973,11 +1007,14 @@ static void page_report(void) {
     ab_add("<p class=dim>For the last page opened: what took time, and what the Browser didn't understand.</p><p><b>");
     ab_esc(rep.url);
     ab_add("</b></p><h2>Time</h2><ul>");
-    snprintf(line, sizeof line, "<li>Arriving: %ld ms (%ld KB)</li><li>Reading the HTML: %ld ms</li><li>Scripts: %ld ms (%d errors: see <a href=\"about:console\">what scripts said</a>)</li>"
+    snprintf(line, sizeof line, "<li>Arriving: %ld ms (%ld KB; %ld KB on the way): connecting %ld ms, the first byte %ld ms later</li><li>Reading the HTML: %ld ms</li><li>Scripts: %ld ms (%d errors: see <a href=\"about:console\">what scripts said</a>)</li>"
              "<li>Styles: %ld ms (%d rules)</li><li>Layout: %ld ms</li></ul>",
-             rep.net_ms, rep.kb, rep.parse_ms, rep.script_ms, rep.js_errors, rep.style_ms, rep.rules, rep.layout_ms);
+             rep.net_ms, rep.kb, rep.wire_kb, rep.connect_ms, rep.wait_ms, rep.parse_ms, rep.script_ms, rep.js_errors, rep.style_ms, rep.rules, rep.layout_ms);
     ab_add(line);
     snprintf(line, sizeof line, "<p class=dim>Stylesheets: %d loaded, %d couldn't be, %d left out (past 48, or 16 MB).</p>", rep.sheets_got, rep.sheets_failed, rep.sheets_skipped);
+    ab_add(line);
+    snprintf(line, sizeof line, "<p class=dim>(Ed10 V7) Scrolling: %ld moves drawn, on average %ld ms each (moving, painting the new strip and showing it); the slowest %ld ms.</p>",
+             scroll_draws, scroll_draws ? scroll_page_ms / scroll_draws : 0, scroll_worst);
     ab_add(line);
     {                                                                /* (Ed10 V2) where the styles' time went */
         unsigned long long all = 0;
@@ -1453,7 +1490,7 @@ static void open_page(const char *where, const char *post, int remember) {
             /* (Ed10 V1) For about:page. */
             memset(&rep, 0, sizeof rep);
             snprintf(rep.url, sizeof rep.url, "%s", T->url);
-            rep.net_ms = pg.ms; rep.kb = kb; rep.parse_ms = t_parse; rep.script_ms = t_scripts; rep.js_errors = js_errors(T->js);
+            rep.net_ms = pg.ms; rep.kb = kb; rep.wire_kb = (pg.len + 1023) / 1024; rep.connect_ms = pg.connect_ms; rep.wait_ms = pg.wait_ms; rep.parse_ms = t_parse; rep.script_ms = t_scripts; rep.js_errors = js_errors(T->js);
             rep.style_ms = t_style; rep.layout_ms = t_layout; rep.rules = css_rule_count(T->css);
             rep.sheets_got = sheets_got; rep.sheets_failed = sheets_failed; rep.sheets_skipped = sheets_skipped;
             const struct css_report *cr = css_report_of(T->css);
@@ -1663,7 +1700,76 @@ static struct web_image *shrink(struct web_image *im) {
 }
 
 /* Loads one picture that's on screen (or nearly). 1 = did something. */
+/* A picture (decoded, or 0 if it couldn't be) put where it belongs. */
+static struct web_image *shrink(struct web_image *im);
+static void put_picture(struct dom_node *want, int want_bg, struct web_image *im, const char *why) {
+    if (!im) { T->pics_bad++; report_bad_picture(why && why[0] ? why : "not a picture the Browser can read"); return; }
+    T->pics_ok++;
+    want->image = im;
+    want->image_state = 2;
+    if (want_bg) return;                                       /* (a background: its box keeps its shape) */
+    const char *aw = dom_attr(want, "width"), *ah = dom_attr(want, "height");
+    long w = aw ? atoi(aw) : 0, h = ah ? atoi(ah) : 0;
+    long said = w > 0 && h > 0 ? w * 1000 / h : 0, real = want->image->height ? (long)want->image->width * 1000 / want->image->height : 0;
+    if (!said || real * 50 < said * 49 || real * 50 > said * 51) T->relayout_due = 1;     /* (its box may change shape) */
+}
+
+/* (Ed10 V7) Pictures are decoded on a thread of their own, so a big one
+   doesn't hold up scrolling and clicking. The Browser fetches a picture
+   (that can be stopped by anything you do), hands it over, and carries
+   on; when it's done, load_one_picture puts it in place, if its page is
+   still the one in the tab. One picture at a time. */
+enum { DEC_IDLE, DEC_BUSY, DEC_DONE };
+static volatile unsigned dec_state;
+static unsigned char *dec_data;
+static long dec_len;
+static struct web_image *dec_out;
+static char dec_why[120];
+static struct dom_node *dec_node;
+static int dec_bg;
+static struct tab *dec_tab;
+static long dec_gen;
+static int dec_started;
+static void decoder_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        unsigned st = dec_state;
+        if (st != DEC_BUSY) { wait_addr(&dec_state, st, 1000); continue; }
+        dec_why[0] = 0;
+        struct web_image *im = image_decode(dec_data, dec_len, dec_why, sizeof dec_why);
+        free(dec_data); dec_data = 0;
+        dec_out = im ? shrink(im) : 0;
+        __sync_synchronize();
+        dec_state = DEC_DONE;
+    }
+}
+/* 1 = handed over (data is copied); 0 = decode it here */
+static int decoder_take(struct dom_node *want, int want_bg, const char *data, long len) {
+    if (!dec_started) { dec_started = thread_new(decoder_thread, 0) >= 0 ? 1 : -1; }
+    if (dec_started < 0 || dec_state != DEC_IDLE) return 0;
+    unsigned char *copy = malloc((size_t)len);
+    if (!copy) return 0;
+    memcpy(copy, data, (size_t)len);
+    dec_data = copy; dec_len = len; dec_node = want; dec_bg = want_bg; dec_tab = T; dec_gen = T->gen;
+    want->image_state = 1;                                     /* (being decoded) */
+    __sync_synchronize();
+    dec_state = DEC_BUSY;
+    wake_addr(&dec_state);
+    return 1;
+}
+static int decoding(void) { return dec_state != DEC_IDLE; }
+
 static int load_one_picture(void) {
+    if (dec_state == DEC_DONE) {                               /* (Ed10 V7) a picture decoded meanwhile */
+        __sync_synchronize();
+        struct web_image *im = dec_out;
+        dec_out = 0;
+        if (dec_tab == T && dec_gen == T->gen && T->awake) put_picture(dec_node, dec_bg, im, dec_why);
+        else if (im) image_free(im);                           /* (its page is gone) */
+        dec_state = DEC_IDLE;
+        return 1;
+    }
+    if (dec_state == DEC_BUSY) return 0;                       /* (one at a time) */
     if (!T->awake || !T->dom || !set.pictures) { T->images = 0; return 0; }
     long top = T->scroll - 300, bottom = T->scroll + view_h() + 900;
     struct dom_node *want = 0;
@@ -1721,20 +1827,12 @@ static int load_one_picture(void) {
         web_poll = 0;
         if (r && res.stopped) { want->image_state = 0; return 1; }   /* you did something: try again later */
         long t1 = uptime_ms();
-        if (!r) im = image_decode((const unsigned char *)res.body, res.body_len, why, sizeof why);
-        if (!r && !im && svg_is_svg(res.body, res.body_len)) im = svg_decode(res.body, res.body_len, 1024);   /* (Ed9 V3.3) */
-        T->pic_ms = t1 - t0; T->pic_kb = res.body_len / 1024;
-        (void)t1;
+        T->pic_ms = t1 - t0; T->pic_kb = r ? 0 : res.body_len / 1024;
+        if (!r && svg_is_svg(res.body, res.body_len)) im = svg_decode(res.body, res.body_len, 1024);   /* (Ed9 V3.3) */
+        else if (!r && decoder_take(want, want_bg, res.body, res.body_len)) return 1;   /* (Ed10 V7: decoded on its own thread) */
+        else if (!r) im = image_decode((const unsigned char *)res.body, res.body_len, why, sizeof why);
     }
-    if (!im) { T->pics_bad++; report_bad_picture(why[0] ? why : "not a picture the Browser can read"); return 1; }
-    T->pics_ok++;
-    want->image = shrink(im);
-    want->image_state = 2;
-    if (want_bg) return 1;                                     /* (a background: its box keeps its shape) */
-    const char *aw = dom_attr(want, "width"), *ah = dom_attr(want, "height");
-    long w = aw ? atoi(aw) : 0, h = ah ? atoi(ah) : 0;
-    long said = w > 0 && h > 0 ? w * 1000 / h : 0, real = want->image->height ? (long)want->image->width * 1000 / want->image->height : 0;
-    if (!said || real * 50 < said * 49 || real * 50 > said * 51) T->relayout_due = 1;     /* (its box may change shape) */
+    put_picture(want, want_bg, im ? shrink(im) : 0, why);
     return 1;
 }
 
@@ -2622,7 +2720,7 @@ int main(int argc, char **argv) {
             if (wait_event(&stash, 0)) stashed = 1;
             else { run_one_script(); continue; }
         }
-        long wait = T->images && set.pictures ? 0 : 1000, due = T->awake ? js_next_timer(T->js) : -1;
+        long wait = decoding() ? 10 : T->images && set.pictures ? 0 : 1000, due = T->awake ? js_next_timer(T->js) : -1;
         if (due >= 0 && due < wait) wait = due;
         if ((T->restyle_due || T->relayout_due) && wait > 100) wait = 100;
         if (stashed) { e = stash; stashed = 0; got = 1; }
@@ -2633,7 +2731,7 @@ int main(int argc, char **argv) {
         }
         if (!got && catch_up()) { draw_all(); continue; }
         if (!got) {
-            if (T->images && set.pictures) { if (load_one_picture()) { draw_page(); window_show_part(&pic, 0, TOP_Y, pic.width, view_h()); } }
+            if ((T->images && set.pictures) || decoding()) { if (load_one_picture()) { draw_page(); window_show_part(&pic, 0, TOP_Y, pic.width, view_h()); } }
             else sleep_check();
             continue;
         }
@@ -2656,7 +2754,22 @@ int main(int argc, char **argv) {
             continue;
         }
         case EVENT_MOUSE_UP:   addr_drag = 0; continue;
-        case EVENT_WHEEL:      T->scroll += (long)e.key * 54 * zoom(); keep_in_range(); T->images = set.pictures; break;
+        case EVENT_WHEEL: {    /* (Ed10 V7) steps waiting in the queue become one; the drawn page is moved */
+            long was = T->scroll, steps = (long)e.key;
+            struct event more;
+            while (!stashed && wait_event(&more, 0)) {
+                if (more.type == EVENT_WHEEL) steps += (long)more.key;
+                else { stash = more; stashed = 1; }
+            }
+            T->scroll += steps * 54 * zoom();
+            keep_in_range();
+            T->images = set.pictures;
+            long t0 = uptime_ms();
+            draw_scrolled(was);
+            long took = uptime_ms() - t0;
+            scroll_draws++; scroll_page_ms += took; if (took > scroll_worst) scroll_worst = took;
+            continue;
+        }
         case EVENT_KEY:        key(e.key); T->images = set.pictures && T->awake; break;
         case EVENT_RESIZE:     window_resize(&pic, e.x, e.y); if (T->awake) restyle(T); break;
         case EVENT_CLOSE:      cookies_save(); return 0;

@@ -1208,3 +1208,34 @@ Pages now get the CSS written for today's browsers. Before, those rules were thr
 - **What happened:** while a page's script waited for something from the network (a module, or `XMLHttpRequest`), the Browser kept handling what you did. A window resize laid the page out again, but elements the script had just added had no style worked out yet, and laying them out read a style that wasn't there.
 - **The fix** (`apps/browser.c`): before laying a page out again, the Browser works out the styles of any element that has none.
 - **The test:** `tests/web/resize-crash.html`. Its script adds 300 elements, then waits 15 seconds on `tests/web/tools/slow.py` (a small server that answers slowly, port 8081) while the window is maximized. In QEMU, V6 crashes on it with the same address and "called from" addresses as the report; V6.1 doesn't.
+
+## The Browser edition, V7: smoother (Edition 10 V7)
+
+**Measured first** (about:page now says where a page's arriving time went, and how long scrolling takes):
+- A scroll step took about 41 ms in QEMU: 18 ms to paint the page, 23 ms to put the window on the screen.
+- Wikipedia's "Dog" page took 750 ms to arrive (1.6 MB).
+
+**Pages come compressed** (`apps/web/web.c`):
+- The Browser now asks for `gzip` or `deflate`, and unpacks what comes (with the deflate decoder PNG pictures already used).
+- Wikipedia's page crosses the network as 263 KB instead of 1,589 KB, and arrives in 380 ms instead of 750 ms.
+- The unpacked page has a buffer of its own (up to 24 MB), so a page can be bigger than the 4 MB a transfer may be.
+
+**Scrolling moves what's drawn** (`apps/browser.c`):
+- A scroll step moves the pixels already on the page and paints only the newly shown strip. (A page with fixed parts is drawn whole, since those stay put.)
+- Steps waiting in the queue are done as one move, so a fast spin of the wheel doesn't fall behind.
+- **Checked:** a page scrolled up and down in steps is identical, pixel for pixel, to the same page drawn whole.
+- A step now takes about 36 ms in QEMU (it was 41): most of it is putting the window on the screen, which the kernel would have to help with.
+
+**Pictures are decoded on a thread of their own** (`apps/browser.c`):
+- The Browser fetches a picture (anything you do stops that), hands it to the decoding thread and carries on; when it's done, it's put in place if its page is still in the tab.
+- The GIF decoder's tables aren't shared any more (two pictures could be decoded at once now).
+- **Checked:** pictures, WebP pictures and Wikipedia's pictures all show, with `--check-memory`, while moving between pages as pictures were being decoded.
+
+**For GitHub's newest scripts:** `Request` and a full `Headers` (the fetch API), and `Response.headers` is a real `Headers`.
+
+**Tried and taken out:** a bigger TCP window (window scaling, the MSS option, keeping packets that came early). The first measurements were taken while the Mac was overloaded, and made the network look slow; measured again on a quiet Mac, the network card's 32-packet receive ring overflowed with the bigger window and pages got slower. Crimson's TCP (in `net.c`) is as it was.
+
+**Not done** (moved to later):
+- **Pages appearing while they arrive:** with compression, pages arrive in well under a second here; scripts and styles take longer.
+- **Laying out again only what changed.**
+- **Several pictures fetched at once:** fetching goes on while the previous picture is decoded, but one fetch at a time.

@@ -25,6 +25,8 @@ struct web_page {
     int   refused;          /* 1 = the site couldn't prove who it is */
     int   stopped;          /* 1 = web_poll() said stop */
     long  ms;               /* how long it took */
+    long  connect_ms, wait_ms;   /* (Ed10 V7) of ms: connecting (and the TLS handshake), then waiting for the first byte */
+    char *unpacked;         /* (Ed10 V7) a gzip/deflate body, unpacked (body points here then) */
 };
 #define WEB_PAGE_MAX (4L << 20)
 
