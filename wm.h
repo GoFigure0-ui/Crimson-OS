@@ -35,6 +35,8 @@ void      wm_window_changed(int id, int x, int y, int w, int h);   /* redraw tha
 /* (Ed7 V4) Copies part of a program's pw x ph picture in (all of it if w
    and h are 0); 1 if the window has another size by now, -1 if it's gone. */
 int       wm_window_put(int id, const uint32_t *src, int pw, int ph, int x, int y, int w, int h);
+/* (Ed10 V8) Part (x, y, w, h) of a pw x ph picture into window id at (ox + x, oy + y), clipped: a tab's page. */
+int       wm_window_put_area(int id, const uint32_t *src, int pw, int ph, int x, int y, int w, int h, int ox, int oy);
 void      wm_close_seen(int id);                         /* the program got its close event */
 /* (Ed9 V10) A program's extra windows: opened without moving its threads
    to them, and kept until the program closes them (or ends). */

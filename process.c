@@ -54,7 +54,7 @@ extern void enter_user_thread(uint64_t rip, uint64_t rsp, uint64_t arg) __attrib
 #define PTE_NX      (1ull << 63)         /* Ed7 V10: not runnable (if the CPU has NX) */
 #define PTE_ADDR    0x000FFFFFFFFFF000ull
 
-#define MAX_PROCS   16
+#define MAX_PROCS   32             /* (Ed10 V8) was 16: each Browser tab is a program now */
 #define MAX_ARGS    16
 #define NAME_MAX    32
 #define ARGS_BYTES  512            /* the program's name and arguments, as text */
@@ -117,6 +117,13 @@ struct process {
        others are extra (dialogs, second windows). -1: none. */
     int      wins[8];
     bool     crash_noted;            /* (Ed10 V1) it has written its one crash report */
+    /* (Ed10 V8) A Browser tab: started by its parent with SYS_TAB_START,
+       it may use only what a page needs (tab_may), and talks to its parent
+       through channel tab_chan. */
+    bool     tab;
+    int      tab_chan;               /* its channel (chans[]), or -1 */
+    bool     exited;                 /* it ended itself (SYS_EXIT), rather than being stopped */
+    int      chan_wake;              /* (its address) what a message arriving wakes */
 };
 #define PROC_WINS 8
 #define PROC_THREADS 16
@@ -130,12 +137,14 @@ struct vregion { uint64_t base; uint32_t pages, flags; };
 static struct vregion *vm_find(const struct process *p, uint64_t va);
 static bool stack_give(struct process *p, uint64_t va);
 static bool proc_alive(const struct process *p);
+static void tabs_end_of(struct process *p);         /* (Ed10 V8) */
+static bool tab_untold(const struct process *p);
 
 /* (Ed8 V7) How a sandboxed program from the internet is kept in (programs.h):
    L_NONE: the ordinary sandbox (or none); L_MILD: its folder, asks for the
    rest and for the internet; L_NET: its folder and the internet, never
    asks; L_STRICT: its folder only, never asks. */
-enum { L_NONE, L_MILD, L_NET, L_STRICT };
+enum { L_NONE, L_MILD, L_NET, L_STRICT, L_TAB };   /* (Ed10 V8) L_TAB: a Browser tab (tab_may) */
 
 static struct process procs[MAX_PROCS];
 static struct mutex proc_lock = MUTEX_INIT;
@@ -250,6 +259,8 @@ void process_reap(void) {
     for (int i = 0; i < MAX_PROCS; i++) {
         struct process *p = &procs[i];
         if (p->used && p->thread > 0 && !proc_alive(p)) {
+            if (tab_untold(p)) continue;         /* (Ed10 V8) a tab, until its parent has heard how it ended */
+            tabs_end_of(p);                      /* (Ed10 V8) and a parent's tabs end with it */
             for (int k = 1; k < PROC_WINS; k++) if (p->wins[k] >= 0) wm_close_window(p->wins[k]);   /* (Ed9 V10) */
             net_release_owner(p->thread);        /* (Ed8 V3) its connections go too */
             sound_release_owner(p->thread);      /* (Ed9 V5) and its sound stops */
@@ -614,8 +625,64 @@ static bool proc_kill(struct process *p) {
 /* The whole program ends, from one of its threads. */
 static void proc_exit(struct process *p) __attribute__((noreturn));
 static void proc_exit(struct process *p) {
+    tabs_end_of(p);                            /* (Ed10 V8) */
     proc_kill(p);
     thread_exit();
+}
+
+/* ---------- Tabs and their channels (Ed10 V8) ----------
+   The Browser runs each tab as a copy of itself in a strict sandbox
+   (L_TAB). The two talk through a channel: a queue of messages each way,
+   in pages of their own (not the kernel's heap). A message arriving wakes
+   the other side at once (SYS_EVENT waits on chan_wake). The parent may
+   lend its tab a rectangle of a window to draw in (SYS_TAB_LEND), stop it
+   (SYS_TAB_STOP), and hears when it ends (EVENT_TAB_ENDED, through
+   SYS_EVENT). When the parent ends, so do its tabs. */
+#define CHAN_PAGES   32                    /* each direction: 128 KB */
+#define CHAN_BYTES   (CHAN_PAGES * PAGE_SIZE)
+#define CHAN_MSG_MAX 65536                 /* one message, at most */
+struct chanq { uint8_t *buf; uint32_t head, used, count; };   /* head: where the oldest starts; used: bytes held */
+struct chan {
+    bool used, ended, told, stopped;
+    struct process *parent, *child;
+    int handle;                            /* the parent's number for it (1..) */
+    int how, code;                         /* how it ended (TAB_EXITED..), and its exit code */
+    struct chanq down, up;                 /* down: to the tab; up: to the parent */
+    int lent_k, lent_id, lx, ly, lw, lh;   /* the parent's window (its number and id) and the part lent; lent_k -1: none */
+};
+#define CHAN_MAX MAX_PROCS
+enum { TAB_EXITED, TAB_CRASHED, TAB_STOPPED };
+static struct chan chans[CHAN_MAX];
+static struct mutex chan_lock = MUTEX_INIT;
+static int tab_next_thread = -1, tab_next_chan = -1;   /* the thread starting a tab, and its channel */
+
+static void free_chan(struct chan *c) {    /* (chan_lock held) */
+    if (c->down.buf) pmm_free_pages((uint32_t)(uintptr_t)c->down.buf, CHAN_PAGES);
+    if (c->up.buf) pmm_free_pages((uint32_t)(uintptr_t)c->up.buf, CHAN_PAGES);
+    memset(c, 0, sizeof *c);
+    c->lent_k = -1;
+}
+/* p is ending: its tabs end too, and their channels go. */
+static void tabs_end_of(struct process *p) {
+    struct process *stop[CHAN_MAX];
+    int n = 0;
+    mutex_lock(&chan_lock);
+    for (int i = 0; i < CHAN_MAX; i++) {
+        struct chan *c = &chans[i];
+        if (!c->used || c->parent != p) continue;
+        if (c->child && !c->ended) stop[n++] = c->child;
+        free_chan(c);
+    }
+    mutex_unlock(&chan_lock);
+    for (int i = 0; i < n; i++) proc_kill(stop[i]);
+}
+/* Is tab p's ending still to be told to its parent? (Then it isn't reaped yet.) */
+static bool tab_untold(const struct process *p) {
+    if (!p->tab || p->tab_chan < 0) return false;
+    mutex_lock(&chan_lock);
+    bool held = chans[p->tab_chan].used && chans[p->tab_chan].child == p && !chans[p->tab_chan].told;
+    mutex_unlock(&chan_lock);
+    return held;
 }
 
 static int sandbox_next = -1;     /* the thread whose next program starts sandboxed */
@@ -684,7 +751,16 @@ static struct process *start_program(const char *name, const char *args, const v
     for (int k = 0; k < PROC_WINS; k++) p->wins[k] = -1;   /* (Ed9 V10) */
     struct process *by = current_process();
     p->parent = by ? by->thread : -1;
+    p->tab_chan = -1;
     if (sandbox_next == thread_id()) { p->sandboxed = true; sandbox_next = -1; }   /* `sandbox run` */
+    if (tab_next_thread == thread_id() && by) {    /* (Ed10 V8) a tab: SYS_TAB_START */
+        p->tab = true;
+        p->tab_chan = tab_next_chan;
+        p->sandboxed = true;
+        p->level = L_TAB;
+        p->granted = by->granted & PERM_NETWORK;   /* the internet, if its parent may */
+        tab_next_thread = -1;
+    }
     if (trust == TRUST_MILD || trust == TRUST_NET || trust == TRUST_STRICT) {
         p->sandboxed = true;
         p->level = trust == TRUST_MILD ? L_MILD : trust == TRUST_NET ? L_NET : L_STRICT;
@@ -709,6 +785,11 @@ static struct process *start_program(const char *name, const char *args, const v
     if (!err && windows) err = pe_place(p, exe, exe_size, &pf);
     if (!err) err = setup_stack(p, name, args);
     int tid = -1;
+    if (!err && p->tab) {                          /* (Ed10 V8) its channel knows it before it runs */
+        mutex_lock(&chan_lock);
+        chans[p->tab_chan].child = p;
+        mutex_unlock(&chan_lock);
+    }
     if (!err) {
         tid = thread_create(name, process_start, p);
         if (tid < 0) err = "too many threads are running";
@@ -720,7 +801,7 @@ static struct process *start_program(const char *name, const char *args, const v
         return NULL;
     }
     p->thread = tid;
-    if (p->sandboxed) make_sandbox_folder(p->name);
+    if (p->sandboxed && !p->tab) make_sandbox_folder(p->name);   /* (a tab has no files at all) */
     return p;
 }
 
@@ -929,6 +1010,7 @@ enum {
     SYS_WIN_SET_EXC, SYS_WIN_RESUME,                 /* Ed9 V9: Windows programs' exceptions */
     SYS_WIN_NEW, SYS_WIN_SIZE, SYS_WIN_PUT, SYS_WIN_RETITLE, SYS_WIN_CLOSE, SYS_KEY_MODS,   /* Ed9 V10 */
     SYS_CRASH_NOTE,                                  /* Ed10 V1 */
+    SYS_TAB_START, SYS_CHAN_SEND, SYS_CHAN_RECV, SYS_TAB_STOP, SYS_TAB_LEND, SYS_TAB_SHOW,   /* Ed10 V8: tabs */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -1766,6 +1848,255 @@ static uint64_t sys_launch(struct process *p, struct registers *r) {
     return apps_spawn(name, args) ? 0 : BAD;
 }
 
+/* ---------- Tabs (Ed10 V8): the system calls ----------
+   Results: CH_FULL, the other side's queue has no room yet (try again
+   after an event); CH_GONE, the other side has ended; CH_SMALL, the
+   buffer is too small for the next message (it stays). */
+#define CH_FULL  ((uint64_t)-11)
+#define CH_SMALL ((uint64_t)-7)
+#define CH_GONE  ((uint64_t)-32)
+enum { EV_MESSAGE = 8, EV_TAB_ENDED = 9 };   /* after WM_EV_WHEEL (apps/myos.h: EVENT_MESSAGE, EVENT_TAB_ENDED) */
+static struct mutex tab_start_lock = MUTEX_INIT;   /* one tab starting at a time (tab_next_*) */
+
+/* The channel `h` of p: a tab's is 0 (its parent); a parent's are 1.. (chan_lock held). */
+static struct chan *chan_of(const struct process *p, uint64_t h) {
+    if (p->tab) {
+        if (h != 0 || p->tab_chan < 0) return NULL;
+        struct chan *c = &chans[p->tab_chan];
+        return c->used && c->child == p ? c : NULL;
+    }
+    if (h == 0) return NULL;
+    for (int i = 0; i < CHAN_MAX; i++)
+        if (chans[i].used && chans[i].parent == p && (uint64_t)chans[i].handle == h) return &chans[i];
+    return NULL;
+}
+/* Has its tab ended? Noted once, with how (chan_lock held). */
+static void chan_check(struct chan *c) {
+    if (c->ended || !c->child || proc_alive(c->child)) return;
+    c->ended = true;
+    c->how = c->child->crashed ? TAB_CRASHED : c->stopped || !c->child->exited ? TAB_STOPPED : TAB_EXITED;
+    c->code = c->child->exit_code;
+    c->lent_k = -1;
+}
+
+static void ring_put(struct chanq *q, uint32_t at, const void *src, uint32_t n) {
+    at %= CHAN_BYTES;
+    uint32_t first = n < CHAN_BYTES - at ? n : CHAN_BYTES - at;
+    memcpy(q->buf + at, src, first);
+    memcpy(q->buf, (const uint8_t *)src + first, n - first);
+}
+static void ring_get(const struct chanq *q, uint32_t at, void *dst, uint32_t n) {
+    at %= CHAN_BYTES;
+    uint32_t first = n < CHAN_BYTES - at ? n : CHAN_BYTES - at;
+    memcpy(dst, q->buf + at, first);
+    memcpy((uint8_t *)dst + first, q->buf, n - first);
+}
+
+/* (arguments) -> the new tab's number (1..). A program may start only
+   itself as a tab, and not from a sandbox. */
+static uint64_t sys_tab_start(struct process *p, struct registers *r) {
+    char args[FS_PATH_MAX];
+    if (!get_path(p, r->rdi, args)) return BAD;
+    if (p->sandboxed || p->tab || p->pe) { security_log(p->name, "start a tab (not from a sandbox)", false); return refuse(p); }
+    int children = 0;
+    for (int i = 0; i < MAX_PROCS; i++)
+        if (procs[i].used && procs[i].parent == p->thread && proc_alive(&procs[i])) children++;
+    if (children >= MAX_CHILDREN) { security_log(p->name, "start more than 8 programs at once", false); return refuse(p); }
+    mutex_lock(&chan_lock);
+    int slot = -1, h = 1;
+    for (int i = 0; i < CHAN_MAX && slot < 0; i++) if (!chans[i].used) slot = i;
+    for (bool taken = true; taken; ) {             /* its smallest free number */
+        taken = false;
+        for (int i = 0; i < CHAN_MAX; i++) if (chans[i].used && chans[i].parent == p && chans[i].handle == h) { taken = true; h++; break; }
+    }
+    struct chan *c = slot >= 0 ? &chans[slot] : NULL;
+    if (c) {
+        memset(c, 0, sizeof *c);
+        c->down.buf = (uint8_t *)(uintptr_t)pmm_alloc_pages(CHAN_PAGES);
+        c->up.buf = (uint8_t *)(uintptr_t)pmm_alloc_pages(CHAN_PAGES);
+        if (!c->down.buf || !c->up.buf) { free_chan(c); c = NULL; }
+    }
+    if (!c) { mutex_unlock(&chan_lock); return BAD; }
+    c->used = true;
+    c->parent = p;
+    c->handle = h;
+    c->lent_k = -1;
+    mutex_unlock(&chan_lock);
+    struct process *t = NULL;
+    mutex_lock(&tab_start_lock);
+    tab_next_thread = thread_id();
+    tab_next_chan = slot;
+    bool found = start_named(p->name, args, &t);
+    tab_next_thread = -1;
+    mutex_unlock(&tab_start_lock);
+    if (t && !t->tab) { proc_kill(t); t = NULL; }  /* (never a tab outside its sandbox) */
+    if (!found || !t) {
+        mutex_lock(&chan_lock);
+        free_chan(c);
+        mutex_unlock(&chan_lock);
+        return BAD;
+    }
+    p->started++;
+    note(p, "start a tab");
+    return (uint64_t)h;
+}
+
+/* (number, message, length 1..64 KB) -> 0, CH_FULL or CH_GONE. */
+static uint64_t sys_chan_send(struct process *p, struct registers *r) {
+    uint64_t len = r->rdx;
+    if (len == 0 || len > CHAN_MSG_MAX || !user_range(p, r->rsi, len)) return BAD;
+    mutex_lock(&chan_lock);
+    struct chan *c = chan_of(p, r->rdi);
+    if (!c) { mutex_unlock(&chan_lock); return p->tab ? CH_GONE : BAD; }
+    if (!p->tab) chan_check(c);
+    bool down = !p->tab;
+    struct process *to = down ? c->child : c->parent;
+    if (c->ended || !to) { mutex_unlock(&chan_lock); return CH_GONE; }
+    struct chanq *q = down ? &c->down : &c->up;
+    if (q->used + 4 + len > CHAN_BYTES) { mutex_unlock(&chan_lock); return CH_FULL; }
+    uint32_t n = (uint32_t)len;
+    ring_put(q, q->head + q->used, &n, 4);
+    ring_put(q, q->head + q->used + 4, (const void *)(uintptr_t)r->rsi, n);
+    q->used += 4 + n;
+    q->count++;
+    mutex_unlock(&chan_lock);
+    thread_wake(&to->chan_wake);
+    return 0;
+}
+
+/* (number, buffer, room) -> the message's length; 0: none waiting;
+   CH_SMALL: it doesn't fit (it stays); CH_GONE: none, and the other side has ended. */
+static uint64_t sys_chan_recv(struct process *p, struct registers *r) {
+    mutex_lock(&chan_lock);
+    struct chan *c = chan_of(p, r->rdi);
+    if (!c) { mutex_unlock(&chan_lock); return p->tab ? CH_GONE : BAD; }
+    struct chanq *q = p->tab ? &c->down : &c->up;
+    if (!q->count) {
+        if (!p->tab) chan_check(c);
+        uint64_t res = !p->tab && c->ended ? CH_GONE : 0;
+        mutex_unlock(&chan_lock);
+        return res;
+    }
+    uint32_t n;
+    ring_get(q, q->head, &n, 4);
+    if (n > r->rdx) { mutex_unlock(&chan_lock); return CH_SMALL; }
+    if (!user_writable(p, r->rsi, n)) { mutex_unlock(&chan_lock); return BAD; }
+    ring_get(q, q->head + 4, (void *)(uintptr_t)r->rsi, n);
+    q->head = (q->head + 4 + n) % CHAN_BYTES;
+    q->used -= 4 + n;
+    q->count--;
+    mutex_unlock(&chan_lock);
+    return n;
+}
+
+/* (number): ends that tab now (EVENT_TAB_ENDED follows, as TAB_STOPPED). */
+static uint64_t sys_tab_stop(struct process *p, struct registers *r) {
+    if (p->tab) return BAD;
+    mutex_lock(&chan_lock);
+    struct chan *c = chan_of(p, r->rdi);
+    struct process *t = c && !c->ended ? c->child : NULL;
+    if (t) c->stopped = true;
+    mutex_unlock(&chan_lock);
+    if (!c) return BAD;
+    if (t) proc_kill(t);
+    return 0;
+}
+
+/* (number, window number, x << 32 | y, w << 32 | h): the tab may draw in
+   that part of the window (w or h 0: nowhere, for now). */
+static uint64_t sys_tab_lend(struct process *p, struct registers *r) {
+    if (p->tab) return BAD;
+    int x = (int)(int32_t)(r->rdx >> 32), y = (int)(int32_t)r->rdx;
+    int w = (int)(int32_t)(r->r10 >> 32), h = (int)(int32_t)r->r10;
+    if (w < 0 || h < 0 || w > 8192 || h > 8192 || x < -8192 || x > 8192 || y < -8192 || y > 8192) return BAD;
+    int id = w && h ? win_id(p, r->rsi) : -1;
+    if (w && h && id < 0) return BAD;
+    mutex_lock(&chan_lock);
+    struct chan *c = chan_of(p, r->rdi);
+    if (c) {
+        c->lent_k = id >= 0 ? (int)r->rsi : -1;
+        c->lent_id = id;
+        c->lx = x; c->ly = y; c->lw = w; c->lh = h;
+    }
+    mutex_unlock(&chan_lock);
+    return c ? 0 : BAD;
+}
+
+/* A tab: (pixels, picture w << 32 | h, x << 32 | y, w << 32 | h) puts
+   that part of its picture (all of it if w and h are 0) into the part of
+   its parent's window lent to it. The picture must be the lent part's
+   size. 0 done; 1 the lent part has another size (wait for word of it);
+   2 nothing is lent now. */
+static uint64_t sys_tab_show(struct process *p, struct registers *r) {
+    if (!p->tab) return BAD;
+    int pw = (int)(r->rsi >> 32), ph = (int)(r->rsi & 0xFFFFFFFF);
+    if (pw <= 0 || ph <= 0 || pw > 8192 || ph > 8192 || !user_range(p, r->rdi, (uint64_t)pw * ph * 4)) return BAD;
+    mutex_lock(&chan_lock);
+    struct chan *c = chan_of(p, 0);
+    if (!c) { mutex_unlock(&chan_lock); return CH_GONE; }
+    uint64_t res = 0;
+    if (c->lent_k < 0 || win_id(c->parent, (uint64_t)c->lent_k) != c->lent_id) res = 2;   /* (its window may have closed) */
+    else if (pw != c->lw || ph != c->lh) res = 1;
+    else wm_window_put_area(c->lent_id, (const uint32_t *)(uintptr_t)r->rdi, pw, ph,
+                            (int)(int32_t)(r->rdx >> 32), (int)(int32_t)r->rdx,
+                            (int)(r->r10 >> 32), (int)(r->r10 & 0xFFFFFFFF), c->lx, c->ly);
+    mutex_unlock(&chan_lock);
+    return res;
+}
+
+/* For SYS_EVENT: a message waiting, or a tab that has ended (told once,
+   after its last messages; then its channel goes). Fills e and returns
+   true. A tab whose parent has gone ends. */
+static bool chan_event(struct process *p, struct wm_event *e) {
+    bool got = false, orphan = false;
+    mutex_lock(&chan_lock);
+    if (p->tab) {
+        struct chan *c = chan_of(p, 0);
+        if (!c) orphan = true;
+        else if (c->down.count) { e->type = EV_MESSAGE; e->x = 0; e->y = 0; e->value = 0; got = true; }
+    } else {
+        for (int i = 0; i < CHAN_MAX && !got; i++) {
+            struct chan *c = &chans[i];
+            if (!c->used || c->parent != p) continue;
+            if (c->up.count) { e->type = EV_MESSAGE; e->x = c->handle; e->y = 0; e->value = 0; got = true; break; }
+            chan_check(c);
+            if (c->ended && !c->told) {
+                e->type = EV_TAB_ENDED; e->x = c->handle; e->y = c->code; e->value = c->how;
+                c->told = true;
+                free_chan(c);
+                got = true;
+            }
+        }
+    }
+    mutex_unlock(&chan_lock);
+    if (orphan) proc_exit(p);
+    return got;
+}
+/* Is a message waiting for p? (A quick look, before sleeping.) */
+static bool chan_pending(const struct process *p) {
+    if (p->tab) return p->tab_chan >= 0 && chans[p->tab_chan].used && chans[p->tab_chan].child == p && chans[p->tab_chan].down.count;
+    for (int i = 0; i < CHAN_MAX; i++) if (chans[i].used && chans[i].parent == p && chans[i].up.count) return true;
+    return false;
+}
+
+/* (Ed10 V8) What a tab may do: what a page needs, and nothing else (no
+   files, no windows, no clipboard, no sound, no starting programs, no
+   terminal). Kept as a list of what's allowed, so a new system call is
+   refused to tabs until it's added here on purpose. */
+static bool tab_may(uint64_t call) {
+    switch (call) {
+        case SYS_EXIT: case SYS_SLEEP: case SYS_UPTIME: case SYS_SBRK: case SYS_EVENT: case SYS_DATE_TIME: case SYS_FONT:
+        case SYS_NET_CONNECT: case SYS_NET_SEND: case SYS_NET_RECV: case SYS_NET_CLOSE: case SYS_RANDOM:
+        case SYS_VMEM_ALLOC: case SYS_VMEM_PROTECT: case SYS_VMEM_FREE: case SYS_VMEM_QUERY:
+        case SYS_THREAD_CREATE: case SYS_THREAD_EXIT: case SYS_THREAD_WAIT: case SYS_THREAD_SELF:
+        case SYS_WAIT_ADDR: case SYS_WAKE_ADDR: case SYS_KEY_MODS: case SYS_CRASH_NOTE:
+        case SYS_CHAN_SEND: case SYS_CHAN_RECV: case SYS_TAB_SHOW:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /* (struct user_event *, wait in ms): 1 = got one, 0 = none came in time. */
 static uint64_t sys_event(struct process *p, struct registers *r) {
     if (!user_writable(p, r->rdi, sizeof(struct user_event))) return BAD;
@@ -1793,13 +2124,17 @@ static uint64_t sys_event(struct process *p, struct registers *r) {
                 from = k; got = true;
             }
         }
-        if (!got && p->window < 0) {               /* (no window yet: the terminal's keys) */
+        if (!got && chan_event(p, &e)) { from = 0; got = true; }   /* (Ed10 V8) a message, or a tab ended */
+        if (!got && p->window < 0 && !p->tab) {    /* (no window yet: the terminal's keys) */
             char c = console_take_key(console_current());
             if (c) { e.type = c == KEY_CLOSE ? WM_EV_CLOSE : WM_EV_KEY; e.x = e.y = 0; e.value = (uint8_t)c; got = true; }
         }
         if (got) break;
         if ((int32_t)(timer_ticks() - end) >= 0) return 0;
-        thread_sleep_ticks(1);
+        /* (Ed10 V8) Until the next tick, or at once when a message arrives. */
+        uint64_t f = irq_save();
+        if (!chan_pending(p)) thread_wait(&p->chan_wake, 1);
+        irq_restore(f);
     }
     struct user_event *ue = (struct user_event *)(uintptr_t)r->rdi;
     ue->type = e.type | from << 16; ue->x = e.x; ue->y = e.y; ue->key = e.value;
@@ -1872,7 +2207,16 @@ static uint64_t sys_net_connect(struct process *p, struct registers *r) {
         if (!security_ask_once(p->name, "use the internet",
                                "It isn't signed: nobody vouches for what it sends.")) { refuse(p); return (uint64_t)-36; }
         p->granted |= PERM_NETWORK;
-    } else if (p->sandboxed && p->level != L_NET && p->level != L_MILD) { security_log(p->name, what, false); refuse(p); return (uint64_t)-36; }
+    } else if (p->sandboxed && p->level != L_NET && p->level != L_MILD && p->level != L_TAB) { security_log(p->name, what, false); refuse(p); return (uint64_t)-36; }
+    struct process *parent = NULL;                 /* (Ed10 V8) a tab may if its parent may; asked once for both */
+    if (p->tab) {
+        mutex_lock(&chan_lock);
+        struct chan *c = chan_of(p, 0);
+        parent = c ? c->parent : NULL;
+        if (parent && (parent->granted & PERM_NETWORK)) p->granted |= PERM_NETWORK;
+        mutex_unlock(&chan_lock);
+        if (!parent) { refuse(p); return (uint64_t)-36; }
+    }
     if (!(p->granted & PERM_NETWORK)) {
         char first[FS_PATH_MAX + 60];
         size_t m = 0;
@@ -1882,6 +2226,11 @@ static uint64_t sys_net_connect(struct process *p, struct registers *r) {
         if (!security_ask(p->name, PERM_NETWORK, first,
                           "A program on the internet could send away what it can read.")) { refuse(p); return (uint64_t)-36; }
         p->granted |= PERM_NETWORK;
+        if (parent) {
+            mutex_lock(&chan_lock);
+            if (chan_of(p, 0)) parent->granted |= PERM_NETWORK;
+            mutex_unlock(&chan_lock);
+        }
     }
     p->conns++;
     note(p, what);
@@ -2228,9 +2577,25 @@ bool process_kernel_fault(struct registers *r) {
 void syscall_handler(struct registers *r) {
     struct process *p = current_process();
     if (!p) { r->rax = BAD; return; }
+    if (p->tab && !tab_may(r->rax)) {                  /* (Ed10 V8) a tab: only what a page needs */
+        if (r->rax != SYS_WRITE && r->rax != SYS_GETKEY && r->rax != SYS_KEY_WAITING) {
+            char what[64] = "use system call ";
+            size_t n = strlen(what);
+            uint64_t v = r->rax; char d[20]; int k = 0;
+            do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 20);
+            while (k) what[n++] = d[--k];
+            const char *t = " (tabs can't)";
+            while (*t) what[n++] = *t++;
+            what[n] = '\0';
+            security_log(p->name, what, false);
+        }
+        r->rax = refuse(p);
+        return;
+    }
     switch (r->rax) {
         case SYS_EXIT:
             p->exit_code = p->pe ? (int)(uint32_t)r->rdi : (int)(r->rdi & 0xFF);   /* (Ed9 V2) Windows codes are 32-bit */
+            p->exited = true;                          /* (Ed10 V8) */
             proc_exit(p);                              /* (Ed9 V8) every thread of it */
         case SYS_WRITE: {
             uint64_t buf = r->rdi, len = r->rsi;
@@ -2278,6 +2643,12 @@ void syscall_handler(struct registers *r) {
         case SYS_WIN_RETITLE: r->rax = sys_win_retitle(p, r); return;
         case SYS_WIN_CLOSE:   r->rax = sys_win_close(p, r); return;
         case SYS_KEY_MODS:    r->rax = (uint64_t)kbd_mods(); return;
+        case SYS_TAB_START: r->rax = sys_tab_start(p, r); return;   /* (Ed10 V8) */
+        case SYS_CHAN_SEND: r->rax = sys_chan_send(p, r); return;
+        case SYS_CHAN_RECV: r->rax = sys_chan_recv(p, r); return;
+        case SYS_TAB_STOP:  r->rax = sys_tab_stop(p, r); return;
+        case SYS_TAB_LEND:  r->rax = sys_tab_lend(p, r); return;
+        case SYS_TAB_SHOW:  r->rax = sys_tab_show(p, r); return;
         case SYS_CRASH_NOTE: {                         /* (text): a program's own crash report, once */
             char text[FS_PATH_MAX];
             if (p->crash_noted || !get_path(p, r->rdi, text)) { r->rax = BAD; return; }
@@ -2491,6 +2862,7 @@ void cmd_stop(const char *args) {
     q = NULL;
     for (int i = 0; i < MAX_PROCS; i++) if (procs[i].used && procs[i].thread == tid) q = &procs[i];
     bool killed = q && proc_kill(q);
+    if (q) tabs_end_of(q);                         /* (Ed10 V8) */
     mutex_unlock(&proc_lock);
     if (!killed) { kprint("It couldn't be stopped.\n"); return; }
     security_log(name, "stopped (by you)", true);
@@ -2566,7 +2938,7 @@ bool process_action(int id, int action) {
     if (action == PA_SANDBOX) { q->sandboxed = true; q->nhanded = 0; }
     else if (action == PA_UNSANDBOX) { q->sandboxed = false; q->level = L_NONE; }
     else if (action == PA_TRUST) q->trusted = true;
-    if (action == PA_QUIT) ok = proc_kill(q);         /* (Ed9 V8) all its threads */
+    if (action == PA_QUIT) { ok = proc_kill(q); tabs_end_of(q); }   /* (Ed9 V8) all its threads; (Ed10 V8) and its tabs */
     mutex_unlock(&proc_lock);
     if (action == PA_SANDBOX) make_sandbox_folder(name);
     static const char *const said[] = { "quit (from the Monitor)", "sandboxed (from the Monitor)",

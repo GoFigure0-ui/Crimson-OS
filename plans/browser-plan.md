@@ -60,7 +60,7 @@ Each version is tested in QEMU on a fixed set of pages: Wikipedia, CNN (front pa
 - Laying out again only the part that changed.
 - Several pictures fetched at once.
 
-**V8 (optional): each tab in its own sandboxed process.** A page that crashes the engine takes down only its tab, and a page that finds a hole in the engine is stuck in a strict sandbox with no files. This is what real browsers do. Large, but it's the biggest safety step left for the Browser.
+**V8 (optional): each tab in its own sandboxed process.** (Done 2026-12-17, see `plans/browser-v8-design.md` and the README; each tab process is also kept to one site.) A page that crashes the engine takes down only its tab, and a page that finds a hole in the engine is stuck in a strict sandbox with no files. This is what real browsers do. Large, but it's the biggest safety step left for the Browser.
 
 ## Decisions (made 2026-12-12)
 - Order: as above (diagnostics, speed, looks, scripts, pictures, smoothness, then V8).

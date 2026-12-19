@@ -82,6 +82,13 @@ struct tab {
     char **hist; int hist_n, hist_at, hist_room;
     long seen;
     char status[300]; int bad;
+    /* (Ed10 V8) In the Browser: the process showing this tab (its channel; 0 = none), the
+       site it's kept to ("about" for the Browser's own pages, "file" for files), and what it said. */
+    int chan, loading, crashed, sleeping;
+    char site[160];
+    long mem_kb, js_kb, taken_kb;
+    long ping_at;                          /* (Ed10 V8) when it was asked to answer (0 = it has) */
+    int stopped_by_you;                    /* (Ed10 V8) you stopped it: it wasn't answering */
 };
 static struct tab **tabs;
 static int ntabs, cur, first_tab;
@@ -111,6 +118,19 @@ static int nfinds, finds_room, find_at = -1;
 static struct event stash;
 static int stashed;                       /* an event that stopped a picture loading, to handle next */
 
+/* (Ed10 V8) This process: the Browser (the window, the tabs, your files), or one
+   tab's page in a sandbox of its own (`browser --tab`), drawing in the part of the
+   Browser's window lent to it. In a tab, the page starts at the top of its picture. */
+static int as_tab;
+static int page_y = TOP_Y;
+static int shown = 1;                     /* (a tab) on screen now; a hidden one only waits */
+struct tab;
+static void lend_to(struct tab *t);
+static void hide(struct tab *t);
+static void stop_process(struct tab *t);
+static void send_settings(struct tab *t);
+static void tab_ended(int chan, int how);
+
 static int zoom(void) { return set.big ? 2 : 1; }
 static int starts_ci(const char *s, const char *p) {
     for (; *p; s++, p++) { char x = *s; if (x >= 'A' && x <= 'Z') x += 32; if (x != *p) return 0; }
@@ -122,7 +142,7 @@ static char *strdup_(const char *s) { size_t n = strlen(s); char *c = malloc((lo
 
 /* ---------- Where things are ---------- */
 static int view_w(void) { return pic.width - SCROLL_W - 2; }
-static int view_h(void) { int h = pic.height - STATUS_H - TOP_Y; return h < 20 ? 20 : h; }
+static int view_h(void) { int h = pic.height - STATUS_H - page_y; return h < 20 ? 20 : h; }
 static int btn_x(int i) { return 6 + i * 34; }
 static int menu_x(void)  { return pic.width - 6 - 30; }
 static int go_x(void)    { return menu_x() - 6 - 40; }
@@ -151,8 +171,226 @@ static void strip(int *x0, int *tw, int *fit, int *arrows) {
     if (first_tab < 0) first_tab = 0;
 }
 
+/* ---------- (Ed10 V8) The messages between the Browser and its tabs ----------
+   Each is a header and its bytes (strings end with 0). One bigger than a
+   channel message goes as pieces (M_PART) and is put together again. */
+struct msg { int type, a, b, c; long len; };
+#define MSG_DATA(m) ((char *)((m) + 1))
+enum {
+    /* the Browser -> a tab */
+    M_OPEN = 1,    /* a remember, b scroll to; url \0 form (or nothing) */
+    M_HTML,        /* the Browser's own page: url \0 status \0 html */
+    M_FILE,        /* a: 0 html, 1 text, 2 picture; url \0 its bytes */
+    M_SIZE,        /* a w, b h: the part lent to it */
+    M_SHOW,        /* a: 1 on screen, 0 not */
+    M_EVENT,       /* a struct event, its place in the lent part */
+    M_SET,         /* the settings (set), then layoutlog */
+    M_STATUS,      /* a bad; the bottom line */
+    M_FIND,        /* start finding */
+    M_LOCAL,       /* one of the page's own about: pages (about:source) */
+    M_REPLY,       /* c the question; a and the answer */
+    M_SLEEP,       /* tell your scroll, then end */
+    M_REDRAW,
+    M_CRASH,       /* (for testing: about:crashtab) crash on purpose */
+    M_PING,        /* answer at once (T_PONG): are you still answering? */
+    M_HANG,        /* (for testing: about:hangtab) stop answering on purpose */
+    /* a tab -> the Browser */
+    T_NAV = 40,    /* a remember, b a web page came; url \0 title */
+    T_GO,          /* a remember, b new tab; url \0 form: somewhere this tab can't go itself */
+    T_BACK, T_FORWARD,
+    T_ADDRKEY,     /* a the key: you started typing an address */
+    T_OFFER,       /* a program (0, 1 Crimson, 2 Windows), b KB; url \0 type: not a page */
+    T_COOKIE_GET,  /* c the question; url */
+    T_COOKIE_SET,  /* url \0 Set-Cookie value */
+    T_CLIP_GET,    /* c the question */
+    T_ALERT, T_CONFIRM, T_PROMPT,   /* c the question; the message */
+    T_LOADING,     /* a 1/0 */
+    T_TITLE,       /* the title */
+    T_MEMORY,      /* a KB in use, b of it the script engine's */
+    T_CONSOLE,     /* a level; the line */
+    T_REPORT,      /* about:page, as HTML */
+    T_SCROLLSTAT,  /* a draws, b ms in all, c the slowest */
+    T_EDITED,      /* a form was typed in: don't let it sleep */
+    T_SCROLL,      /* a: where it was scrolled to (before sleeping) */
+    T_PONG,        /* the answer to M_PING */
+    M_PART = 90    /* a piece: a the real type, b 2 the first (its header), 1 the last, 0 between */
+};
+#define PIECE (CHAN_MSG_MAX - (long)sizeof(struct msg))
+static unsigned char msgbuf[CHAN_MSG_MAX];
+
+/* Sends one message; pieces if it's big. 0 = sent; -1 = the other side is gone (or never took it). */
+static void tab_pump(void);
+static int send_raw(int ch, const void *m, long len) {
+    for (int tries = 0; tries < 2500; tries++) {                  /* (5 s) */
+        long r = chan_send(ch, m, len);
+        if (r == 0) return 0;
+        if (r != CHAN_FULL) return -1;
+        if (as_tab) tab_pump();                                    /* (take ours meanwhile: the Browser may be waiting on us) */
+        sleep_ms(2);
+    }
+    return -1;
+}
+static int send_msg(int ch, int type, int a, int b, int c, const void *data, long len) {
+    static unsigned char out[CHAN_MSG_MAX];
+    struct msg *h = (struct msg *)out;
+    if (len <= PIECE) {
+        h->type = type; h->a = a; h->b = b; h->c = c; h->len = len;
+        if (len) memcpy(out + sizeof *h, data, (size_t)len);
+        return send_raw(ch, out, (long)sizeof *h + len);
+    }
+    struct msg whole = { type, a, b, c, len };
+    h->type = M_PART; h->a = type; h->b = 2; h->c = 0; h->len = sizeof whole;
+    memcpy(out + sizeof *h, &whole, sizeof whole);
+    if (send_raw(ch, out, (long)sizeof *h + (long)sizeof whole)) return -1;
+    for (long at = 0; at < len; at += PIECE) {
+        long n = len - at < PIECE ? len - at : PIECE;
+        h->type = M_PART; h->a = type; h->b = at + n >= len; h->c = 0; h->len = n;
+        memcpy(out + sizeof *h, (const char *)data + at, (size_t)n);
+        if (send_raw(ch, out, (long)sizeof *h + n)) return -1;
+    }
+    return 0;
+}
+static int send_text(int ch, int type, int a, int b, int c, const char *s) { return send_msg(ch, type, a, b, c, s, (long)strlen(s) + 1); }
+/* Two strings, one after the other (each ending with 0). */
+static int send_two(int ch, int type, int a, int b, int c, const char *s1, const char *s2) {
+    long l1 = (long)strlen(s1) + 1, l2 = (long)strlen(s2) + 1;
+    char *d = malloc((size_t)(l1 + l2));
+    if (!d) return -1;
+    memcpy(d, s1, (size_t)l1); memcpy(d + l1, s2, (size_t)l2);
+    int r = send_msg(ch, type, a, b, c, d, l1 + l2);
+    free(d);
+    return r;
+}
+
+/* The next whole message on channel ch (malloc'd; free it), or 0 if none yet.
+   *gone = 1 if the other side has ended. */
+#define ASSEMBLY 48
+static struct { struct msg *m; long at; } asm_[ASSEMBLY];
+static struct msg *get_msg(int ch, int *gone) {
+    *gone = 0;
+    for (;;) {
+        long n = chan_recv(ch, msgbuf, sizeof msgbuf);
+        if (n == CHAN_GONE) { *gone = 1; return 0; }
+        if (n < (long)sizeof(struct msg)) return 0;
+        struct msg *h = (struct msg *)msgbuf;
+        if (h->len < 0 || (long)sizeof *h + h->len > n) continue;   /* (not a whole message: dropped) */
+        if (h->type != M_PART) {
+            struct msg *m = malloc(sizeof *m + (size_t)h->len + 1);
+            if (!m) continue;
+            memcpy(m, msgbuf, sizeof *m + (size_t)h->len);
+            MSG_DATA(m)[m->len] = 0;
+            return m;
+        }
+        int k = ch >= 0 && ch < ASSEMBLY ? ch : 0;
+        if (h->b == 2) {                                           /* the first: the real header */
+            struct msg whole;
+            memcpy(&whole, msgbuf + sizeof *h, sizeof whole);
+            free(asm_[k].m); asm_[k].m = 0;
+            if (whole.len < 0 || whole.len > (64L << 20)) continue;
+            asm_[k].m = malloc(sizeof whole + (size_t)whole.len + 1);
+            if (asm_[k].m) { *asm_[k].m = whole; asm_[k].at = 0; }
+            continue;
+        }
+        struct msg *m = asm_[k].m;
+        if (!m || asm_[k].at + h->len > m->len) { free(m); asm_[k].m = 0; continue; }
+        memcpy(MSG_DATA(m) + asm_[k].at, msgbuf + sizeof *h, (size_t)h->len);
+        asm_[k].at += h->len;
+        if (h->b == 1) { asm_[k].m = 0; MSG_DATA(m)[m->len] = 0; return m; }
+    }
+}
+/* The second string of a message holding two. */
+static const char *second(struct msg *m) { long l = (long)strlen(MSG_DATA(m)); return l + 1 < m->len ? MSG_DATA(m) + l + 1 : ""; }
+
+/* ---------- (Ed10 V8) A tab's messages from the Browser, kept in order ---------- */
+struct queued { struct msg *m; struct queued *next; };
+static struct queued *q_first, *q_last;
+static void q_add(struct msg *m) {
+    struct queued *e = malloc(sizeof *e);
+    if (!e) { free(m); return; }
+    e->m = m; e->next = 0;
+    if (q_last) q_last->next = e; else q_first = e;
+    q_last = e;
+}
+static struct msg *q_take(void) {
+    struct queued *e = q_first;
+    if (!e) return 0;
+    q_first = e->next;
+    if (!q_first) q_last = 0;
+    struct msg *m = e->m;
+    free(e);
+    return m;
+}
+/* Takes out the first waiting message that `want` says yes to. */
+static struct msg *q_take_if(int (*want)(struct msg *)) {
+    struct queued **pp = &q_first, *prev = 0;
+    for (struct queued *e = q_first; e; prev = e, e = e->next) {
+        if (!want(e->m)) { pp = &e->next; continue; }
+        *pp = e->next;
+        if (q_last == e) q_last = prev;
+        struct msg *m = e->m;
+        free(e);
+        return m;
+    }
+    return 0;
+}
+static void tab_pump(void) {
+    int gone;
+    struct msg *m;
+    while ((m = get_msg(0, &gone))) {
+        if (m->type == M_PING) { struct msg pong = { T_PONG, 0, 0, 0, 0 }; chan_send(0, &pong, (long)sizeof pong); free(m); continue; }   /* (at once: loading, scripts, anywhere) */
+        q_add(m);
+    }
+    if (gone) exit(0);                                              /* (the Browser has ended) */
+}
+/* Is something you did waiting (not just a reply)? */
+static int is_input(struct msg *m) { return m->type != M_REPLY; }
+static int input_waiting(void) {
+    tab_pump();
+    for (struct queued *e = q_first; e; e = e->next) if (is_input(e->m)) return 1;
+    return 0;
+}
+static int is_escape(struct msg *m) {
+    if (m->type != M_EVENT || m->len < (long)sizeof(struct event)) return 0;
+    struct event *e = (struct event *)MSG_DATA(m);
+    return e->type == EVENT_KEY && e->key == KEY_ESCAPE;
+}
+/* Esc waiting? (It's taken.) */
+static int escape_waiting(void) {
+    tab_pump();
+    struct msg *m = q_take_if(is_escape);
+    if (m) { free(m); return 1; }
+    return 0;
+}
+
+/* A question to the Browser, and its answer (into out, at most max; its a in *a). -1: no answer. */
+static int rpc_seq, rpc_want;
+static int is_my_reply(struct msg *m) { return m->type == M_REPLY && m->c == rpc_want; }
+static long rpc(int type, int a, const char *text, char *out, long max, int *ra) {
+    int id = ++rpc_seq;
+    if (send_text(0, type, a, 0, id, text ? text : "")) exit(0);
+    rpc_want = id;
+    long until = uptime_ms() + 60000;
+    while (uptime_ms() < until) {
+        tab_pump();
+        struct msg *m = q_take_if(is_my_reply);
+        if (m) {
+            long n = m->len < max - 1 ? m->len : max - 1;
+            if (n < 0) n = 0;
+            if (out && max > 0) { memcpy(out, MSG_DATA(m), (size_t)n); out[n] = 0; }
+            if (ra) *ra = m->a;
+            free(m);
+            return n;
+        }
+        struct event e;
+        wait_event(&e, 100);                                        /* (woken by the reply) */
+    }
+    return -1;
+}
+
 /* ---------- Drawing the Browser's own parts ---------- */
 static void block(int x, int y, int w, int h, unsigned c) { fill_rect(&pic, x, y, w, h, c); }
+/* (Ed10 V8) Showing what's drawn: a tab, in the part of the Browser's window lent to it. */
+static void show_part(int x, int y, int w, int h) { if (as_tab) { if (shown) tab_show(&pic, x, y, w, h); } else window_show_part(&pic, x, y, w, h); }
 
 static void text_at(int x, int y, const char *s, unsigned fg, int max_chars) {
     for (int i = 0; s[i] && i < max_chars; i++) {
@@ -175,22 +413,22 @@ static void draw_page(void) {
     struct paint_target t = { pic.width, pic.height, pic.pixels };
     struct paint_view v;
     memset(&v, 0, sizeof v);
-    v.x = 0; v.y = TOP_Y; v.w = view_w(); v.h = view_h(); v.scroll = (int)T->scroll; v.font = font;
+    v.x = 0; v.y = page_y; v.w = view_w(); v.h = view_h(); v.scroll = (int)T->scroll; v.font = font;
     v.hover = hover; v.focus = focus == F_FIELD ? field : 0; v.chosen = chosen; v.dark = set.dark;
     if (focus == F_FIND) { v.marks = finds; v.nmarks = nfinds; }
     if (T->awake && T->dom) paint_page(&t, &T->lay, &v);
-    else { block(0, TOP_Y, view_w(), view_h(), set.dark ? 0 : 0xFFFFFF); text_at(12, TOP_Y + 8, "Loading...", 0x888888, 20); }
+    else { block(0, page_y, view_w(), view_h(), set.dark ? 0 : 0xFFFFFF); text_at(12, page_y + 8, "Loading...", 0x888888, 20); }
     draw_scrollbar();
 }
 
 static void draw_scrollbar(void) {
     int x = pic.width - SCROLL_W - 2, h = view_h();
-    block(x, TOP_Y, SCROLL_W + 2, h, 0x101010);
+    block(x, page_y, SCROLL_W + 2, h, 0x101010);
     long total = T->lay.height + 16;
     if (total > h) {
         int th = (int)((long)h * h / total);
         if (th < 20) th = 20;
-        int ty = TOP_Y + (int)((long)(h - th) * T->scroll / (total - h));
+        int ty = page_y + (int)((long)(h - th) * T->scroll / (total - h));
         block(x + 2, ty, SCROLL_W - 2, th, 0x5F5E5A);
     }
 }
@@ -251,7 +489,7 @@ static void draw_tabs(void) {
         if (on) block(x, TABS_Y, w, 2, UI_RED);
         else draw_rect(&pic, x, TABS_Y, w, TABS_H, 0x333333);
         char title[40];
-        const char *name = on && loading ? "Loading..." : t->title[0] ? t->title : (t->url[0] && strcmp(t->url, "about:start")) ? t->url : "New tab";
+        const char *name = on && t->loading ? "Loading..." : t->title[0] ? t->title : (t->url[0] && strcmp(t->url, "about:start")) ? t->url : "New tab";
         int fitc = (w - 8 - 16) / 8;
         if (fitc > 39) fitc = 39;
         if (fitc < 1) fitc = 1;
@@ -269,7 +507,7 @@ static void draw_bar(void) {
     block(0, 0, pic.width, BAR_H + 2, UI_BG);
     ui_button(&pic, btn_x(0), 6, 30, 24, "\x1B", T->hist_at > 0 ? UI_NORMAL : UI_OFF);
     ui_button(&pic, btn_x(1), 6, 30, 24, "\x1A", T->hist_at < T->hist_n - 1 ? UI_NORMAL : UI_OFF);
-    ui_button(&pic, btn_x(2), 6, 30, 24, loading ? "X" : "R", loading ? UI_ACTIVE : UI_NORMAL);
+    ui_button(&pic, btn_x(2), 6, 30, 24, T->loading ? "X" : "R", T->loading ? UI_ACTIVE : UI_NORMAL);
     text_box_draw(&pic, &address, addr_x(), 7, addr_w(), focus == F_ADDRESS);
     ui_button(&pic, clear_x(), 7, 22, 22, "x", address.len ? UI_NORMAL : UI_OFF);
     ui_button(&pic, go_x(), 6, 40, 24, "Go", UI_NORMAL);
@@ -296,14 +534,13 @@ static void draw_menu(void) {
     }
 }
 
-static long scroll_draws, scroll_page_ms, scroll_worst;  /* (Ed10 V7) scrolling's draws, for about:page */
+static void parent_draw_all(void);
 static void draw_all(void) {
+    if (!as_tab) { parent_draw_all(); return; }
+    if (!shown || !pic.pixels) return;
     draw_page();
-    draw_bar();
-    draw_tabs();
     draw_status();
-    if (menu_open) draw_menu();
-    window_show(&pic);
+    show_part(0, 0, 0, 0);
 }
 
 /* (Ed10 V7) After a scroll from `was`: what's already drawn is moved, and only
@@ -315,27 +552,48 @@ static void draw_scrolled(long was) {
     if (!dy) return;
     int whole = !T->awake || !T->dom || focus == F_FIND || dy >= h || -dy >= h;
     for (int i = 0; !whole && i < T->lay.n; i++) if (T->lay.items[i].flags & LF_FIXED) whole = 1;
-    if (whole) { draw_page(); window_show_part(&pic, 0, TOP_Y, pic.width, h); return; }
+    if (whole) { draw_page(); show_part(0, page_y, pic.width, h); return; }
     int d = (int)(dy < 0 ? -dy : dy);
     unsigned *px = pic.pixels;
-    if (dy > 0) for (int r = 0; r < h - d; r++) memcpy(px + (long)(TOP_Y + r) * pic.width, px + (long)(TOP_Y + r + d) * pic.width, (size_t)w * 4);
-    else for (int r = h - 1; r >= d; r--) memcpy(px + (long)(TOP_Y + r) * pic.width, px + (long)(TOP_Y + r - d) * pic.width, (size_t)w * 4);
+    if (dy > 0) for (int r = 0; r < h - d; r++) memcpy(px + (long)(page_y + r) * pic.width, px + (long)(page_y + r + d) * pic.width, (size_t)w * 4);
+    else for (int r = h - 1; r >= d; r--) memcpy(px + (long)(page_y + r) * pic.width, px + (long)(page_y + r - d) * pic.width, (size_t)w * 4);
     struct paint_target t = { pic.width, pic.height, pic.pixels };
     struct paint_view v;
     memset(&v, 0, sizeof v);
     v.x = 0; v.w = w; v.font = font;
     v.hover = hover; v.focus = focus == F_FIELD ? field : 0; v.chosen = chosen; v.dark = set.dark;
-    if (dy > 0) { v.y = TOP_Y + h - d; v.h = d; v.scroll = (int)(T->scroll + h - d); }
-    else { v.y = TOP_Y; v.h = d; v.scroll = (int)T->scroll; }
+    if (dy > 0) { v.y = page_y + h - d; v.h = d; v.scroll = (int)(T->scroll + h - d); }
+    else { v.y = page_y; v.h = d; v.scroll = (int)T->scroll; }
     paint_page(&t, &T->lay, &v);
     draw_scrollbar();
-    window_show_part(&pic, 0, TOP_Y, pic.width, h);
+    show_part(0, page_y, pic.width, h);
 }
 
-static void show_status(void) { draw_status(); window_show_part(&pic, 0, pic.height - STATUS_H, pic.width, STATUS_H); }
+static void parent_status(void);
+static void show_status(void) { if (!as_tab) { parent_status(); return; } draw_status(); show_part(0, pic.height - STATUS_H, pic.width, STATUS_H); }
 static void say(const char *m, int bad) { snprintf(T->status, sizeof T->status, "%s", m); T->bad = bad; show_status(); }
 static void loading_note(const char *m) { say(m, 0); }
-static void set_title(void) { char t[200]; snprintf(t, sizeof t, "%s", T->title[0] ? T->title : "Browser"); window_title(t, "Browser"); }
+/* (Ed10 V8) A tab tells the Browser what the Browser shows for it. */
+static int edited_told;
+static void mark_edited(void) { T->edited = 1; if (as_tab && !edited_told) { edited_told = 1; send_msg(0, T_EDITED, 0, 0, 0, 0, 0); } }
+static void set_loading(int v) { loading = v; if (as_tab) send_msg(0, T_LOADING, v, 0, 0, 0, 0); }
+static void send_memory(void) {
+    long taken = 0, waiting = 0, held = 0;
+    malloc_stats(&taken, &waiting, &held);
+    if (as_tab) send_msg(0, T_MEMORY, (int)((taken - waiting - held) >> 10), (int)(js_memory() >> 10), (int)(taken >> 10), 0, 0);
+}
+/* The site this tab is kept to ("" until its first page; then it may load only
+   pages there itself: anything else, it asks the Browser to open). */
+static char my_site[160];
+static int tab_can_open(const char *url) {
+    struct web_url u;
+    return my_site[0] && is_web(url) && web_parse_url(url, &u) && web_in_site(u.host, my_site);
+}
+static int tab_follow_ok(const char *url) { return tab_can_open(url); }
+static void set_title(void) {
+    if (as_tab) { send_text(0, T_TITLE, 0, 0, 0, T->title); return; }       /* (Ed10 V8) the Browser shows it */
+    char t[200]; snprintf(t, sizeof t, "%s", T->title[0] ? T->title : "Browser"); window_title(t, "Browser");
+}
 
 /* ---------- A page: tree, styles, layout ---------- */
 static long page_gens;
@@ -628,7 +886,9 @@ static void ab_start(void) {
            "h1,h2,b{color:#FFFFFF}h1{font-size:1.5em}h2{font-size:1em;margin-top:1.4em}li{margin:2px 0}"
            ".dim{color:#888}</style>");
 }
-static void ab_show(void) { build_page(ab ? ab : "", ab_len, 1); }
+static int internal_due;                    /* (Ed10 V8, the Browser) a page of its own to send to the tab */
+static const char *internal_site = "about";
+static void ab_show(void) { if (!as_tab) { internal_due = 1; return; } build_page(ab ? ab : "", ab_len, 1); }
 
 static void show_problem(const char *heading, const char *message) {
     ab_start();
@@ -999,11 +1259,34 @@ static void report_bad_picture(const char *why) {
     snprintf(rep.bad_why[rep.nbad], sizeof rep.bad_why[0], "%s", why);
     rep.bad_n[rep.nbad++] = 1;
 }
+static char *rep_html;                      /* (Ed10 V8, the Browser) about:page as the tab last sent it */
+static long scroll_draws, scroll_page_ms, scroll_worst;  /* (Ed10 V7) scrolling's draws, for about:page */
+static void report_html(void);
 static void page_report(void) {
+    if (!as_tab) {                                     /* (Ed10 V8) as the page's tab made it */
+        internal_site = "report";                      /* (written by a tab: shown where it can't ask for the Browser's actions) */
+        ab_start();
+        if (!rep_html) ab_add("<h1>Page report</h1><p>No web page has been opened yet.</p>");
+        else {                                         /* (the latest scrolling figures where the tab left room for them) */
+            char line[300];
+            snprintf(line, sizeof line, "<p class=dim>(Ed10 V7) Scrolling: %ld moves drawn, on average %ld ms each (moving, painting the new strip and showing it); the slowest %ld ms.</p>",
+                     scroll_draws, scroll_draws ? scroll_page_ms / scroll_draws : 0, scroll_worst);
+            char *mark = strstr(rep_html, "<!--scrolling-->");
+            if (mark) { *mark = 0; ab_add(rep_html); ab_add(line); ab_add(mark + 16); *mark = '<'; }
+            else { ab_add(rep_html); ab_add(line); }
+        }
+        ab_show();
+        return;
+    }
+    report_html();
+    ab_show();
+}
+/* The page report's HTML (in ab). */
+static void report_html(void) {
     char line[400];
     ab_start();
-    ab_add("<h1>Page report</h1>");
-    if (!rep.url[0]) { ab_add("<p>No web page has been opened yet.</p>"); ab_show(); return; }
+    ab_add("<title>Page report</title><h1>Page report</h1>");
+    if (!rep.url[0]) { ab_add("<p>No web page has been opened yet.</p>"); return; }
     ab_add("<p class=dim>For the last page opened: what took time, and what the Browser didn't understand.</p><p><b>");
     ab_esc(rep.url);
     ab_add("</b></p><h2>Time</h2><ul>");
@@ -1013,9 +1296,7 @@ static void page_report(void) {
     ab_add(line);
     snprintf(line, sizeof line, "<p class=dim>Stylesheets: %d loaded, %d couldn't be, %d left out (past 48, or 16 MB).</p>", rep.sheets_got, rep.sheets_failed, rep.sheets_skipped);
     ab_add(line);
-    snprintf(line, sizeof line, "<p class=dim>(Ed10 V7) Scrolling: %ld moves drawn, on average %ld ms each (moving, painting the new strip and showing it); the slowest %ld ms.</p>",
-             scroll_draws, scroll_draws ? scroll_page_ms / scroll_draws : 0, scroll_worst);
-    ab_add(line);
+    ab_add("<!--scrolling-->");                                      /* (Ed10 V8: the Browser puts its latest scrolling figures here) */
     {                                                                /* (Ed10 V2) where the styles' time went */
         unsigned long long all = 0;
         for (int i = 0; i < 6; i++) all += rep.css.t[i];
@@ -1068,8 +1349,8 @@ static void page_report(void) {
     if (rep.css.others) { snprintf(line, sizeof line, "<li class=dim>and %d more kinds</li>", rep.css.others); ab_add(line); }
     if (!n) ab_add("<li>Nothing: every rule was understood.</li>");
     ab_add("</ul>");
-    ab_show();
 }
+static void send_report(void) { if (!as_tab) return; report_html(); send_msg(0, T_REPORT, 0, 0, 0, ab ? ab : "", ab ? ab_len + 1 : 1); }
 
 /* What scripts said (console.log, errors): the last 100 things.
    (Ed10 V5: longer lines, so an error's whole place in the script shows.) */
@@ -1087,13 +1368,19 @@ static void page_memory(void) {
              taken >> 20, (taken - waiting - held) >> 20, waiting >> 20);
     ab_add(line);
     if (held) { snprintf(line, sizeof line, "<li>Held back by --check-memory: %ld MB</li>", held >> 20); ab_add(line); }
-    snprintf(line, sizeof line, "<li>The script engine (all tabs): %ld MB</li>", js_memory() >> 20);
-    ab_add(line);
     int awake = 0;
-    for (int i = 0; i < ntabs; i++) awake += tabs[i]->awake;
-    snprintf(line, sizeof line, "<li>Tabs: %d (%d awake)</li></ul><p class=dim>Freed memory is kept for blocks of its own size, "
-             "so \"taken\" doesn't go down when a page is left.</p>", ntabs, awake);
+    for (int i = 0; i < ntabs; i++) awake += tabs[i]->chan != 0;
+    snprintf(line, sizeof line, "<li>Tabs: %d (%d awake, each in a process of its own)</li></ul><h2>Each awake tab</h2><ul>", ntabs, awake);
     ab_add(line);
+    for (int i = 0; i < ntabs; i++) {                  /* (Ed10 V8) as each tab last said */
+        struct tab *t = tabs[i];
+        if (!t->chan) continue;
+        ab_add("<li>"); ab_esc(t->title[0] ? t->title : t->url);
+        snprintf(line, sizeof line, ": %ld MB in use (scripts %ld MB), %ld MB taken from Crimson OS</li>", t->mem_kb >> 10, t->js_kb >> 10, t->taken_kb >> 10);
+        ab_add(line);
+    }
+    ab_add("</ul><p class=dim>Freed memory is kept for blocks of its own size, so \"taken\" doesn't go down when a page is left; "
+           "when a tab's process ends, all of its memory goes back to Crimson OS.</p>");
     ab_show();
 }
 
@@ -1167,14 +1454,8 @@ static void hist_push(struct tab *t, const char *url, int replace) {
     t->hist_at = t->hist_n++;
 }
 
-static void sleep_tab(struct tab *t) {
-    if (!t->awake) return;
-    t->keep = t->scroll;
-    free_page(t);
-    t->awake = 0;
-}
-
 static void free_tab(struct tab *t) {
+    if (!as_tab) stop_process(t);                   /* (Ed10 V8) */
     free_page(t);
     for (int i = 0; i < t->hist_n; i++) free(t->hist[i]);
     free(t->hist);
@@ -1183,18 +1464,22 @@ static void free_tab(struct tab *t) {
 
 /* ---------- Loading ---------- */
 static int poll_events(void) {
+    if (as_tab) return escape_waiting();                        /* (Ed10 V8) Esc (or the X) comes as a message */
     struct event e;
     while (wait_event(&e, 0)) {
         if (e.type == EVENT_CLOSE) { cookies_save(); exit(0); }
         if (e.type == EVENT_KEY && e.key == KEY_ESCAPE) return 1;
         if (e.type == EVENT_MOUSE_DOWN && ui_inside(e.x, e.y, btn_x(2), 6, 30, 24)) return 1;
-        if (e.type == EVENT_RESIZE) { window_resize(&pic, e.x, e.y); if (T->awake) relayout(T); draw_all(); }
+        if (e.type == EVENT_RESIZE) { window_resize(&pic, e.x, e.y); if (T->awake) relayout(T); lend_to(T); draw_all(); }
+        if (EVENT_KIND(&e) == EVENT_TAB_ENDED) tab_ended(e.x, e.key);   /* (Ed10 V8) */
+        if (EVENT_KIND(&e) == EVENT_MESSAGE) break;                       /* (a tab's: heard after this) */
     }
     return 0;
 }
 
 /* While a picture loads: anything you do stops it (and is then done). */
 static int idle_poll(void) {
+    if (as_tab) return input_waiting();
     if (stashed) return 1;
     if (wait_event(&stash, 0)) { stashed = 1; return 1; }
     return 0;
@@ -1264,6 +1549,7 @@ static void file_name_of(const char *url, char *out, int max, int program) {
 }
 
 static void offer_download(int program) {
+    if (as_tab) { send_two(0, T_OFFER, program, (int)((pg.body_len + 1023) / 1024), 0, T->url, pg.type); return; }   /* (Ed10 V8) */
     snprintf(offer_url, sizeof offer_url, "%s", T->url);
     snprintf(offer_type, sizeof offer_type, "%s", pg.type);
     offer_seq = pg_seq;
@@ -1379,10 +1665,22 @@ static void about(const char *want);
 static void switch_to(int i);
 static void close_tab(int i);
 
+
+static void navigate(const char *where, const char *post, int remember, long scroll_to);
+/* (Ed10 V8) A tab tells the Browser where it is now (the Browser keeps the history). */
+static void nav_done(int remember, int web_ok) {
+    if (as_tab) send_two(0, T_NAV, remember, web_ok, 0, T->url, T->title);
+    else if (remember) hist_push(T, T->url, remember == 2);
+}
 static void open_page(const char *where, const char *post, int remember) {
+    if (!as_tab) { navigate(where, post, remember, 0); return; }   /* (Ed10 V8) the Browser: in the tab's process */
     char want[1100];
     snprintf(want, sizeof want, "%s", where);
     unwrap(want);
+    if (!tab_can_open(want)) {                                      /* another site, a file, the Browser's own page: the Browser opens it */
+        send_two(0, T_GO, remember, 0, post != 0, want, post ? post : "");
+        return;
+    }
     int outer = refresh_hops == 0;
     menu_open = 0;
     if (focus != F_FIND) focus = F_PAGE;
@@ -1391,7 +1689,7 @@ static void open_page(const char *where, const char *post, int remember) {
     T->seen = uptime_ms();
     if (!want[0] || starts_ci(want, "about:")) {
         about(want[0] ? want : "about:start");
-        if (remember) hist_push(T, T->url, remember == 2);
+        nav_done(remember, 0);
     } else if (starts_ci(want, "file:")) {
         const char *path = want + 5;
         long size = file_size(path);
@@ -1414,17 +1712,22 @@ static void open_page(const char *where, const char *post, int remember) {
             snprintf(T->url, sizeof T->url, "%s", want);
             snprintf(T->status, sizeof T->status, "A file on this computer.");
         }
-        if (remember) hist_push(T, T->url, remember == 2);
+        nav_done(remember, 0);
     } else {
-        loading = 1;
+        set_loading(1);
         draw_all();
         web_poll = poll_events;
         web_hide_ads = set.ads;
         cookies_enabled = set.cookies;
         int r = web_send(want, post, &pg, loading_note);
         pg_seq++;
+        if (r && pg.moved) {                                        /* (Ed10 V8) moved to another site: the Browser opens it there */
+            web_poll = 0; set_loading(0);
+            send_two(0, T_GO, remember ? remember : 2, 0, 0, pg.url, "");
+            return;
+        }
         if (r && pg.stopped) {
-            web_poll = 0; loading = 0;
+            web_poll = 0; set_loading(0);
             if (!T->awake) show_problem("Stopped", "The page was stopped before it came. Press R (or Ctrl+R) to try again.");
             snprintf(T->status, sizeof T->status, "Stopped.");
             text_box_set(&address, T->url);
@@ -1432,7 +1735,7 @@ static void open_page(const char *where, const char *post, int remember) {
             return;
         }
         if (r) {
-            web_poll = 0; loading = 0;
+            web_poll = 0; set_loading(0);
             snprintf(T->url, sizeof T->url, "%s", pg.url[0] ? pg.url : want);
             show_problem(pg.refused ? "Not a safe site" : "Can't open this page", pg.error);
             snprintf(T->status, sizeof T->status, "%s", pg.refused ? "REFUSED: the site couldn't prove who it is." : "The page couldn't be loaded.");
@@ -1444,10 +1747,10 @@ static void open_page(const char *where, const char *post, int remember) {
             if (html) build_page(pg.body, pg.body_len, 0);         /* (fetches its stylesheets too) */
             else if (!program && starts_ci(pg.type, "text/")) show_text(pg.body, pg.body_len);
             else if (!program && starts_ci(pg.type, "image/")) show_picture();
-            else offer_download(program);
+            else { web_poll = 0; set_loading(0); offer_download(program); return; }
             web_poll = 0;
-            loading = 0;
-            cookies_save();
+            set_loading(0);
+            if (!as_tab) cookies_save();
             /* Built by JavaScript, with nothing to read: say so. */
             if (html && T->script_bytes > 30000 && visible_chars() < 200 && !set.scripts) {
                 char title[160], host[300], kb[200];
@@ -1479,7 +1782,6 @@ static void open_page(const char *where, const char *post, int remember) {
                 snprintf(T->status, sizeof T->status, "Secure (%s%s%s), %ld KB in %ld ms%s", version, org[0] ? ", vouched for by " : "", org, kb, pg.ms, head);
             } else
                 snprintf(T->status, sizeof T->status, "Not encrypted (http): others on the network could read or change it. %ld KB in %ld ms%s", kb, pg.ms, head);
-            remember_visit();
             char tm[1400];                                     /* (how long each part took: on the console page) */
             long mem_taken = 0, mem_free = 0, mem_held = 0;
             malloc_stats(&mem_taken, &mem_free, &mem_held);
@@ -1496,7 +1798,8 @@ static void open_page(const char *where, const char *post, int remember) {
             const struct css_report *cr = css_report_of(T->css);
             if (cr) rep.css = *cr;
         }
-        if (remember) hist_push(T, T->url, remember == 2);
+        nav_done(remember, !r);
+        if (!r) { send_report(); send_memory(); }
         /* <meta http-equiv="refresh">: go on to where it says (a few times at most). */
         struct dom_node *meta = 0;
         for (struct dom_node *n = T->dom; !r && n; n = dom_next(n, T->dom)) {
@@ -1897,7 +2200,8 @@ static void about(const char *want) {
             else if (starts_ci(q, "history=")) set.history = atoi(v) != 0;
             else if (starts_ci(q, "home=start")) snprintf(set.home, sizeof set.home, "about:start");
             save_settings();
-            if (restyle_all) for (int i = 0; i < ntabs; i++) if (tabs[i]->awake && i != cur) restyle(tabs[i]);
+            (void)restyle_all;
+            for (int i = 0; i < ntabs; i++) send_settings(tabs[i]);   /* (Ed10 V8) each tab restyles itself if it must */
         }
         page = "settings";
     } else if (!strcmp(name, "unsave")) {
@@ -1947,6 +2251,16 @@ static void about(const char *want) {
             return;
         }
         page = "programs";
+    } else if (!strcmp(name, "hangtab") && !as_tab) {      /* (Ed10 V8, for testing) this tab stops answering */
+        if (T->chan) send_msg(T->chan, M_HANG, 0, 0, 0, 0, 0);
+        return;
+    } else if (!strcmp(name, "crashtab") && !as_tab) {     /* (Ed10 V8, for testing) this tab's process crashes; the rest carry on */
+        if (T->chan) send_msg(T->chan, M_CRASH, 0, 0, 0, 0, 0);
+        return;
+    } else if (!strcmp(name, "source") && !as_tab && T->chan && strcmp(T->site, "about") && strcmp(T->site, "file") && strcmp(T->site, "report")) {
+        send_text(T->chan, M_LOCAL, 0, 0, 0, "about:source");   /* (Ed10 V8) the page's own tab shows it */
+        snprintf(T->url, sizeof T->url, "about:source");
+        return;
     } else if (!strcmp(name, "source")) {          /* (Ed10 V6) the page as it is now (scripts' changes too), as HTML */
         char *h = T->dom && !T->internal ? dom_html(T->dom, 0) : 0;
         char from[1100];
@@ -1986,6 +2300,7 @@ static void wake(void) {
     char url[1100];
     snprintf(url, sizeof url, "%s", T->url[0] ? T->url : "about:start");
     int was_known = T->hist_n > 0;
+    if (!as_tab) { navigate(url, 0, was_known ? 0 : 1, keep); return; }   /* (Ed10 V8) */
     open_page(url, 0, was_known ? 0 : 1);
     if (T->awake && keep) { T->scroll = keep; keep_in_range(); }
     if (was_known && !T->bad) { size_t l = strlen(T->status); snprintf(T->status + l, sizeof T->status - l, "  (this tab had been asleep, so it was loaded again)"); }
@@ -1995,6 +2310,7 @@ static void wake(void) {
 static void switch_to(int i) {
     if (i < 0 || i >= ntabs || i == cur) return;
     T->seen = uptime_ms();
+    hide(T);                                        /* (Ed10 V8) */
     cur = i;
     T->seen = uptime_ms();
     focus = F_PAGE;
@@ -2003,8 +2319,9 @@ static void switch_to(int i) {
     find_at = -1; nfinds = 0;
     text_box_set(&address, T->url);
     set_title();
-    if (!T->awake) { wake(); return; }
-    if (T->laid_w != view_w()) relayout(T);
+    if (!T->chan) { wake(); return; }
+    lend_to(T);
+    send_msg(T->chan, M_REDRAW, 0, 0, 0, 0, 0);
     draw_all();
 }
 
@@ -2014,8 +2331,9 @@ static void new_tab(const char *url, int show) {
     int at = show ? ntabs : cur + 1;
     if (add_tab(t, at) < 0) { free(t); say("Not enough memory for another tab.", 1); return; }
     if (at <= cur) cur++;
-    if (!show) { snprintf(T->status, sizeof T->status, "Opened in a new tab; it loads when you switch to it."); T->bad = 0; draw_all(); return; }
+    if (!show) { snprintf(T->status, sizeof T->status, "Opened in a new tab; it loads when you switch to it."); T->bad = 0; show_status(); draw_all(); return; }
     T->seen = uptime_ms();
+    hide(T);                                        /* (Ed10 V8) */
     cur = at;
     focus = F_PAGE;
     hover = chosen = field = 0;
@@ -2044,19 +2362,24 @@ static void close_tab(int i) {
         focus = F_PAGE;
         text_box_set(&address, T->url);
         set_title();
-        if (!T->awake) { wake(); return; }
-        if (T->laid_w != view_w()) relayout(T);
+        if (!T->chan) { wake(); return; }
+        lend_to(T);
+        send_msg(T->chan, M_REDRAW, 0, 0, 0, 0, 0);
     }
     draw_all();
 }
 
 static void sleep_check(void) {
-    if (!set.sleep_min || loading) return;
+    if (!set.sleep_min || T->loading) return;
     long now = uptime_ms();
     int changed = 0;
     for (int i = 0; i < ntabs; i++) {
         struct tab *t = tabs[i];
-        if (i != cur && t->awake && !t->edited && now - t->seen > set.sleep_min * 60000L) { sleep_tab(t); changed = 1; }
+        if (i != cur && t->chan && !t->sleeping && !t->edited && now - t->seen > set.sleep_min * 60000L) {
+            t->sleeping = 1;                         /* (Ed10 V8) it says where it was, then ends */
+            send_msg(t->chan, M_SLEEP, 0, 0, 0, 0, 0);
+            changed = 1;
+        }
     }
     if (changed) { draw_tabs(); window_show_part(&pic, 0, TABS_Y, pic.width, TABS_H + 2); }
 }
@@ -2096,6 +2419,7 @@ static void run_one_script(void) {
         js_console(0, tm);
         if (!strcmp(rep.url, T->url)) { rep.script_ms = js_script_ms(T->js); rep.js_errors = js_errors(T->js); }
         T->restyle_due = 1;
+        send_report(); send_memory();
     }
     if (T->restyle_due && (!more || catch_up())) {                /* (show what they changed, now and then) */
         if (!more) { restyle(T); page_title(); set_title(); T->images = set.pictures; }
@@ -2135,6 +2459,7 @@ static void follow_href(const char *href, int in_new_tab) {
         return;
     }
     if (!T->internal && is_web(T->url) && !is_web(to)) { say("A web page can't open the Browser's own pages, or files on this computer.", 1); return; }
+    if (in_new_tab && as_tab) { send_two(0, T_GO, 1, 1, 0, to, ""); return; }   /* (Ed10 V8) the Browser makes the tab */
     if (in_new_tab) { new_tab(to, 0); return; }
     open_page(to, 0, 1);
 }
@@ -2234,7 +2559,7 @@ static void use_control(struct dom_node *n) {
     if (is_typing_box(n)) { focus = F_FIELD; field = n; if (!n->value) n->value = strdup_(control_value(n)); return; }
     if (!strcmp(n->tag, "input") && input_type(n, "checkbox")) {
         n->checked = !(n->checked >= 0 ? n->checked : dom_attr(n, "checked") != 0);
-        T->edited = 1;
+        mark_edited();
         T->restyle_due = 1;                                   /* (Ed10 V6: for :checked styles) */
         if (T->js) { js_dispatch(T->js, n, "input"); js_dispatch(T->js, n, "change"); after_scripts(); }
         return;
@@ -2246,7 +2571,7 @@ static void use_control(struct dom_node *n) {
         for (struct dom_node *o = root; o; o = dom_next(o, root))
             if (o->type == DOM_ELEMENT && !strcmp(o->tag, "input") && input_type(o, "radio") && name && dom_attr(o, "name") && !strcmp(dom_attr(o, "name"), name)) o->checked = 0;
         n->checked = 1;
-        T->edited = 1;
+        mark_edited();
         T->restyle_due = 1;
         if (T->js) { js_dispatch(T->js, n, "input"); js_dispatch(T->js, n, "change"); after_scripts(); }
         return;
@@ -2263,7 +2588,7 @@ static void use_control(struct dom_node *n) {
         }
         if (!next) next = first;
         if (next) next->checked = 1;
-        T->edited = 1;
+        mark_edited();
         char *t = next ? dom_text_content(next) : 0;
         char m[200];
         snprintf(m, sizeof m, "Chose: %s   (click again for the next one)", t ? t : "");
@@ -2277,8 +2602,8 @@ static void use_control(struct dom_node *n) {
 
 /* The element at a point on screen (the deepest), for scripts' events. */
 static struct dom_node *node_at(int x, int y) {
-    if (y < TOP_Y || y >= pic.height - STATUS_H || x >= view_w()) return 0;
-    long py = y - TOP_Y + T->scroll;
+    if (y < page_y || y >= pic.height - STATUS_H || x >= view_w()) return 0;
+    long py = y - page_y + T->scroll;
     for (int i = T->lay.n - 1; i >= 0; i--) {
         struct layout_item *it = &T->lay.items[i];
         long iy = (it->flags & LF_FIXED) ? py - T->scroll : py;    /* (Ed9 V3.3) fixed: where it's drawn */
@@ -2297,8 +2622,8 @@ static struct dom_node *label_control(struct dom_node *lb) {
     return 0;
 }
 static struct dom_node *thing_at(int x, int y) {
-    if (y < TOP_Y || y >= pic.height - STATUS_H || x >= view_w()) return 0;
-    long py = y - TOP_Y + T->scroll;
+    if (y < page_y || y >= pic.height - STATUS_H || x >= view_w()) return 0;
+    long py = y - page_y + T->scroll;
     for (int i = T->lay.n - 1; i >= 0; i--) {
         struct layout_item *it = &T->lay.items[i];
         if (it->kind == LI_RECT || it->kind == LI_MARKER) continue;
@@ -2416,13 +2741,13 @@ static void save_page(void) {
     char path[200];
     snprintf(path, sizeof path, DOWNLOADS "/%s.html", name);
     for (int k = 2; file_size(path) >= 0 && k < 100; k++) snprintf(path, sizeof path, DOWNLOADS "/%s-%d.html", name, k);
-    loading = 1;
+    T->loading = 1;
     draw_all();
     web_poll = poll_events;
     int r = web_get(T->url, &pg, loading_note);
     pg_seq++;
     web_poll = 0;
-    loading = 0;
+    T->loading = 0;
     char m[300];
     if (r) snprintf(m, sizeof m, "Couldn't save it: %s", pg.error);
     else {
@@ -2446,7 +2771,7 @@ static void menu_action(int i) {
     case 4: open_page("about:tabs", 0, 1); break;
     case 5: open_page("about:downloads", 0, 1); break;
     case 6: save_page(); break;
-    case 7: focus = F_FIND; find_text[0] = 0; find_at = -1; nfinds = 0; break;
+    case 7: if (T->chan) send_msg(T->chan, M_FIND, 0, 0, 0, 0, 0); break;   /* (Ed10 V8) the tab finds */
     case 8: open_page(set.home, 0, 1); break;
     case 9:
         if (!is_web(T->url)) { say("Only a web page can be the home page.", 1); break; }
@@ -2461,11 +2786,12 @@ static void menu_action(int i) {
 }
 
 /* ---------- The mouse ---------- */
-static void back(void)    { if (T->hist_at > 0) { T->hist_at--; open_page(T->hist[T->hist_at], 0, 0); } }
-static void forward(void) { if (T->hist_at < T->hist_n - 1) { T->hist_at++; open_page(T->hist[T->hist_at], 0, 0); } }
+static void back(void)    { if (as_tab) { send_msg(0, T_BACK, 0, 0, 0, 0, 0); return; } if (T->hist_at > 0) { T->hist_at--; open_page(T->hist[T->hist_at], 0, 0); } }
+static void forward(void) { if (as_tab) { send_msg(0, T_FORWARD, 0, 0, 0, 0, 0); return; } if (T->hist_at < T->hist_n - 1) { T->hist_at++; open_page(T->hist[T->hist_at], 0, 0); } }
 static void leave_address(void) { if (focus == F_ADDRESS) { focus = F_PAGE; text_box_set(&address, T->url); } }
 
 static void press(int x, int y, int ctrl) {
+    if (as_tab) goto page;                                  /* (Ed10 V8) a tab has only the page */
     if (menu_open) {
         if (ui_inside(x, y, menu_left(), BAR_H, MENU_W, menu_h())) {
             int i = (y - BAR_H - 4) / ITEM_H;
@@ -2478,7 +2804,10 @@ static void press(int x, int y, int ctrl) {
     if (y < BAR_H) {
         if (ui_inside(x, y, btn_x(0), 6, 30, 24)) back();
         else if (ui_inside(x, y, btn_x(1), 6, 30, 24)) forward();
-        else if (ui_inside(x, y, btn_x(2), 6, 30, 24)) open_page(T->url, 0, 0);
+        else if (ui_inside(x, y, btn_x(2), 6, 30, 24)) {
+            if (T->loading && T->chan) { struct event esc = { EVENT_KEY, 0, 0, KEY_ESCAPE }; send_msg(T->chan, M_EVENT, 0, 0, 0, &esc, (long)sizeof esc); }   /* (Ed10 V8) stop */
+            else open_page(T->url[0] ? T->url : "about:start", 0, 0);
+        }
         else if (ui_inside(x, y, go_x(), 6, 40, 24)) { char t[1100]; snprintf(t, sizeof t, "%s", address.text); go_typed(t); }
         else if (ui_inside(x, y, menu_x(), 6, 30, 24)) { leave_address(); menu_open = 1; }
         else if (ui_inside(x, y, clear_x(), 7, 22, 22)) { focus = F_ADDRESS; text_box_set(&address, ""); }
@@ -2501,9 +2830,10 @@ static void press(int x, int y, int ctrl) {
         return;
     }
     leave_address();
+page:
     if (x >= view_w() && y < pic.height - STATUS_H) {         /* the scroll bar: jump there */
         long total = T->lay.height + 16;
-        T->scroll = (long)(y - TOP_Y) * total / view_h() - view_h() / 2;
+        T->scroll = (long)(y - page_y) * total / view_h() - view_h() / 2;
         keep_in_range();
         return;
     }
@@ -2537,23 +2867,24 @@ static void type_in_field(int k) {
     int n = (int)strlen(f->value);
     int area = !strcmp(f->tag, "textarea");
     if (k == '\n' || k == '\r') {
-        if (area) { char *m = realloc(f->value, (size_t)n + 2); if (m) { f->value = m; m[n] = '\n'; m[n + 1] = 0; T->edited = 1; } return; }
+        if (area) { char *m = realloc(f->value, (size_t)n + 2); if (m) { f->value = m; m[n] = '\n'; m[n + 1] = 0; mark_edited(); } return; }
         submit(f);
         return;
     }
     if (k == KEY_ESCAPE) { focus = F_PAGE; return; }
     if (k == '\t') { focus = F_PAGE; chosen = f; next_link(); return; }
-    if (k == '\b') { if (n) f->value[n - 1] = 0; T->edited = 1; return; }
+    if (k == '\b') { if (n) f->value[n - 1] = 0; mark_edited(); return; }
     if (k == KEY_CTRL('v')) {
         char clip[1024];
-        long c = clipboard_get(clip, sizeof clip - 1);
+        long c = as_tab ? rpc(T_CLIP_GET, 0, "", clip, sizeof clip, 0) : clipboard_get(clip, sizeof clip - 1);
+        if (c < 0) c = 0;
         if (c > (long)sizeof clip - 1) c = sizeof clip - 1;
         char *m = realloc(f->value, (size_t)(n + c + 1));
         if (!m) return;
         f->value = m;
         for (long i = 0; i < c; i++) if ((clip[i] >= ' ' && clip[i] <= '~') || (area && clip[i] == '\n')) m[n++] = clip[i];
         m[n] = 0;
-        T->edited = 1;
+        mark_edited();
         return;
     }
     if (k >= ' ' && k <= '~' && n < 4000) {
@@ -2561,7 +2892,7 @@ static void type_in_field(int k) {
         if (!m) return;
         f->value = m;
         m[n] = (char)k; m[n + 1] = 0;
-        T->edited = 1;
+        mark_edited();
         if (T->js) { js_dispatch(T->js, f, "input"); after_scripts(); }
     }
 }
@@ -2608,6 +2939,7 @@ static void key(int k) {
     case KEY_RIGHT:     forward(); return;
     case KEY_ESCAPE:    if (menu_open) menu_open = 0; else chosen = 0; break;
     default:
+        if (k > ' ' && k <= '~' && as_tab) { send_msg(0, T_ADDRKEY, k, 0, 0, 0, 0); return; }
         if (k > ' ' && k <= '~') { focus = F_ADDRESS; text_box_set(&address, ""); text_box_key(&address, k); }
         break;
     }
@@ -2637,10 +2969,17 @@ static int js_fetch(const char *url, const char *method, const char *body, char 
     (*text)[*len] = 0;
     return 0;
 }
-static void js_alert(const char *m) { tell("This page says", m); draw_all(); }
-static int js_confirm(const char *m) { int r = ask_choice("This page asks", m, "OK|Cancel") == 0; draw_all(); return r; }
-static int js_prompt(const char *m, char *a, int max) { int r = ask_text("This page asks", m, a, max); draw_all(); return r; }
+static void js_alert(const char *m) { if (as_tab) { rpc(T_ALERT, 0, m, 0, 0, 0); return; } tell("This page says", m); draw_all(); }
+static int js_confirm(const char *m) {
+    if (as_tab) { int a = 0; return rpc(T_CONFIRM, 0, m, 0, 0, &a) >= 0 && a; }
+    int r = ask_choice("This page asks", m, "OK|Cancel") == 0; draw_all(); return r;
+}
+static int js_prompt(const char *m, char *a, int max) {
+    if (as_tab) { int ok = 0; long n = rpc(T_PROMPT, 0, m, a, max, &ok); return n >= 0 && ok; }
+    int r = ask_text("This page asks", m, a, max); draw_all(); return r;
+}
 static void js_console(int level, const char *m) {
+    if (as_tab) { send_text(0, T_CONSOLE, level, 0, 0, m); return; }   /* (Ed10 V8) kept by the Browser */
     snprintf(console_lines[console_at], sizeof console_lines[0], "%s%.680s", level == 2 ? "ERROR: " : level == 1 ? "warning: " : "", m);
     console_at = (console_at + 1) % CONSOLE_N;
     if (console_n < CONSOLE_N) console_n++;
@@ -2648,6 +2987,7 @@ static void js_console(int level, const char *m) {
 /* (Ed10 V5) Asked while a script runs: was Esc pressed? (Anything else
    waits, the newest mouse move or the first other thing.) */
 static int js_stop(void) {
+    if (as_tab) return escape_waiting();
     struct event e;
     while (!stashed || stash.type == EVENT_MOUSE_MOVE) {
         if (!wait_event(&e, 0)) return 0;
@@ -2681,15 +3021,438 @@ static void js_cookie_get(char *out, int max) {
     char h[4096];
     out[0] = 0;
     if (!web_parse_url(T->url, &u)) return;
-    cookies_out(&u, 1, h, sizeof h);
+    h[0] = 0;
+    if (web_cookie_out) web_cookie_out(&u, 1, h, sizeof h);      /* (Ed10 V8: in a tab, asked of the Browser) */
     if (!strncmp(h, "Cookie: ", 8)) { snprintf(out, (size_t)max, "%s", h + 8); char *e = strstr(out, "\r\n"); if (e) *e = 0; }
 }
-static void js_cookie_set(const char *v) { struct web_url u; if (web_parse_url(T->url, &u)) cookies_in(&u, v); }
+static void js_cookie_set(const char *v) { struct web_url u; if (web_parse_url(T->url, &u) && web_cookie_in) web_cookie_in(&u, v); }
+/* (Ed10 V8) A tab's cookies: the Browser keeps them, and gives a tab only its own site's. */
+static void tab_cookie_out(const struct web_url *u, int first_party, char *hdr, int max) {
+    hdr[0] = 0;
+    if (!first_party) return;
+    char url[1400];
+    web_url_text(u, url, sizeof url);
+    if (rpc(T_COOKIE_GET, 0, url, hdr, max, 0) < 0) hdr[0] = 0;
+}
+static void tab_cookie_in(const struct web_url *u, const char *value) {
+    char url[1400];
+    web_url_text(u, url, sizeof url);
+    send_two(0, T_COOKIE_SET, 0, 0, 0, url, value);
+}
 
-int main(int argc, char **argv) {
-    /* (Ed10 V4) "browser --check-memory [address]": a slower mode that stops
-       at once if the Browser uses memory after freeing it. */
-    if (argc > 1 && !strcmp(argv[1], "--check-memory")) { malloc_debug(1); argc--; argv++; }
+/* ---------- (Ed10 V8) The Browser: its tabs, each in a process of its own ----------
+   A tab's process is a copy of the Browser (`browser --tab`) in a strict
+   sandbox, kept to one site: same-site pages it loads itself; anything
+   else (another site, a file, the Browser's own pages) starts a new one.
+   It draws the page and the bottom line in the part of the window lent to
+   it; the Browser draws the bar, the tabs and the menu, keeps your files
+   (settings, history, saved sites, cookies, downloads), and gives a tab
+   only its own site's cookies. */
+#define LIVE_MAX 8                          /* processes at once (Crimson OS's limit on a program's children) */
+static char tab_args[40] = "--tab";
+static long paste_at = -100000;             /* when Ctrl+V was last passed to a tab (it may read the clipboard just after) */
+
+static void lend_to(struct tab *t) {
+    if (!t->chan) return;
+    tab_lend(t->chan, 0, 0, TOP_Y, pic.width, pic.height - TOP_Y);
+    send_msg(t->chan, M_SIZE, pic.width, pic.height - TOP_Y, 0, 0, 0);
+    send_msg(t->chan, M_SHOW, 1, 0, 0, 0, 0);
+}
+static void hide(struct tab *t) {
+    if (!t->chan) return;
+    tab_lend(t->chan, 0, 0, 0, 0, 0);
+    send_msg(t->chan, M_SHOW, 0, 0, 0, 0, 0);
+}
+static void send_settings(struct tab *t) {
+    if (!t->chan) return;
+    char b[sizeof set + sizeof(int)];
+    memcpy(b, &set, sizeof set);
+    memset(b + ((char *)set.home - (char *)&set), 0, sizeof set.home);   /* (a tab doesn't need your home page) */
+    memcpy(b + sizeof set, &layoutlog, sizeof(int));
+    send_msg(t->chan, M_SET, 0, 0, 0, b, (long)sizeof b);
+}
+static void stop_process(struct tab *t) {
+    if (t->chan) tab_stop(t->chan);        /* (its ending is then nobody's: no tab has that number) */
+    t->chan = 0; t->loading = 0; t->sleeping = 0;
+}
+/* A new process for t, kept to `site`. 1 = started. */
+static int start_process(struct tab *t, const char *site) {
+    stop_process(t);
+    for (int tries = 0; ; tries++) {
+        int live = 0;
+        struct tab *oldest = 0;
+        for (int i = 0; i < ntabs; i++) {
+            struct tab *o = tabs[i];
+            if (!o->chan) continue;
+            live++;
+            if (o != t && o != T && (!oldest || o->seen < oldest->seen)) oldest = o;
+        }
+        if (live >= LIVE_MAX && oldest) { stop_process(oldest); oldest->awake = 0; oldest->keep = 0; }   /* (it sleeps) */
+        int h = tab_start(tab_args);
+        if (h > 0) { t->chan = h; break; }
+        if (tries == 40) {                                       /* (2 s: the ones just stopped weren't gone yet) */
+            snprintf(t->status, sizeof t->status, "Couldn't start a process for this tab (%d).", h);
+            t->bad = 1;
+            return 0;
+        }
+        sleep_ms(50);
+    }
+    snprintf(t->site, sizeof t->site, "%s", site);
+    t->crashed = 0; t->sleeping = 0; t->awake = 1; t->edited = 0; t->loading = 0; t->mem_kb = t->js_kb = t->taken_kb = 0;
+    t->ping_at = 0; t->stopped_by_you = 0;
+    send_settings(t);
+    if (t == T) lend_to(t);
+    else { send_msg(t->chan, M_SIZE, pic.width, pic.height - TOP_Y, 0, 0, 0); send_msg(t->chan, M_SHOW, 0, 0, 0, 0, 0); }
+    return 1;
+}
+
+/* The Browser's own page (made by about() and the rest), to the tab: in a
+   process for the Browser's pages, which may ask for the Browser's actions. */
+static void flush_internal(void) {
+    if (!internal_due) return;
+    internal_due = 0;
+    const char *site = internal_site;
+    internal_site = "about";
+    if (!T->chan || strcmp(T->site, site)) start_process(T, site);
+    if (!T->chan) { draw_all(); return; }
+    long l1 = (long)strlen(T->url) + 1, l2 = (long)strlen(T->status) + 1, l3 = (ab ? ab_len : 0) + 1;
+    char *d = malloc((size_t)(l1 + l2 + l3));
+    if (!d) return;
+    memcpy(d, T->url, (size_t)l1); memcpy(d + l1, T->status, (size_t)l2);
+    if (ab) memcpy(d + l1 + l2, ab, (size_t)l3); else d[l1 + l2] = 0;
+    send_msg(T->chan, M_HTML, 0, 0, 0, d, l1 + l2 + l3);
+    free(d);
+    T->loading = 0;
+}
+
+/* Opens `where` in the tab on screen. */
+static void navigate(const char *where, const char *post, int remember, long scroll_to) {
+    char want[1100];
+    snprintf(want, sizeof want, "%s", where);
+    unwrap(want);
+    if (menu_open) { menu_open = 0; lend_to(T); }
+    if (focus != F_FIND) focus = F_PAGE;
+    T->status[0] = 0;
+    T->bad = 0;
+    T->seen = uptime_ms();
+    if (!want[0] || starts_ci(want, "about:")) {
+        about(want[0] ? want : "about:start");
+        if (remember) hist_push(T, T->url, remember == 2);
+        flush_internal();
+    } else if (starts_ci(want, "file:")) {                    /* read here (a tab has no files), shown by a tab */
+        const char *path = want + 5;
+        long size = file_size(path);
+        snprintf(T->url, sizeof T->url, "%s", want);
+        if (size < 0) {
+            char m[300];
+            snprintf(m, sizeof m, "%s: %s", path, error_text(size));
+            show_problem("Can't open that file", m);
+            snprintf(T->status, sizeof T->status, "That file couldn't be read.");
+            T->bad = 1;
+            flush_internal();
+        } else {
+            if (size > WEB_PAGE_MAX - 1) size = WEB_PAGE_MAX - 1;
+            char *d = malloc((size_t)size + 1);
+            long got = d ? file_read(path, 0, d, size) : -1;
+            int kind = ends_with(path, ".html") || ends_with(path, ".htm") ? 0 :
+                       ends_with(path, ".png") || ends_with(path, ".jpg") || ends_with(path, ".jpeg") || ends_with(path, ".gif") || ends_with(path, ".webp") ? 2 : 1;
+            if (got < 0) { show_problem("Can't open that file", "It couldn't be read."); flush_internal(); }
+            else if (start_process(T, "file")) {
+                long ul = (long)strlen(want) + 1;
+                char *b = malloc((size_t)(ul + got));
+                if (b) { memcpy(b, want, (size_t)ul); memcpy(b + ul, d, (size_t)got); send_msg(T->chan, M_FILE, kind, 0, 0, b, ul + got); free(b); }
+            }
+            free(d);
+        }
+        if (remember) hist_push(T, T->url, remember == 2);
+    } else {
+        struct web_url u;
+        if (!web_parse_url(want, &u)) {
+            show_problem("Can't open this page", "That doesn't look like a web address.");
+            flush_internal();
+        } else {
+            char site[160];
+            web_site_of(u.host, site, sizeof site);
+            if (T->chan && !strcmp(T->site, site)) lend_to(T);
+            else start_process(T, site);
+            if (T->chan) {
+                snprintf(T->url, sizeof T->url, "%s", want);
+                T->loading = 1;
+                send_two(T->chan, M_OPEN, remember, (int)scroll_to, post != 0, want, post ? post : "");
+            }
+        }
+    }
+    if (focus != F_ADDRESS) text_box_set(&address, T->url);
+    draw_all();
+}
+
+/* The page's part of the window while no process shows it (crashed, asleep, starting). */
+static void placeholder(void) {
+    int y = TOP_Y, h = pic.height - TOP_Y - STATUS_H;
+    block(0, y, pic.width, h, set.dark ? 0 : 0xFFFFFF);
+    if (T->crashed && T->stopped_by_you) {
+        text_at(16, y + 16, "This tab was stopped.", 0xC0392B, 80);
+        text_at(16, y + 40, "Its page had stopped answering, and you chose to stop it. Your other tabs, and the Browser, are fine.", 0x555555, 120);
+        text_at(16, y + 60, "Press R (or Ctrl+R) to load it again.", 0x555555, 80);
+    } else if (T->crashed) {
+        text_at(16, y + 16, "This tab stopped working.", 0xC0392B, 80);
+        text_at(16, y + 40, "Its page made the Browser's page engine fail. Your other tabs, and the Browser, are fine.", 0x555555, 120);
+        text_at(16, y + 60, "Press R (or Ctrl+R) to load it again.", 0x555555, 80);
+    } else text_at(16, y + 16, "Loading...", 0x888888, 20);
+    int sy = pic.height - STATUS_H;
+    block(0, sy, pic.width, STATUS_H, 0x111111);
+    block(0, sy, pic.width, 1, 0x333333);
+    text_at(8, sy + 4, T->status, T->bad ? UI_RED : UI_FG, (pic.width - 16) / 8);
+}
+static void parent_status(void) {
+    if (T->chan) { send_text(T->chan, M_STATUS, T->bad, 0, 0, T->status); return; }
+    placeholder();
+    window_show_part(&pic, 0, TOP_Y, pic.width, pic.height - TOP_Y);
+}
+static void parent_draw_all(void) {
+    draw_bar();
+    draw_tabs();
+    window_show_part(&pic, 0, 0, pic.width, TOP_Y);
+    if (!T->chan) { placeholder(); window_show_part(&pic, 0, TOP_Y, pic.width, pic.height - TOP_Y); }
+    if (menu_open) { draw_menu(); window_show_part(&pic, menu_left(), BAR_H, MENU_W, menu_h()); }
+}
+
+static struct tab *tab_of(int chan) { for (int i = 0; i < ntabs; i++) if (tabs[i]->chan == chan) return tabs[i]; return 0; }
+static int web_site(const char *site) { return site[0] && strcmp(site, "about") && strcmp(site, "file") && strcmp(site, "report"); }
+/* May tab t have url's cookies? Only its own site's. */
+static int cookie_ok(struct tab *t, const char *url, struct web_url *u) {
+    return web_site(t->site) && web_parse_url(url, u) && web_in_site(u->host, t->site);
+}
+static void reply(struct tab *t, int id, int a, const char *text) { send_text(t->chan, M_REPLY, a, 0, id, text ? text : ""); }
+
+/* While a dialog is open: tabs' messages and endings, kept for afterwards. */
+struct later { int chan, ended, how; struct msg *m; struct later *next; };
+static struct later *later_first, *later_last;
+static void keep_later(int chan, int ended, int how, struct msg *m) {
+    struct later *l = malloc(sizeof *l);
+    if (!l) { free(m); return; }
+    l->chan = chan; l->ended = ended; l->how = how; l->m = m; l->next = 0;
+    if (later_last) later_last->next = l; else later_first = l;
+    later_last = l;
+}
+static void during_dialog(struct event *e) {
+    if (EVENT_KIND(e) == EVENT_TAB_ENDED) { keep_later(e->x, 1, e->key, 0); return; }
+    if (EVENT_KIND(e) != EVENT_MESSAGE) return;
+    int gone;
+    struct msg *m;
+    while ((m = get_msg(e->x, &gone))) keep_later(e->x, 0, 0, m);
+}
+static void tab_said(struct tab *t, struct msg *m);
+static void after_dialog(void) {
+    while (later_first) {
+        struct later *l = later_first;
+        later_first = l->next;
+        if (!later_first) later_last = 0;
+        if (l->ended) tab_ended(l->chan, l->how);
+        else { struct tab *t = tab_of(l->chan); if (t) tab_said(t, l->m); free(l->m); }
+        free(l);
+    }
+}
+
+/* A page's dialog (alert, confirm, prompt), over the Browser's window. */
+static int page_dialog(int type, const char *m, char *answer, int max) {
+    tab_lend(T->chan, 0, 0, 0, 0, 0);                           /* (the tab mustn't draw over it) */
+    int r = 0;
+    if (type == T_ALERT) tell("This page says", m);
+    else if (type == T_CONFIRM) r = ask_choice("This page asks", m, "OK|Cancel") == 0;
+    else r = ask_text("This page asks", m, answer, max);
+    window_show(&pic);
+    lend_to(T);
+    send_msg(T->chan, M_REDRAW, 0, 0, 0, 0, 0);
+    draw_all();
+    return r;
+}
+
+/* The Browser's pages that only show something (no action): the page report may link to them. */
+static int view_only(const char *url) {
+    static const char *const pages[] = { "about:console", "about:page", "about:memory", "about:start", "about:history", "about:saved", "about:tabs", "about:downloads", "about:settings", "about:cookies", "about:programs" };
+    for (unsigned i = 0; i < sizeof pages / sizeof *pages; i++) if (!strcmp(url, pages[i])) return 1;
+    return 0;
+}
+static void tab_said(struct tab *t, struct msg *m) {
+    const char *d = MSG_DATA(m);
+    int on = t == T;
+    switch (m->type) {
+    case T_NAV:
+        snprintf(t->url, sizeof t->url, "%s", d);
+        snprintf(t->title, sizeof t->title, "%s", second(m));
+        t->loading = 0;
+        if (m->a) hist_push(t, t->url, m->a == 2);
+        if (m->b && on) remember_visit();
+        cookies_save();
+        if (on) { if (focus != F_ADDRESS) text_box_set(&address, t->url); set_title(); }
+        draw_all();
+        break;
+    case T_GO: {
+        if (!on) break;
+        const char *post = m->c ? second(m) : 0;
+        if (!is_web(d) && strcmp(t->site, "about") && !(!strcmp(t->site, "report") && view_only(d))) {   /* (only the Browser's own pages may open its pages, or files) */
+            say("A web page can't open the Browser's own pages, or files on this computer.", 1);
+            break;
+        }
+        if (m->b) { new_tab(d, 0); break; }
+        navigate(d, post, m->a, 0);
+        break;
+    }
+    case T_BACK:    if (on) back(); break;
+    case T_FORWARD: if (on) forward(); break;
+    case T_ADDRKEY:
+        if (!on) break;
+        focus = F_ADDRESS; text_box_set(&address, ""); text_box_key(&address, m->a);
+        draw_all();
+        break;
+    case T_OFFER: {
+        struct web_url u;
+        if (!on || !cookie_ok(t, d, &u)) break;                   /* (only a file from its own site) */
+        snprintf(T->url, sizeof T->url, "%s", d);
+        snprintf(pg.type, sizeof pg.type, "%s", second(m));
+        pg.body_len = (long)m->b * 1024;
+        offer_download(m->a);
+        pg_seq++;                                                 /* (not fetched here: downloading fetches it again) */
+        snprintf(T->status, sizeof T->status, "Not a page: it can be downloaded.");
+        if (focus != F_ADDRESS) text_box_set(&address, T->url);
+        flush_internal();
+        draw_all();
+        break;
+    }
+    case T_COOKIE_GET: {
+        char hdr[4096] = "";
+        struct web_url u;
+        if (cookie_ok(t, d, &u)) cookies_out(&u, 1, hdr, sizeof hdr);
+        reply(t, m->c, 0, hdr);
+        break;
+    }
+    case T_COOKIE_SET: {
+        struct web_url u;
+        if (cookie_ok(t, d, &u)) cookies_in(&u, second(m));
+        break;
+    }
+    case T_CLIP_GET: {
+        char clip[1024] = "";
+        if (on && uptime_ms() - paste_at < 3000) { long c = clipboard_get(clip, sizeof clip - 1); if (c < 0) c = 0; if (c > (long)sizeof clip - 1) c = sizeof clip - 1; clip[c] = 0; }
+        reply(t, m->c, 0, clip);
+        break;
+    }
+    case T_ALERT: case T_CONFIRM: case T_PROMPT: {
+        char answer[512] = "";
+        int r = on ? page_dialog(m->type, d, answer, sizeof answer) : 0;
+        reply(t, m->c, r, answer);
+        after_dialog();                                           /* (what came meanwhile) */
+        break;
+    }
+    case T_LOADING: t->loading = m->a; if (on) { draw_bar(); draw_tabs(); window_show_part(&pic, 0, 0, pic.width, TOP_Y); } break;
+    case T_TITLE:
+        snprintf(t->title, sizeof t->title, "%s", d);
+        if (on) set_title();
+        draw_tabs(); window_show_part(&pic, 0, TABS_Y, pic.width, TABS_H + 2);
+        break;
+    case T_MEMORY:  t->mem_kb = m->a; t->js_kb = m->b; t->taken_kb = m->c; break;
+    case T_CONSOLE: js_console(m->a, d); break;
+    case T_REPORT:  free(rep_html); rep_html = strdup_(d); break;
+    case T_SCROLLSTAT: scroll_draws = m->a; scroll_page_ms = m->b; scroll_worst = m->c; break;
+    case T_EDITED:  t->edited = 1; break;
+    case T_SCROLL:  t->keep = m->a; break;
+    case T_PONG:    t->ping_at = 0; break;
+    }
+}
+
+/* All that tab `chan` has said. */
+static void hear(int chan) {
+    for (int n = 0; n < 200; n++) {                              /* (then the rest of the Browser gets a turn) */
+        int gone;
+        struct msg *m = get_msg(chan, &gone);
+        if (!m) return;
+        struct tab *t = tab_of(chan);
+        if (t) tab_said(t, m);
+        free(m);
+    }
+}
+
+static void tab_ended(int chan, int how) {
+    struct tab *t = tab_of(chan);
+    if (!t) return;                                               /* (one we replaced or closed) */
+    t->chan = 0;
+    t->loading = 0;
+    if (t->sleeping) { t->sleeping = 0; t->awake = 0; draw_all(); return; }
+    t->awake = 0;
+    t->crashed = 1;
+    t->ping_at = 0;
+    snprintf(t->status, sizeof t->status, how == TAB_CRASHED ? "This tab's page made the Browser's page engine fail (see `crashes`)." :
+             t->stopped_by_you ? "Stopped: it wasn't answering." : "This tab's process was stopped.");
+    t->bad = 1;
+    draw_all();
+}
+
+/* (Ed10 V8) The tab on screen hasn't answered for a while: offer to stop it. */
+#define ANSWER_MS 8000
+static void hang_check(void) {
+    if (!T->chan || !T->ping_at || uptime_ms() - T->ping_at < ANSWER_MS) return;
+    tab_lend(T->chan, 0, 0, 0, 0, 0);
+    char m[400];
+    snprintf(m, sizeof m, "\"%.120s\" hasn't answered for %ld seconds. It may be busy, or stuck. "
+             "Stopping it ends only this tab.", T->title[0] ? T->title : T->url, (uptime_ms() - T->ping_at) / 1000);
+    int c = ask_choice("This page isn't answering", m, "Wait|Stop it");
+    window_show(&pic);
+    if (c == 1 && T->chan) { T->stopped_by_you = 1; tab_stop(T->chan); }   /* (EVENT_TAB_ENDED says the rest) */
+    else if (T->chan) { T->ping_at = uptime_ms(); lend_to(T); send_msg(T->chan, M_REDRAW, 0, 0, 0, 0, 0); }
+    draw_all();
+    after_dialog();
+}
+
+/* What you did, in the Browser's window. */
+static void forward_event(struct event *e) {
+    if (!T->chan) return;
+    if (e->type != EVENT_MOUSE_MOVE && e->type != EVENT_MOUSE_UP && !T->ping_at) {   /* (is it still answering?) */
+        T->ping_at = uptime_ms();
+        send_msg(T->chan, M_PING, 0, 0, 0, 0, 0);
+    }
+    struct event f = *e;
+    f.y -= TOP_Y;
+    send_msg(T->chan, M_EVENT, 0, 0, 0, &f, (long)sizeof f);
+}
+static void parent_key(struct event *e) {
+    int k = e->key;
+    switch (k) {
+    case KEY_CTRL('l'): leave_address(); focus = F_ADDRESS; text_box_select_all(&address); draw_all(); return;
+    case KEY_CTRL('r'): leave_address(); open_page(T->url[0] ? T->url : "about:start", 0, 0); return;
+    case KEY_CTRL('t'): new_tab("about:start", 1); focus = F_ADDRESS; text_box_select_all(&address); draw_all(); return;
+    case KEY_CTRL('w'): close_tab(cur); return;
+    case KEY_CTRL('d'): leave_address(); toggle_saved(); return;
+    case KEY_CTRL('f'): leave_address(); if (T->chan) send_msg(T->chan, M_FIND, 0, 0, 0, 0, 0); return;
+    case KEY_CTRL('s'): leave_address(); save_page(); return;
+    }
+    if (focus == F_ADDRESS) {
+        int r = text_box_key(&address, k);
+        if (r == 1) { char t[1100]; snprintf(t, sizeof t, "%s", address.text); go_typed(t); }
+        else if (r == -1) leave_address();
+        draw_all();
+        return;
+    }
+    if (menu_open && k == KEY_ESCAPE) { menu_open = 0; lend_to(T); send_msg(T->chan, M_REDRAW, 0, 0, 0, 0, 0); draw_all(); return; }
+    if (k == KEY_CTRL('v')) paste_at = uptime_ms();
+    forward_event(e);
+}
+static void parent_press(struct event *e) {
+    int was_open = menu_open;
+    if (menu_open || e->y < TOP_Y) {
+        press(e->x, e->y, (e->key & EVENT_CTRL) != 0);
+        if (was_open && !menu_open && T->chan) { lend_to(T); send_msg(T->chan, M_REDRAW, 0, 0, 0, 0, 0); }
+        if (!was_open && menu_open) hide(T);                     /* (the menu is drawn over the page) */
+        draw_all();
+        return;
+    }
+    leave_address();
+    draw_all();
+    forward_event(e);
+}
+
+static int parent_main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--check-memory")) { malloc_debug(1); argc--; argv++; snprintf(tab_args, sizeof tab_args, "--tab --check-memory"); }
     if (window_open_resizable(980, 680, "Browser", &pic) != 0) {
         print("The Browser needs the desktop. (In a terminal, `fetch <address>` shows pages as text.)\n");
         return 1;
@@ -2697,47 +3460,29 @@ int main(int argc, char **argv) {
     font = font_8x16();
     ui_picture = &pic;
     ui_redraw = draw_all;
+    ui_other_event = during_dialog;                 /* (Ed10 V8) */
     load_settings();
     cookies_load();
     cookies_enabled = set.cookies;
     web_cookie_out = cookies_out;
     web_cookie_in = cookies_in;
     web_hide_ads = set.ads;
-    js_hooks.fetch = js_fetch; js_hooks.alert = js_alert; js_hooks.confirm = js_confirm; js_hooks.prompt = js_prompt;
-    js_hooks.console = js_console; js_hooks.stop = js_stop; js_hooks.rect = js_rect; js_hooks.scroll = js_scroll; js_hooks.scroll_y = js_scroll_y;
-    js_hooks.viewport = js_viewport; js_hooks.cookie_get = js_cookie_get; js_hooks.cookie_set = js_cookie_set;
     struct tab *first = make_tab("about:start");
     if (!first || add_tab(first, 0) < 0) return 1;
     cur = 0;
+    block(0, 0, pic.width, pic.height, UI_BG);
     if (argc > 1) go_typed(argv[1]);
     else open_page(set.home, 0, 1);
-
     for (;;) {
         struct event e;
-        int got;
-        /* (Ed10 V5) The page's scripts, one at a time, when you aren't doing something. */
-        if (T->awake && js_scripts_pending(T->js) && !stashed) {
-            if (wait_event(&stash, 0)) stashed = 1;
-            else { run_one_script(); continue; }
-        }
-        long wait = decoding() ? 10 : T->images && set.pictures ? 0 : 1000, due = T->awake ? js_next_timer(T->js) : -1;
-        if (due >= 0 && due < wait) wait = due;
-        if ((T->restyle_due || T->relayout_due) && wait > 100) wait = 100;
-        if (stashed) { e = stash; stashed = 0; got = 1; }
-        else got = wait_event(&e, wait);
-        if (T->awake && T->js && js_next_timer(T->js) == 0) {     /* the page's timers */
-            js_run_timers(T->js);
-            if (after_scripts_when(0)) continue;
-        }
-        if (!got && catch_up()) { draw_all(); continue; }
-        if (!got) {
-            if ((T->images && set.pictures) || decoding()) { if (load_one_picture()) { draw_page(); window_show_part(&pic, 0, TOP_Y, pic.width, view_h()); } }
-            else sleep_check();
-            continue;
-        }
-        switch (e.type) {
-        case EVENT_MOUSE_DOWN: press(e.x, e.y, (e.key & EVENT_CTRL) != 0); break;
-        case EVENT_MOUSE_MOVE: {
+        flush_internal();
+        hang_check();                                /* (Ed10 V8) */
+        if (!wait_event(&e, 1000)) { sleep_check(); continue; }
+        switch (EVENT_KIND(&e)) {
+        case EVENT_MESSAGE:   hear(e.x); continue;
+        case EVENT_TAB_ENDED: tab_ended(e.x, e.key); continue;
+        case EVENT_MOUSE_DOWN: parent_press(&e); break;
+        case EVENT_MOUSE_MOVE:
             if (addr_drag && (e.key & 1)) {
                 if (addr_drag == 2) { text_box_click(&address, addr_press_x - addr_x()); addr_drag = 1; }
                 text_box_drag(&address, e.x - addr_x());
@@ -2745,22 +3490,166 @@ int main(int argc, char **argv) {
                 window_show_part(&pic, 0, 0, pic.width, BAR_H);
                 continue;
             }
-            struct dom_node *h = !menu_open ? thing_at(e.x, e.y) : 0;
+            if (!menu_open) forward_event(&e);
+            continue;
+        case EVENT_MOUSE_UP:   addr_drag = 0; if (!menu_open) forward_event(&e); continue;
+        case EVENT_WHEEL:      if (!menu_open) forward_event(&e); continue;
+        case EVENT_KEY:        parent_key(&e); break;
+        case EVENT_RESIZE:     window_resize(&pic, e.x, e.y); block(0, 0, pic.width, pic.height, UI_BG); lend_to(T); draw_all(); break;
+        case EVENT_CLOSE:      cookies_save(); return 0;
+        default: continue;
+        }
+        sleep_check();
+    }
+}
+
+/* ---------- (Ed10 V8) A tab: one page, in a sandbox, kept to one site ---------- */
+static void tab_file(int kind, const char *url, const char *data, long len) {
+    snprintf(T->url, sizeof T->url, "%s", url);
+    if (kind == 0) build_page(data, len, 0);
+    else if (kind == 2) { pg.body = (char *)data; pg.body_len = len; show_picture(); pg.body = 0; pg.body_len = 0; }
+    else show_text(data, len);
+    snprintf(T->url, sizeof T->url, "%s", url);
+    snprintf(T->status, sizeof T->status, "A file on this computer.");
+    T->bad = 0;
+}
+static void tab_resize(int w, int h) {
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
+    if (w != pic.width || h != pic.height) {
+        unsigned *px = malloc((long)w * h * 4);
+        if (!px) return;
+        free(pic.pixels);
+        pic.pixels = px; pic.width = w; pic.height = h;
+        if (T->awake) restyle(T);
+    }
+}
+/* What the Browser says (not what you did: that's an M_EVENT). */
+static void tab_control(struct msg *m) {
+    const char *d = MSG_DATA(m);
+    switch (m->type) {
+    case M_SET:
+        if (m->len >= (long)(sizeof set + sizeof(int))) {
+            int was_big = set.big, was_dark = set.dark;
+            char home[sizeof set.home];
+            memcpy(home, set.home, sizeof home);
+            memcpy(&set, d, sizeof set);
+            memcpy(set.home, home, sizeof home);
+            memcpy(&layoutlog, d + sizeof set, sizeof(int));
+            web_hide_ads = set.ads;
+            if ((was_big != set.big || was_dark != set.dark) && T->awake) { restyle(T); draw_all(); }
+        }
+        break;
+    case M_SIZE: tab_resize(m->a, m->b); draw_all(); break;
+    case M_SHOW: shown = m->a; if (shown) draw_all(); break;
+    case M_OPEN: {
+        if (!my_site[0]) { struct web_url u; if (web_parse_url(d, &u)) web_site_of(u.host, my_site, sizeof my_site); }
+        char url[1100];
+        snprintf(url, sizeof url, "%s", d);
+        char *post = m->c ? strdup_(second(m)) : 0;
+        open_page(url, post, m->a);
+        free(post);
+        if (m->b > 0 && T->awake) { T->scroll = m->b; keep_in_range(); draw_all(); }
+        break;
+    }
+    case M_HTML: {
+        const char *status = second(m);
+        const char *html = status + strlen(status) + 1;
+        if (html > d + m->len) html = "";
+        snprintf(T->url, sizeof T->url, "%s", d);
+        build_page(html, (long)strlen(html), 1);
+        snprintf(T->url, sizeof T->url, "%s", d);
+        snprintf(T->status, sizeof T->status, "%s", status);
+        T->bad = 0;
+        draw_all();
+        send_memory();
+        break;
+    }
+    case M_FILE: {
+        long ul = (long)strlen(d) + 1;
+        tab_file(m->a, d, d + ul, m->len - ul);
+        draw_all();
+        send_memory();
+        break;
+    }
+    case M_STATUS: snprintf(T->status, sizeof T->status, "%s", d); T->bad = m->a; show_status(); break;
+    case M_FIND: focus = F_FIND; find_text[0] = 0; find_at = -1; nfinds = 0; draw_all(); break;
+    case M_LOCAL: if (!strcmp(d, "about:source")) { about("about:source"); draw_all(); } break;
+    case M_SLEEP: send_msg(0, T_SCROLL, (int)T->scroll, 0, 0, 0, 0); exit(0);
+    case M_REDRAW: draw_all(); break;
+    case M_CRASH: { volatile int *nowhere = 0; *nowhere = 1; break; }   /* (to test that only this tab goes) */
+    case M_HANG: for (;;) __asm__ volatile ("");                        /* (to test the Browser offering to stop it) */
+    }
+}
+/* The next thing you did (1), after doing what the Browser said meanwhile; 0 = nothing within `wait` ms. */
+static int tab_event(struct event *e, long wait) {
+    long until = uptime_ms() + wait;
+    for (;;) {
+        tab_pump();
+        struct msg *m = q_take();
+        if (m) {
+            if (m->type == M_EVENT && m->len >= (long)sizeof *e) { memcpy(e, MSG_DATA(m), sizeof *e); free(m); return 1; }
+            if (m->type != M_REPLY) tab_control(m);               /* (a late reply: dropped) */
+            free(m);
+            return 0;
+        }
+        long left = until - uptime_ms();
+        if (left <= 0) return 0;
+        struct event k;
+        wait_event(&k, left);                                       /* (a message wakes it) */
+    }
+}
+static int is_wheel(struct msg *m) { return m->type == M_EVENT && m->len >= (long)sizeof(struct event) && ((struct event *)MSG_DATA(m))->type == EVENT_WHEEL; }
+
+static int tab_main(int argc, char **argv) {
+    as_tab = 1;
+    page_y = 0;
+    shown = 0;
+    if (argc > 2 && !strcmp(argv[2], "--check-memory")) malloc_debug(1);
+    font = font_8x16();
+    web_cookie_out = tab_cookie_out;
+    web_cookie_in = tab_cookie_in;
+    web_may_follow = tab_follow_ok;
+    js_hooks.fetch = js_fetch; js_hooks.alert = js_alert; js_hooks.confirm = js_confirm; js_hooks.prompt = js_prompt;
+    js_hooks.console = js_console; js_hooks.stop = js_stop; js_hooks.rect = js_rect; js_hooks.scroll = js_scroll; js_hooks.scroll_y = js_scroll_y;
+    js_hooks.viewport = js_viewport; js_hooks.cookie_get = js_cookie_get; js_hooks.cookie_set = js_cookie_set;
+    struct tab *one = make_tab("");
+    if (!one || add_tab(one, 0) < 0) return 1;
+    cur = 0;
+    for (;;) {
+        struct event e;
+        if (shown && T->awake && js_scripts_pending(T->js) && !input_waiting()) { run_one_script(); continue; }
+        long wait = !shown || !pic.pixels ? 1000 : decoding() ? 10 : T->images && set.pictures ? 0 : 1000;
+        long due = shown && T->awake ? js_next_timer(T->js) : -1;
+        if (due >= 0 && due < wait) wait = due;
+        if ((T->restyle_due || T->relayout_due) && wait > 100) wait = 100;
+        int got = tab_event(&e, wait);
+        if (!shown || !pic.pixels) continue;
+        if (T->awake && T->js && js_next_timer(T->js) == 0) {     /* the page's timers */
+            js_run_timers(T->js);
+            if (after_scripts_when(0)) continue;
+        }
+        if (!got && catch_up()) { draw_all(); continue; }
+        if (!got) {
+            if ((T->images && set.pictures) || decoding()) { if (load_one_picture()) { draw_page(); show_part(0, page_y, pic.width, view_h()); } }
+            continue;
+        }
+        switch (e.type) {
+        case EVENT_MOUSE_DOWN: press(e.x, e.y, (e.key & EVENT_CTRL) != 0); break;
+        case EVENT_MOUSE_MOVE: {
+            struct dom_node *h = thing_at(e.x, e.y);
             if (h == hover) continue;
             hover = h;
             draw_page();
             draw_status();
-            window_show_part(&pic, 0, TOP_Y, pic.width, pic.height - TOP_Y);
+            show_part(0, 0, 0, 0);
             continue;
         }
-        case EVENT_MOUSE_UP:   addr_drag = 0; continue;
-        case EVENT_WHEEL: {    /* (Ed10 V7) steps waiting in the queue become one; the drawn page is moved */
+        case EVENT_MOUSE_UP: continue;
+        case EVENT_WHEEL: {    /* (Ed10 V7) steps waiting become one; the drawn page is moved */
             long was = T->scroll, steps = (long)e.key;
-            struct event more;
-            while (!stashed && wait_event(&more, 0)) {
-                if (more.type == EVENT_WHEEL) steps += (long)more.key;
-                else { stash = more; stashed = 1; }
-            }
+            struct msg *more;
+            tab_pump();
+            while (q_first && is_wheel(q_first->m) && (more = q_take())) { steps += ((struct event *)MSG_DATA(more))->key; free(more); }
             T->scroll += steps * 54 * zoom();
             keep_in_range();
             T->images = set.pictures;
@@ -2768,14 +3657,17 @@ int main(int argc, char **argv) {
             draw_scrolled(was);
             long took = uptime_ms() - t0;
             scroll_draws++; scroll_page_ms += took; if (took > scroll_worst) scroll_worst = took;
+            send_msg(0, T_SCROLLSTAT, (int)scroll_draws, (int)scroll_page_ms, (int)scroll_worst, 0, 0);
             continue;
         }
-        case EVENT_KEY:        key(e.key); T->images = set.pictures && T->awake; break;
-        case EVENT_RESIZE:     window_resize(&pic, e.x, e.y); if (T->awake) restyle(T); break;
-        case EVENT_CLOSE:      cookies_save(); return 0;
+        case EVENT_KEY: key(e.key); T->images = set.pictures && T->awake; break;
         default: continue;
         }
-        sleep_check();
         draw_all();
     }
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--tab")) return tab_main(argc, argv);
+    return parent_main(argc, argv);
 }

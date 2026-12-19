@@ -709,6 +709,33 @@ int wm_window_put(int id, const uint32_t *src, int pw, int ph, int x, int y, int
     return 0;
 }
 
+/* (Ed10 V8) A Browser tab's page, into the part of the Browser's window
+   lent to it: part (x, y, w, h) of its picture (pw x ph; all of it if w
+   and h are 0) goes to (ox + x, oy + y). Clipped to the picture and to
+   the window. */
+int wm_window_put_area(int id, const uint32_t *src, int pw, int ph, int x, int y, int w, int h, int ox, int oy) {
+    if (w == 0 && h == 0) { x = 0; y = 0; w = pw; h = ph; }
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > pw) w = pw - x;
+    if (y + h > ph) h = ph - y;
+    mutex_lock(&canvas_lock);
+    int cw, ch;
+    uint32_t *canvas = wm_window_pixels(id, &cw, &ch);
+    if (!canvas) { mutex_unlock(&canvas_lock); return -1; }
+    int dx = ox + x, dy = oy + y;
+    if (dx < 0) { x -= dx; w += dx; dx = 0; }
+    if (dy < 0) { y -= dy; h += dy; dy = 0; }
+    if (dx + w > cw) w = cw - dx;
+    if (dy + h > ch) h = ch - dy;
+    if (w > 0 && h > 0)
+        for (int row = 0; row < h; row++)
+            memcpy(canvas + (size_t)(dy + row) * cw + dx, src + (size_t)(y + row) * pw + x, (size_t)w * 4);
+    mutex_unlock(&canvas_lock);
+    if (w > 0 && h > 0) wm_window_changed(id, dx, dy, w, h);
+    return 0;
+}
+
 /* The program read its close event: it decides for itself now (it may
    ask about saving), so the desktop doesn't stop it after 2 seconds. */
 void wm_close_seen(int id) {

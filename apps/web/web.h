@@ -27,6 +27,7 @@ struct web_page {
     long  ms;               /* how long it took */
     long  connect_ms, wait_ms;   /* (Ed10 V7) of ms: connecting (and the TLS handshake), then waiting for the first byte */
     char *unpacked;         /* (Ed10 V7) a gzip/deflate body, unpacked (body points here then) */
+    int   moved;            /* (Ed10 V8) web_may_follow() said no: url is where it moved to */
 };
 #define WEB_PAGE_MAX (4L << 20)
 
@@ -38,6 +39,15 @@ int web_get(const char *address, struct web_page *pg, void (*note)(const char *)
 int web_send(const char *address, const char *post, struct web_page *pg, void (*note)(const char *));
 /* (Ed8 V6) Called often while waiting for a page; return 1 to stop loading. */
 extern int (*web_poll)(void);
+/* (Ed10 V8) Asked before web_send() follows a move to `url`; 0 = don't:
+   it returns -1 with pg->moved set and pg->url the new address (a Browser
+   tab, kept to one site, hands a move to another site to the Browser). */
+extern int (*web_may_follow)(const char *url);
+/* (Ed10 V8) A host's site, as cookies count it: www.cnn.com -> cnn.com
+   (a host with one dot, or an IP address, is its own site). */
+void web_site_of(const char *host, char *out, int max);
+/* 1 if host is site or a part of it (news.cnn.com in cnn.com). */
+int  web_in_site(const char *host, const char *site);
 
 /* (Ed8 V8) A page's pictures and stylesheets: fetched over a few connections
    kept open between them (HTTP/1.1), with what the page_url's site sends as

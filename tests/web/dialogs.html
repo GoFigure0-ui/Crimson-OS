@@ -1,0 +1,7 @@
+<!doctype html>
+<title>Dialogs</title>
+<style>#out{padding:6px;margin:8px 0;color:#fff;background:#b00}#out.ok{background:#080}button{font-size:1.2em;padding:6px 14px}</style>
+<h1>Dialogs (Ed10 V8: a tab's alert, confirm and prompt, shown by the Browser)</h1>
+<p>Click the button and answer OK: the box turns green.</p>
+<p><button id=ask onclick="var r = confirm('Is this the Browser asking for a tab?'); var o = document.getElementById('out'); o.textContent = r ? 'Answered OK' : 'Answered Cancel'; o.className = r ? 'ok' : '';">Ask me</button></p>
+<div id=out>Not asked yet</div>

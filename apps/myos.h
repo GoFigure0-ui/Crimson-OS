@@ -168,6 +168,32 @@ int  key_mods(void);
    (`crashes`): once per run, under its own name. */
 int  crash_note(const char *what);
 
+/* (Ed10 V8) Tabs: a program may start copies of itself, each in a strict
+   sandbox (no files, windows, clipboard, sound, terminal or programs; the
+   internet as its parent may), and talk to them by messages. tab_start()
+   returns the tab's number (1..; at most 8); in the tab, its parent is 0.
+   chan_send() sends a message (1..64 KB): 0, or CHAN_FULL (no room yet:
+   try again later) or CHAN_GONE. chan_recv() takes the next: its length,
+   0 if none, CHAN_SMALL (too big for room: it stays), or CHAN_GONE.
+   wait_event() says EVENT_MESSAGE (x: the channel) when one arrives, and
+   in the parent EVENT_TAB_ENDED (x: the tab, y: its exit code, key: how).
+   tab_lend() lets the tab draw in part of a window (w or h 0: nowhere);
+   the tab draws with tab_show(), from a picture of exactly that size
+   (all of it if w and h are 0): 0 done, 1 the lent part has another
+   size, 2 nothing is lent. tab_stop() ends a tab. */
+enum { EVENT_MESSAGE = 8, EVENT_TAB_ENDED = 9 };
+enum { TAB_EXITED, TAB_CRASHED, TAB_STOPPED };
+#define CHAN_FULL  (-11)
+#define CHAN_SMALL (-7)
+#define CHAN_GONE  (-32)
+#define CHAN_MSG_MAX 65536
+int  tab_start(const char *args);
+long chan_send(int ch, const void *msg, long len);
+long chan_recv(int ch, void *buf, long room);
+int  tab_stop(int tab);
+int  tab_lend(int tab, int window, int x, int y, int w, int h);
+int  tab_show(struct picture *pic, int x, int y, int w, int h);
+
 /* Starting other programs (Edition 7 V4): launch() starts a program from
    the CD, with arguments; open_terminal() opens a terminal window and
    types a command into it (e.g. "edit /notes"). 0 = done. */
@@ -231,6 +257,9 @@ int program_info(int i, struct program_info *out);   /* the i-th installed one: 
 #define UI_RED   0xFF004D
 #define UI_WHITE 0xFFFFFF
 extern void (*ui_redraw)(void);
+/* (Ed10 V8) Events a dialog doesn't use (a tab's messages: EVENT_MESSAGE and up)
+   go here while it's open, so a program can keep them for afterwards. */
+extern void (*ui_other_event)(struct event *e);
 extern struct picture *ui_picture;           /* the picture dialogs draw on (set it) */
 
 enum { UI_NORMAL, UI_ACTIVE, UI_OFF };

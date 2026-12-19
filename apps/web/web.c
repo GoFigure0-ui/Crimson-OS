@@ -456,9 +456,25 @@ static long get_once(const struct web_url *u, const char *post, struct web_page 
 
 int web_get(const char *address, struct web_page *pg, void (*note)(const char *)) { return web_send(address, 0, pg, note); }
 
+int (*web_may_follow)(const char *url);
+void web_site_of(const char *host, char *out, int max) {
+    int ip = 1;
+    for (const char *c = host; *c; c++) if (!((*c >= '0' && *c <= '9') || *c == '.' || *c == ':')) ip = 0;
+    const char *dot = strchr(host, '.');
+    const char *site = !ip && dot && strchr(dot + 1, '.') ? dot + 1 : host;   /* (the same rule as web_resource's) */
+    snprintf(out, (size_t)max, "%s", site);
+    for (char *c = out; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 32;
+}
+int web_in_site(const char *host, const char *site) {
+    size_t a = strlen(host), b = strlen(site);
+    if (!b || a < b) return 0;
+    for (size_t i = 0; i < b; i++) { char x = host[a - b + i], y = site[i]; if (x >= 'A' && x <= 'Z') x += 32; if (x != y) return 0; }
+    return a == b || host[a - b - 1] == '.';
+}
+
 int web_send(const char *address, const char *post, struct web_page *pg, void (*note)(const char *)) {
     pg->error[0] = pg->secure[0] = pg->type[0] = 0;
-    pg->status = 0; pg->refused = 0; pg->stopped = 0; pg->body = 0; pg->body_len = pg->len = 0;
+    pg->status = 0; pg->refused = 0; pg->stopped = 0; pg->body = 0; pg->body_len = pg->len = 0; pg->moved = 0;
     free(pg->unpacked); pg->unpacked = 0;
     stopping = 0;
     if (!pg->data && !(pg->data = malloc(WEB_PAGE_MAX))) { snprintf(pg->error, sizeof pg->error, "Not enough memory."); return -1; }
@@ -487,6 +503,12 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
             if (hop == 5) break;
             if (!web_resolve(pg->url, loc, next, sizeof next) || !web_parse_url(next, &u)) {
                 snprintf(pg->error, sizeof pg->error, "The page moved to %s, which can't be followed.", loc);
+                return -1;
+            }
+            if (web_may_follow && !web_may_follow(next)) {       /* (Ed10 V8) another site: the Browser takes it from here */
+                snprintf(pg->url, sizeof pg->url, "%s", next);
+                pg->moved = 1;
+                snprintf(pg->error, sizeof pg->error, "Moved to another site.");
                 return -1;
             }
             say(note, "Moved to %s", next);

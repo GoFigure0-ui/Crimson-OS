@@ -5,6 +5,7 @@
 #include "myos.h"
 
 void (*ui_redraw)(void);
+void (*ui_other_event)(struct event *e);         /* (Ed10 V8) */
 struct picture *ui_picture;
 
 int ui_inside(int px, int py, int x, int y, int w, int h) { return px >= x && py >= y && px < x + w && py < y + h; }
@@ -215,6 +216,7 @@ static int dialog(const char *title, const char *message, const char *buttons, s
         struct event e;
         for (;;) {
             if (!wait_event(&e, 1000)) continue;
+            if (EVENT_KIND(&e) >= EVENT_MESSAGE) { if (ui_other_event) ui_other_event(&e); continue; }   /* (Ed10 V8) not the dialog's */
             if (e.type == EVENT_RESIZE) { dialog_resize(&e); break; }
             if (e.type == EVENT_CLOSE) { redraw_program(); return -1; }
             if (e.type == EVENT_KEY) {

@@ -1,0 +1,17 @@
+<!doctype html>
+<title>Cookies</title>
+<style>div{padding:6px;margin:4px;color:#fff;background:#b00}div.ok{background:#080}</style>
+<h1>Cookies (Ed10 V8: kept by the Browser, given to a tab only for its own site)</h1>
+<p>Every box should turn green. Load the page twice: the second time, box 3 shows the cookie kept from the first.</p>
+<div id=c1>1. a cookie can be set (document.cookie = ...)</div>
+<div id=c2>2. and read back at once</div>
+<div id=c3>3. a cookie from the last visit is still there</div>
+<script>
+var before = document.cookie;
+document.cookie = "v8test=" + Date.now() + "; path=/";
+document.getElementById('c1').className = 'ok';
+if (document.cookie.indexOf('v8test=') >= 0) document.getElementById('c2').className = 'ok';
+var c3 = document.getElementById('c3');
+if (before.indexOf('v8test=') >= 0) { c3.className = 'ok'; c3.textContent += ': ' + before; }
+else c3.textContent += ' (first visit: load the page again)';
+</script>

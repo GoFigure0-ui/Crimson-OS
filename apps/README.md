@@ -1239,3 +1239,37 @@ Pages now get the CSS written for today's browsers. Before, those rules were thr
 - **Pages appearing while they arrive:** with compression, pages arrive in well under a second here; scripts and styles take longer.
 - **Laying out again only what changed.**
 - **Several pictures fetched at once:** fetching goes on while the previous picture is decoded, but one fetch at a time.
+
+## The Browser edition, V8: each tab in a sandbox of its own (Edition 10 V8)
+
+A page that crashes the Browser's page engine now takes down only its own tab, and a page that finds a hole in the engine is stuck in a strict sandbox with no files, no windows and nobody else's cookies. The design, with its measurements, is in `plans/browser-v8-design.md`.
+
+**The kernel: tabs and messages** (`process.c`, `wm.c`):
+- `SYS_TAB_START`: a program may start a copy of itself as a tab (never another program; never from a sandbox; at most 8). The tab runs at a new sandbox level, `L_TAB`.
+- A tab may use only a list of system calls a page needs (`tab_may`): memory, threads, time, random numbers, the internet (as its parent may), its messages and its part of the window. Everything else is refused, including system calls added later until they're put on the list on purpose. So a tab can't read `/private/browser`, where the cookies are, although it's called "browser" too.
+- Channels: a queue of messages each way (128 KB, messages up to 64 KB), in pages of their own. A message arriving wakes the other side at once; `SYS_EVENT` says `EVENT_MESSAGE`, and `EVENT_TAB_ENDED` (exited, crashed or stopped) when a tab ends.
+- `SYS_TAB_LEND` lends a tab part of a window; the tab draws there with `SYS_TAB_SHOW` (clipped to that part: no more copying than before). `SYS_TAB_STOP` ends a tab, even one stuck in a loop. When a program ends, its tabs end too.
+- Up to 32 programs at once (it was 16).
+- **Checked:** `tabtest`, 18 checks: a message there and back takes about 60 µs; every escape tried by a tab is refused (files, cookies, starting programs, a terminal, a window, the clipboard, sound, tabs of its own, other channels); drawing stays in the part lent; crashing, stopped and exiting tabs are told apart; the 9th tab is refused; the last tab ends with its parent.
+
+**The Browser, split** (`apps/browser.c`):
+- Each tab is `browser --tab`: it loads the page, runs its scripts, decodes its pictures, lays it out and draws it (and the bottom line), and handles the mouse and keys on the page. The Browser draws the bar, the tabs and the menu, and keeps everything with files: settings, history, saved sites, cookies, downloads.
+- **Each tab process is kept to one site** (www.cnn.com and news.cnn.com are both cnn.com). Pages on its site it loads itself; another site, a file, or one of the Browser's own pages starts a fresh process (about 50 ms), and so does a page moving to another site. So the Browser gives a tab only its own site's cookies, and a hacked tab can't ask for anyone else's.
+- The Browser's own pages are shown by a process kept to them, and only that one may ask for the Browser's actions (settings, installing, deleting downloads). A tab may read the clipboard only just after you press Ctrl+V in it. A page's alert, confirm and prompt are shown by the Browser.
+- A tab that crashes shows "This tab stopped working" (R loads it again); the Browser and your other tabs carry on. A tab that doesn't answer for 8 seconds: "This page isn't answering: Wait / Stop it".
+- A sleeping tab's process ends, so its memory goes back to Crimson OS; at most 8 tabs are awake (the one you used least recently sleeps). `about:memory` shows each tab's memory: about 6 MB for a tab with nothing in it.
+- For testing: `about:crashtab` and `about:hangtab` make the tab on screen crash, or stop answering.
+- New test pages: `tests/web/cookies.html`, `tests/web/dialogs.html`.
+
+**Copying faster** (`apps/libmyos.c`): `memcpy` copies 8 bytes at a time for 512 bytes and more (a window's rows: 3 MB in 0.9 ms instead of 7 ms). Small copies stay a plain loop: doing those 8 at a time too made pages arrive 2–3 times slower in QEMU (encryption and unpacking make very many small copies, and that way of copying is slow to start).
+
+**Measured against V7** (Wikipedia's "Dog" page loaded again with Ctrl+R, then 10 wheel scrolls; V8 and V7 one after the other, twice):
+- Arriving: 390 and 350 ms (V7: 470 and 390).
+- A scroll step: 25 and 20 ms (V7: 34 and 31).
+
+**Checked** (in QEMU):
+- The test pages (selectors, at-rules, hiding, values, positioning, flex, grid, many rules): the page is identical, pixel for pixel, to V7's.
+- GitHub, BBC News, DuckDuckGo and Hacker News look as they did in V7 (GitHub's big heading still breaks in a word, and BBC's stories still don't show: both as in V7, for later).
+- Links, Back, Ctrl+click, another site, the menu, cookies kept across a reload, a page's confirm(), downloading a file and opening it from Downloads, the page report and its links, sleeping tabs (loaded again where they were scrolled to), 11 tabs with 8 awake, a crashed tab, a tab that stopped answering.
+
+**Found while testing, already in V7** (for later): example.com's script makes the Browser ask to use more than 512 MB.
