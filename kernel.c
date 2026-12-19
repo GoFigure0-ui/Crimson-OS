@@ -108,7 +108,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
         console_set_color(0x0C);
         kprint("\nSAFE MODE: only programs signed by Crimson OS run, nothing starts by itself,\n"
                "and every permission is asked. Look around ('monitor', 'security', 'permissions'),\n"
-               "tidy up, then restart normally with 'reboot'.\n");
+               "tidy up, then restart normally with 'reboot', And no more viruses please.\n");
         console_set_color(0x0F);
     }
     kprint("\nType 'help' to see the available commands.\n\n");

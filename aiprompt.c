@@ -1,5 +1,5 @@
 /* aiprompt.c — the AI's instructions. See aiprompt.h. Changing anything
-   here means remaking ai.kv (tools/README-ai.md); until then MyOS notices
+   here means remaking ai.kv (tools/README-ai.md); until then CrimsonOS notices
    the difference and simply reads the new instructions itself, slowly. */
 
 #include "aiprompt.h"

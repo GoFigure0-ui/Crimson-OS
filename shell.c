@@ -139,6 +139,7 @@ static void cmd_panic(const char *args) {
     uint32_t eax = 1, edx = 0, zero = 0;
     __asm__ volatile ("divl %2" : "+a"(eax), "+d"(edx) : "c"(zero));  /* divisor in ecx */
     kprint("If you can read this, the kernel failed to commit suicide.\n");
+    /* Bars, straight bars */
 }
 
 /* Writes any unsaved changes, saying so if that fails. */
