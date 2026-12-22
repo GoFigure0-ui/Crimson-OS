@@ -317,6 +317,7 @@ static JSValue fn_replaceChild(JSContext *ctx, JSValueConst this_val, int argc, 
     if (argc < 2) return JS_UNDEFINED;
     struct dom_node *old = node(argv[1]);
     if (!old || old->parent != n) return JS_ThrowTypeError(ctx, "not a child of this node");
+    if (node(argv[0]) == old) return JS_DupValue(ctx, argv[1]);          /* (Ed10 V8.1) by itself: nothing changes */
     JSValue r = insert(ctx, n, argv[0], old);
     if (JS_IsException(r)) return r;
     JS_FreeValue(ctx, r);

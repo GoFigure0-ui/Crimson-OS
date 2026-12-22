@@ -51,6 +51,7 @@ void dom_append(struct dom_node *p, struct dom_node *c) { dom_insert_before(p, c
 
 void dom_insert_before(struct dom_node *p, struct dom_node *c, struct dom_node *before) {
     if (!p || !c) return;
+    if (before == c) before = c->next;       /* (Ed10 V8.1) before itself: it stays where it is (it became its own next: walking the page never ended) */
     if (c->parent) dom_remove(c);
     c->parent = p;
     if (!before || before->parent != p) {

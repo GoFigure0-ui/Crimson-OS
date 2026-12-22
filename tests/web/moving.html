@@ -1,0 +1,43 @@
+<!doctype html>
+<title>Moving</title>
+<style>#boxes div{padding:5px;margin:4px;color:#fff;background:#b00;width:640px}#boxes div.ok{background:#080}#work{color:#888}</style>
+<h1>Moving elements (Ed10 V8.1)</h1>
+<p>Every box should turn green. (Before V8.1, box 1 never ended and took all the memory it could.)</p>
+<div id=boxes></div>
+<div id=work></div>
+<script>
+var work = document.getElementById("work"), no = 0;
+function order() { return [].map.call(work.children, function (e) { return e.id; }).join(""); }
+function test(what, f) {
+  work.innerHTML = "<i id=a></i><i id=b></i><i id=c></i>";
+  var get = function (i) { return document.getElementById(i); }, d = document.createElement("div"), ok = false, saw;
+  try { saw = f(get("a"), get("b"), get("c")); if (saw === undefined) { saw = order(); } ok = saw === what[1] || saw === true; } catch (e) { saw = e; }
+  d.textContent = ++no + ". " + what[0] + (ok ? "" : ": " + saw + ", should be " + what[1]);
+  if (ok) d.className = "ok";
+  document.getElementById("boxes").appendChild(d);
+}
+test(["the first element moved to the front (example.com does this)", "abc"], function (a) { work.prepend(a); });
+test(["insertBefore(b, b) leaves it in place", "abc"], function (a, b) { work.insertBefore(b, b); });
+test(["insertBefore(c, a) still moves it", "cab"], function (a, b, c) { work.insertBefore(c, a); });
+test(["the last element moved to the end", "abc"], function (a, b, c) { work.append(c); });
+test(["prepend(a, c): in that order", "acb"], function (a, b, c) { work.prepend(a, c); });
+test(["b.before(c, b): in that order", "acb"], function (a, b, c) { b.before(c, b); });
+test(["a.after(c, b): in that order", "acb"], function (a, b, c) { a.after(c, b); });
+test(["b.after(b) leaves it in place", "abc"], function (a, b) { b.after(b); });
+test(["replaceChild(b, b) keeps it", "abc"], function (a, b) { work.replaceChild(b, b); });
+test(["b.replaceWith(b) keeps it", "abc"], function (a, b) { b.replaceWith(b); });
+test(["b.replaceWith(c) still replaces it", "ac"], function (a, b, c) { b.replaceWith(c); });
+test(["the same while a MutationObserver watches", "abc"], function (a, b) {
+  var m = new MutationObserver(function () {}); m.observe(work, { childList: true });
+  work.prepend(a); work.replaceChild(b, b); var o = order(); m.disconnect(); return o;
+});
+test(["performance.mark, measure, clearMarks", true], function () {
+  performance.mark("one", { startTime: 5 }); performance.mark("two", { startTime: 25 });
+  var m = performance.measure("both", "one", "two"), n = performance.getEntriesByType("mark").length;
+  performance.clearMarks("one");
+  var left = performance.getEntriesByName("one").length + "" + performance.getEntriesByName("two").length;
+  performance.clearMarks(); performance.clearMeasures();
+  return m.duration === 20 && n === 2 && left === "01" && performance.getEntries().length === 0;
+});
+work.innerHTML = "";
+</script>

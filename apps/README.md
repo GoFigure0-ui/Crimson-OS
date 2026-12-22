@@ -1269,7 +1269,22 @@ A page that crashes the Browser's page engine now takes down only its own tab, a
 
 **Checked** (in QEMU):
 - The test pages (selectors, at-rules, hiding, values, positioning, flex, grid, many rules): the page is identical, pixel for pixel, to V7's.
-- GitHub, BBC News, DuckDuckGo and Hacker News look as they did in V7 (GitHub's big heading still breaks in a word, and BBC's stories still don't show: both as in V7, for later).
+- GitHub, BBC News, DuckDuckGo and Hacker News look as they did in V7 (GitHub's big heading still breaks in a word, and BBC's stories start far down the page, under a stacked menu and an empty space: both as in V7, for later).
 - Links, Back, Ctrl+click, another site, the menu, cookies kept across a reload, a page's confirm(), downloading a file and opening it from Downloads, the page report and its links, sleeping tabs (loaded again where they were scrolled to), 11 tabs with 8 awake, a crashed tab, a tab that stopped answering.
 
-**Found while testing, already in V7** (for later): example.com's script makes the Browser ask to use more than 512 MB.
+**Found while testing, already in V7** (for later): example.com's script makes the Browser ask to use more than 512 MB. (Fixed in V8.1.)
+
+## The Browser edition, V8.1: an endless loop (Edition 10 V8.1)
+
+**The bug:** a script that put an element before itself (moving the first thing on a page to the front, say) made it its own next neighbour, so anything that walked the page never ended and took memory until Crimson OS asked about it. example.com does exactly that; any page could.
+
+**Fixed** (`apps/web/dom.c`, `js.c`, `prelude.js`):
+- An element put before itself stays where it is.
+- `replaceChild(x, x)` and `x.replaceWith(x)` keep the element (they took it out).
+- `prepend`, `before` and `after` with several elements put them in the order given, even if some were already there.
+
+**Added:** `performance.mark` and `measure` keep what they're given, with `clearMarks`, `clearMeasures` and `getEntries` (DuckDuckGo's script stopped without them).
+
+**For testing:** `tests/web/moving.html` (13 boxes), and `tests/tools/qemu.py`, the tool that drives Crimson OS in QEMU.
+
+**Checked** (in QEMU): example.com opens; all 13 boxes are green; nine older test pages are identical, pixel for pixel, to V8's.

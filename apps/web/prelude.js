@@ -35,8 +35,38 @@ G.cancelAnimationFrame = G.clearTimeout;
 G.requestIdleCallback = function (f) { return __setTimer(function () { f({ didTimeout: false, timeRemaining: function () { return 10; } }); }, 50, 0, []); };
 G.cancelIdleCallback = G.clearTimeout;
 G.queueMicrotask = function (f) { Promise.resolve().then(f); };
-G.performance = { now: function () { return __now(); }, mark: function () {}, measure: function () {}, getEntriesByName: function () { return []; },
-                  getEntriesByType: function () { return []; }, timing: {} };
+// (Ed10 V8.1) Marks and measures are kept (the last 1000), and can be cleared.
+G.performance = (function () {
+    var list = [];
+    function add(type, name, at, len, detail) {
+        var e = { name: String(name), entryType: type, startTime: at, duration: len, detail: detail === undefined ? null : detail };
+        e.toJSON = function () { return { name: e.name, entryType: type, startTime: at, duration: len, detail: e.detail }; };
+        list.push(e);
+        if (list.length > 1000) list.shift();
+        return e;
+    }
+    function when(x, other) {                      // a time, or the last mark of that name
+        if (x === undefined || x === null) return other;
+        if (typeof x === 'number') return x;
+        for (var i = list.length - 1; i >= 0; i--) if (list[i].entryType === 'mark' && list[i].name === String(x)) return list[i].startTime;
+        return 0;
+    }
+    function clear(type) { return function (name) { list = list.filter(function (e) { return e.entryType !== type || (name !== undefined && e.name !== String(name)); }); }; }
+    function find(f) { return list.filter(f).sort(function (a, b) { return a.startTime - b.startTime; }); }
+    return {
+        now: function () { return __now(); }, timing: {}, timeOrigin: Date.now() - __now(),
+        mark: function (name, o) { return add('mark', name, when(o && o.startTime, __now()), 0, o ? o.detail : null); },
+        measure: function (name, from, to) {
+            var o = from && typeof from === 'object' ? from : { start: from, end: to }, end = when(o.end, __now()), start = when(o.start, 0);
+            if (o.duration !== undefined) { if (o.start === undefined) start = end - o.duration; else end = start + o.duration; }
+            return add('measure', name, start, end - start, o.detail);
+        },
+        clearMarks: clear('mark'), clearMeasures: clear('measure'), clearResourceTimings: function () {},
+        getEntries: function () { return find(function () { return true; }); },
+        getEntriesByName: function (n, t) { return find(function (e) { return e.name === String(n) && (t === undefined || e.entryType === t); }); },
+        getEntriesByType: function (t) { return find(function (e) { return e.entryType === t; }); }
+    };
+})();
 
 // ---------- Events ----------
 function Event(type, init) {
@@ -184,11 +214,13 @@ function toNodes(args) {
     return out;
 }
 P.append = function () { var s = this; toNodes(arguments).forEach(function (n) { s.appendChild(n); }); };
-P.prepend = function () { var s = this, f = this.firstChild; toNodes(arguments).forEach(function (n) { s.insertBefore(n, f); }); };
+// (Ed10 V8.1) The first of n and what follows it that isn't itself being moved: a place that stays put.
+function staying(n, moving) { while (n && moving.indexOf(n) >= 0) n = n.nextSibling; return n; }
+P.prepend = function () { var s = this, a = toNodes(arguments), f = staying(this.firstChild, a); a.forEach(function (n) { s.insertBefore(n, f); }); };
 P.remove = function () { if (this.parentNode) this.parentNode.removeChild(this); };
-P.before = function () { var p = this.parentNode, s = this; if (p) toNodes(arguments).forEach(function (n) { p.insertBefore(n, s); }); };
-P.after = function () { var p = this.parentNode, nx = this.nextSibling; if (p) toNodes(arguments).forEach(function (n) { p.insertBefore(n, nx); }); };
-P.replaceWith = function () { var p = this.parentNode; if (!p) return; this.before.apply(this, arguments); p.removeChild(this); };
+P.before = function () { var p = this.parentNode, a = toNodes(arguments), s = staying(this, a); if (p) a.forEach(function (n) { p.insertBefore(n, s); }); };
+P.after = function () { var p = this.parentNode, a = toNodes(arguments), nx = staying(this.nextSibling, a); if (p) a.forEach(function (n) { p.insertBefore(n, nx); }); };
+P.replaceWith = function () { var p = this.parentNode, a = toNodes(arguments); if (!p) return; this.before.apply(this, a); if (a.indexOf(this) < 0) p.removeChild(this); };
 P.replaceChildren = function () { while (this.firstChild) this.removeChild(this.firstChild); this.append.apply(this, arguments); };
 P.insertAdjacentHTML = function (where, html) {
     var t = doc.createElement('div'); t.innerHTML = html;
