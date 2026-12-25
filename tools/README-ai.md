@@ -38,3 +38,62 @@ Apache-2.0 licence) inside Crimson OS. The model isn't stored in git (it's
   `model-src/llmtest model-src/smollm2-135m.myai "What is the capital of France?"`
 - `mkprompts --do` shows which command `do` would choose:
   `model-src/mkprompts model-src/smollm2-135m.myai --do "show me notes.txt" "delete old.txt"`
+
+## Testing `do`
+
+- `tests/ai/run.sh check` tries the checks between the AI and the shell
+  (`aicheck.c`) and the tools (`aitools.c`, `aifind.c`, `aitoolrun.c`) with a
+  pretend disk. It takes a few seconds.
+- `tests/ai/run.sh score` asks the model the 300 requests in
+  `tests/ai/requests.txt` and says how many it got right (`score -v` shows
+  every answer). About a minute. **Never train on those requests.**
+
+A new command in `aiprompt.c` also needs a check in `aicheck.c`: without one
+it's always refused, unless it takes no words.
+
+## The tools
+
+`aitools.c` lists what an AI may use. In Crimson OS, `tool` shows the list and
+`tool <name> ...` uses one by hand, with no model: `tool find_file milk`. A new
+tool needs a row in `ai_tools`, a check in the same file, and a line in
+`tests/ai/tooltest.c` (the tests complain if it has none).
+
+## Training it on the tools
+
+In `tools/ai-train/`. Results go to `model-src/train/`, which git ignores.
+PyTorch lives in `model-src/venv` (delete that folder to remove it):
+
+```bash
+uv venv --python python3.14 model-src/venv && uv pip install --python model-src/venv/bin/python torch==2.16.0 numpy
+```
+
+1. `examples.py` writes the examples from patterns, holds some patterns out,
+   and drops anything too close to the 300 test requests:
+
+   ```bash
+   python3 -I tools/ai-train/examples.py model-src/train 12000
+   ```
+
+2. `tokens.c` turns them into tokens with Crimson's own tokenizer:
+
+   ```bash
+   cc -O2 -o model-src/train/tokens tools/ai-train/tokens.c aitools.c aiprompt.c llm.c -Wl,-undefined,dynamic_lookup && for x in train dev; do model-src/train/tokens model-src/smollm2-135m.myai model-src/train/$x.tsv model-src/train/$x.bin; done
+   ```
+
+3. `train.py` trains (3 times through, about 14 minutes on an M1 Pro):
+
+   ```bash
+   caffeinate -i model-src/venv/bin/python -I tools/ai-train/train.py model-src/model.safetensors model-src/train/train.bin model-src/train/dev.bin model-src/train/run1.safetensors 3 1e-4
+   ```
+
+4. `pack.sh` makes the 8-bit file, and the score says how good it is:
+
+   ```bash
+   tools/ai-train/pack.sh model-src/train/run1.safetensors model-src/train/run1.myai && tests/ai/run.sh tools model-src/train/run1.myai
+   ```
+
+Look at the held-out patterns (`... run1.myai model-src/train/dev.tsv`) while
+improving the examples, and at the 300 requests and `tests/ai/fresh.txt` only to score a finished run:
+fixing examples because of what those get wrong would make the score lie.
+
+The trained model isn't in Crimson OS yet: `do` still uses the untrained one.

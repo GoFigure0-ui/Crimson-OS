@@ -9,6 +9,7 @@
                      "do show me notes.txt" -> read notes.txt
                      Commands that only look run straight away; anything
                      that changes files is shown first and needs a 'y'.
+                     aicheck.c looks every command over before that.
 
    It's a very small model, so expect wrong answers. Everything it does
    goes through the same shell commands you type yourself, and it can only
@@ -22,6 +23,7 @@
 #include <stdbool.h>
 #include "aicmds.h"
 #include "aiprompt.h"
+#include "aitools.h"
 #include "llm.h"
 #include "memmap.h"
 #include "pmm.h"
@@ -31,6 +33,7 @@
 #include "thread.h"
 #include "string.h"
 #include "shell.h"
+#include "security.h"
 
 #define SEQ 1024              /* the longest conversation, in tokens */
 
@@ -329,37 +332,38 @@ void cmd_do(const char *args) {
     mutex_unlock(&ai_lock);
     if (!cmd) { kprint("^C\n"); return; }
 
-    /* Show it, and run it: straight away if it only looks at things,
-       after a 'y' if it changes anything. */
+    /* (Ed10 V9) The model only suggests: aicheck.c looks it over first. */
+    struct ai_checked c;
+    enum ai_verdict v = ai_check(cmd, line, &c);
+
     uint8_t colour = console_get_color();
     console_set_color(0x0B);
     kprint("AI: ");
-    kprint(line);
+    kprint(v == AI_REFUSED ? line : c.line);
+    kputc('\n');
     console_set_color(colour);
-    int words = 0;                                /* after the command's name */
-    for (const char *p = line + strlen(cmd->name); *p; p++)
-        if (*p != ' ' && (p[-1] == ' ')) words++;
-    if (words < cmd->takes_args) {
-        kprint("\n(It left out part of the command, so it wasn't run. Try saying it another way.)\n");
+
+    if (v == AI_REFUSED) {
+        kprint(c.say);
+        kprint("\n(Not run.)\n");
+        ai_log(AI_LOCAL, c.log[0] ? c.log : cmd->name, c.closed ? " (refused: closed to the AI)" : " (refused)", false);
         return;
     }
-    if (cmd->ask) {
-        kputc('\n');
-        kprint(cmd->ask);
-        kprint(" Run it? (y/n) ");
-        char c;
-        do c = kbd_getchar(); while (c != 'y' && c != 'Y' && c != 'n' && c != 'N' &&
-                                     c != KEY_CTRL('c') && c != '\n' && c != KEY_CLOSE);
-        if (c != 'y' && c != 'Y') {
-            kprint("no - not run.\n");
-            if (c == KEY_CLOSE) console_push_key(console_current(), KEY_CLOSE);
+    if (v == AI_ASK) {
+        kprint(c.say);
+        if (!ai_confirm()) {
+            kprint("(Not run.)\n");
+            ai_log(AI_LOCAL, c.log, " (you said no)", false);
             return;
         }
-        kprint("yes\n");
-    } else {
-        kputc('\n');
     }
-    if (strcmp(cmd->name, "help") == 0)
-        kprint("The AI couldn't match that to a command. These are the ones there are:\n");
-    shell_execute(line);
+    if (strcmp(cmd->name, "help") != 0) ai_log(AI_LOCAL, c.log, "", true);
+    else kprint("The AI couldn't match that to a command. These are the ones there are:\n");
+    /* You didn't type this, the model did: like a script's lines, it runs
+       "unattended", so the shell keeps /scripts, /presets, trust and
+       sandboxes away from it, and the startup script isn't approved. */
+    bool was = thread_unattended();
+    thread_set_unattended(true);
+    shell_execute(c.line);
+    thread_set_unattended(was);
 }

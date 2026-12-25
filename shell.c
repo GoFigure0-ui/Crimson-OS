@@ -30,6 +30,7 @@
 #include "heap.h"
 #include "wm.h"
 #include "aicmds.h"
+#include "aitools.h"
 #include "scripts.h"
 #include "process.h"
 #include "programs.h"
@@ -422,6 +423,7 @@ static const struct command commands[] = {
     { "AI COMMANDS", NULL, NULL},
     { "ai",      "ai <question>: ask the built-in AI (a small model; Ctrl+C stops it)", cmd_ai },
     { "do",      "do <request>: the AI picks a command, and asks before changing files or switching off", cmd_do },
+    { "tool",    "the tools an AI may use; tool <name> ...: use one yourself, with the AI's limits", cmd_tool },
     { "SECURITY COMMANDS", NULL, NULL},
     { "monitor", "open the Monitor: what programs are doing, and the watchdog's alerts", cmd_monitor },
     { "programs", "list the running programs: memory, who started them, sandboxed or not", cmd_programs },
