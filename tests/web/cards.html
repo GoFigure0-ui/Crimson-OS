@@ -1,0 +1,33 @@
+<!doctype html><title>cards</title>
+<style>
+body { margin: 8px; font-size: 16px; background: #fff; --col: 300px; --none: 0 }
+* { box-sizing: border-box } ul { list-style: none; margin: 0; padding: 0 }
+.box { width: 900px; margin: 4px 0; background: #eee }
+.links { display: grid; grid-template-columns: var(--col)minmax(0,1fr); column-gap: 24px }
+.links > li:first-child { display: contents; padding: 30px; position: relative }
+.media { grid-area: 1/2; background: #cde; height: 60px }
+.words { grid-area: 1/1; background: #fc9 }
+.cq { container: cue/inline-size }
+</style>
+<p>(Ed10 V9) Cards as CNN lays them out. Each line below must say ok; the title counts the wrong ones.</p>
+<div class="box cq"><ul class=links><li><a class=media id=m1>picture</a><a class=words id=w1>Storm slams the Midwest</a></li><li id=n1>Next story</li></ul></div>
+<div class=box style="position:relative;height:70px"><div class=cq style="position:absolute;bottom:0"><ul id=u2 style="display:flex;gap:16px"><li id=c2 style="width:250px;flex-shrink:var(--none);background:#cde">Card</li><li id=d2 style="width:250px;flex-shrink:0;background:#cde">Card</li></ul></div></div>
+<div class=box style="width:221px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px"><div id=e3 style="min-width:0;background:#cde">Prices</div><div style="background:#fc9">up from a year ago in November</div></div>
+<div class=box style="display:flex;flex-direction:column"><div id=c4 style="max-width:500px;width:100%;margin:0 auto;background:#cde">a page in the middle</div></div>
+<div class=box style="display:flex"><b>logo</b><i id=r5 style="margin-left:auto;background:#cde">Sign in</i></div>
+<div class=box style="display:flex"><div style="display:contents"><b id=f6 style="flex:1;background:#cde">one</b><b id=g6 style="flex:1;background:#fc9">two</b></div></div>
+<p>Words <span style="display:contents">in one <b id=h7>line</b></span> only.</p>
+<pre id=out></pre>
+<script>
+var bad = 0, out = document.getElementById('out');
+function R(i) { return document.getElementById(i).getBoundingClientRect(); }
+function t(name, good, was) { if (!good) bad++; out.textContent += (good ? 'ok     ' : 'WRONG  ') + name + (good ? '' : ' (' + was + ')') + '\n'; document.title = bad + ' wrong'; }
+t('display: contents: its two parts in the columns they ask for', Math.abs(R('m1').left - R('w1').left - 324) < 2 && Math.abs(R('m1').top - R('w1').top) < 2, R('w1').left + ', ' + R('m1').left);
+t('var()minmax(): two columns', Math.abs(R('w1').width - 300) < 2 && Math.abs(R('m1').width - 576) < 2, R('w1').width + ', ' + R('m1').width);
+t('the next story: under them', R('n1').top >= R('m1').bottom - 1, R('n1').top);
+t('a container as wide as its content: cards 250 wide, side by side', R('c2').width === 250 && R('d2').left - R('c2').left === 266, R('c2').width + ', ' + (R('d2').left - R('c2').left));
+t('minmax(0,1fr) beside a long text', R('e3').width >= 0, R('e3').width);
+t('margin: 0 auto in a column: in the middle', Math.abs(R('c4').left - 208) < 3 && R('c4').width === 500, R('c4').left + ', ' + R('c4').width);
+t('margin-left: auto in a row: at the right', Math.abs(R('r5').right - 908) < 3, R('r5').right);
+t('display: contents in a row: its parts share it', R('f6').width === 450 && R('g6').left === 458, R('f6').width + ', ' + R('g6').left);
+</script>

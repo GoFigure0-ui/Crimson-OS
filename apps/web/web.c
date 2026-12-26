@@ -32,14 +32,22 @@ int web_parse_url(const char *s, struct web_url *u) {
     else if (strstr(s, "://")) return 0;                     /* ftp:// and the like */
     int n = 0;
     while (*s && *s != '/' && *s != ':' && *s != '?' && *s != '#' && *s != ' ' && n < (int)sizeof u->host - 1)
-        u->host[n++] = lc(*s++);
+        if (*s == '\t' || *s == '\r' || *s == '\n') s++;              /* (Ed10 V9: left out, as in every browser; a line's end in a request would start another) */
+        else u->host[n++] = lc(*s++);
     u->host[n] = 0;
     if (!n) return 0;
+    for (int i = 0; i < n; i++) if ((unsigned char)u->host[i] <= ' ' || u->host[i] == 127) return 0;
     if (*s == ':') { s++; u->port = (int)strtol(s, (char **)&s, 10); if (u->port <= 0 || u->port > 65535) return 0; }
     n = 0;
     if (*s != '/') u->path[n++] = '/';
-    while (*s && *s != '#' && n < (int)sizeof u->path - 1) {
-        if (*s == ' ') { if (n + 3 >= (int)sizeof u->path) break; u->path[n++] = '%'; u->path[n++] = '2'; u->path[n++] = '0'; s++; }
+    const char *stop = s + strlen(s);
+    while (stop > s && (unsigned char)stop[-1] <= ' ') stop--;       /* (Ed10 V9: spaces at its end don't count) */
+    while (s < stop && *s != '#' && n < (int)sizeof u->path - 1) {
+        if (*s == '\t' || *s == '\r' || *s == '\n') { s++; continue; }
+        if ((unsigned char)*s <= ' ' || *s == 127) {
+            if (n + 3 >= (int)sizeof u->path) break;
+            u->path[n++] = '%'; u->path[n++] = "0123456789ABCDEF"[*s >> 4 & 15]; u->path[n++] = "0123456789ABCDEF"[*s & 15]; s++;
+        }
         else u->path[n++] = *s++;
     }
     u->path[n] = 0;
@@ -145,6 +153,7 @@ struct conn {
 };
 
 int (*web_poll)(void);
+void (*web_breathe)(void);
 static int stopping;
 
 void (*web_cookie_out)(const struct web_url *u, int first_party, char *hdr, int max);
@@ -163,10 +172,12 @@ static long recv_some(struct conn *c, void *buf, long len) {
 
 static int bio_send(void *ctx, const unsigned char *buf, size_t len) {
     struct conn *c = ctx;
+    if (web_breathe) web_breathe();
     long n = net_send(c->sock, buf, (long)len);
     return n < 0 ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : (int)n;
 }
 static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
+    if (web_breathe) web_breathe();
     long n = recv_some(ctx, buf, (long)len);
     if (n == -31) return MBEDTLS_ERR_SSL_TIMEOUT;
     if (n < 0) return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
@@ -218,7 +229,10 @@ static int open_conn(struct conn *c, const struct web_url *u, struct web_page *p
     snprintf(c->host, sizeof c->host, "%s", u->host);
     c->port = u->port;
     c->https = u->https;
+    if (web_breathe) web_breathe();
     c->sock = net_connect(u->host, u->port);
+    if (web_breathe) web_breathe();
+    while (c->sock == -35 && web_close_idle(-1)) c->sock = net_connect(u->host, u->port);   /* (none left: give up our own idle ones) */
     if (c->sock < 0) { snprintf(pg->error, sizeof pg->error, "Couldn't connect to %s: %s.", u->host, error_text(c->sock)); return -1; }
     c->open = 1;
     if (!u->https) return 0;
@@ -339,13 +353,80 @@ static void take_cookies(const struct web_url *u, const char *h, const char *end
     }
 }
 
-static int request(char *req, int max, const struct web_url *u, const char *post, int keep, int first_party, const char *accept) {
-    char cookie[4096] = "";
-    if (web_cookie_out) web_cookie_out(u, first_party, cookie, sizeof cookie);
+/* (Ed10 V9) Which page asks, as every browser says it: all of its address to its own site, only the site's name to others,
+   nothing from a secure page to one that isn't. A page may ask for less (web_referrer). */
+int web_referrer;
+const char *web_method, *web_origin; int web_no_cookies, web_stay;       /* (Ed10 V9: see web.h) */
+const char *web_extra;                                          /* more header lines, for the next request (each ending in \r\n) */
+int web_same_origin(const struct web_url *a, const struct web_url *b) { return a->https == b->https && a->port == b->port && !strcmp(a->host, b->host); }
+/* What a Referrer-Policy says (the last word in it we know). */
+int web_referrer_policy(const char *v) {
+    static const struct { const char *k; int is; } known[] = { { "no-referrer-when-downgrade", 0 }, { "no-referrer", WEB_REFER_NONE }, { "never", WEB_REFER_NONE }, { "same-origin", WEB_REFER_SAME },
+        { "origin-when-cross-origin", 0 }, { "strict-origin-when-cross-origin", 0 }, { "strict-origin", WEB_REFER_ORIGIN }, { "origin", WEB_REFER_ORIGIN }, { "unsafe-url", 0 }, { "default", 0 }, { "always", 0 } };
+    int is = 0;
+    while (v && *v) {
+        while (*v == ' ' || *v == ',' || *v == '\t') v++;
+        int l = 0;
+        while (v[l] && v[l] != ',' && v[l] != ' ' && v[l] != '\t') l++;
+        for (int i = 0; i < (int)(sizeof known / sizeof *known); i++) if ((int)strlen(known[i].k) == l && starts_ci(v, known[i].k)) { is = known[i].is; break; }
+        v += l;
+    }
+    return is;
+}
+/* "https://www.cnn.com" (and ":8080", if it isn't the usual port). */
+void web_origin_text(const struct web_url *u, char *out, int max) {
+    if (u->port == (u->https ? 443 : 80)) snprintf(out, (size_t)max, "http%s://%s", u->https ? "s" : "", u->host);
+    else snprintf(out, (size_t)max, "http%s://%s:%d", u->https ? "s" : "", u->host, u->port);
+}
+/* A header of the answer, all its lines joined by ", ". 1 = it's there. */
+int web_header(const struct web_page *pg, const char *name, char *out, int max) {
+    const char *end = pg->data ? strstr(pg->data, "\r\n\r\n") : 0;
+    int n = 0, any = 0, nl = (int)strlen(name);
+    out[0] = 0;
+    for (const char *p = pg->data; end && p < end; ) {
+        const char *e = memchr(p, '\n', (size_t)(end + 2 - p));
+        if (!e) break;
+        if (e - p > nl && starts_ci(p, name) && p[nl] == ':') {
+            char v[4096];
+            if (header(p, e, name, v, sizeof v)) { n += snprintf(out + n, (size_t)(max - n), "%s%s", any ? ", " : "", v); any = 1; if (n >= max) return 1; }
+        }
+        p = e + 1;
+    }
+    return any;
+}
+static void referer(const struct web_url *u, const char *from, char *out, int max) {
+    struct web_url p;
+    out[0] = 0;
+    if (!from || web_referrer == WEB_REFER_NONE || !web_parse_url(from, &p) || (p.https && !u->https)) return;
+    int same = web_same_origin(&p, u);
+    if (!same && web_referrer == WEB_REFER_SAME) return;
+    if (!same || web_referrer == WEB_REFER_ORIGIN) snprintf(p.path, sizeof p.path, "/");
+    char *hash = strchr(p.path, '#'), text[1500];
+    if (hash) *hash = 0;
+    web_url_text(&p, text, sizeof text);
+    for (const char *c = text; *c; c++) if ((unsigned char)*c <= ' ' || (unsigned char)*c >= 127) return;
+    snprintf(out, (size_t)max, "Referer: %s\r\n", text);
+}
+static int request(char *req, int max, const struct web_url *u, const char *post, int keep, int first_party, const char *accept, const char *from) {
+    char cookie[4096] = "", ref[1600], type[] = "Content-Type: application/x-www-form-urlencoded\r\n";
+    const char *extra = web_extra ? web_extra : "";
+    referer(u, from, ref, sizeof ref);
+    char host[270];
+    if (u->port == (u->https ? 443 : 80)) snprintf(host, sizeof host, "%s", u->host); else snprintf(host, sizeof host, "%s:%d", u->host, u->port);   /* (Ed10 V9: the port was left out) */
+    for (const char *c = u->path; *c; c++) if ((unsigned char)*c <= ' ') return -1;   /* (web_parse_url sees to it) */
+    struct web_url asks;
+    char origin[300] = "";                                      /* which site asks, so that another can say no */
+    if (web_origin && !strcmp(web_origin, "null")) strcpy(origin, "Origin: null\r\n");
+    else if (web_origin && web_parse_url(web_origin, &asks) && (post || !web_same_origin(&asks, u))) { web_origin_text(&asks, origin + 8, sizeof origin - 12); memcpy(origin, "Origin: ", 8); strcpy(origin + strlen(origin), "\r\n"); }
+    if (web_cookie_out && !web_no_cookies) web_cookie_out(u, first_party, cookie, sizeof cookie);
+    int own = strstr(extra, "Accept: ") != 0;                    /* (a script says itself what it wants) */
     int n = snprintf(req, (size_t)max, "%s %s HTTP/1.%d\r\nHost: %s\r\nUser-Agent: CrimsonOS/8 (Browser)\r\n"
-                     "Accept: %s\r\nAccept-Encoding: gzip, deflate\r\nAccept-Language: en\r\nConnection: %s\r\n%s",
-                     post ? "POST" : "GET", u->path, keep ? 1 : 0, u->host, accept, keep ? "keep-alive" : "close", cookie);
-    if (post) n += snprintf(req + n, (size_t)(max - n), "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n", (int)strlen(post));
+                     "%s%s%sAccept-Encoding: gzip, deflate\r\n%sConnection: %s\r\n%s%s%s%s",
+                     web_method ? web_method : post ? "POST" : "GET", u->path, keep ? 1 : 0, host, own ? "" : "Accept: ", own ? "" : accept, own ? "" : "\r\n",
+                     strstr(extra, "Accept-Language: ") ? "" : "Accept-Language: en\r\n", keep ? "keep-alive" : "close", cookie, ref, origin, extra);
+    if (n >= max - 200) return -1;                               /* (too long) */
+    if (post) n += snprintf(req + n, (size_t)(max - n), "%s", strstr(extra, "Content-Type:") ? "" : !web_origin ? type : *post ? "Content-Type: text/plain;charset=UTF-8\r\n" : "");   /* (Ed10 V9: a script's: plain words, unless it says) */
+    if (post && (*post || !web_method || strcmp(web_method, "DELETE"))) n += snprintf(req + n, (size_t)(max - n), "Content-Length: %d\r\n", (int)strlen(post));
     n += snprintf(req + n, (size_t)(max - n), "\r\n");
     return n;
 }
@@ -411,26 +492,78 @@ static long unchunk(char *b, long len) {
     return out;
 }
 
+/* Where an answer ends (RFC 9112, 6.3), as it comes in: after its headers
+   (204, 304), after its last chunk and the lines after that, after
+   Content-Length bytes, or else when they close. */
+struct answer { long hdr, want, at; int chunked, trailer; };
+static int answer_ended(struct answer *a, struct web_page *pg, long *total) {   /* 1 = all here (want: where it ends), -1 = nonsense */
+    char *d = pg->data;
+    while (!a->hdr) {
+        d[*total] = 0;
+        char *e = strstr(d, "\r\n\r\n");
+        if (!e) return 0;
+        const char *sp = strchr(d, ' ');
+        int st = sp ? atoi(sp + 1) : 0;
+        long h = e - d + 4;
+        if (st >= 100 && st < 200 && st != 101) {               /* "103 Early Hints" and the like: the real one follows */
+            memmove(d, d + h, (size_t)(*total - h));
+            *total -= h;
+            continue;
+        }
+        a->hdr = a->at = h; a->want = -1;
+        char v[64];
+        if (st == 204 || st == 304 || (web_method && !strcmp(web_method, "HEAD"))) a->want = h;
+        else if (header(d, e, "Transfer-Encoding", v, sizeof v) && !starts_ci(v, "identity")) a->chunked = starts_ci(v, "chunked");   /* (it goes before Content-Length) */
+        else if (header(d, e, "Content-Length", v, sizeof v) && v[0] >= '0' && v[0] <= '9') {
+            long n = strtol(v, 0, 10);
+            a->want = h + (n < 0 || n > (1L << 40) ? 1L << 40 : n);
+        }
+    }
+    while (a->chunked && a->want < 0 && a->at < *total) {        /* from one chunk's size to the next */
+        char *nl = memchr(d + a->at, '\n', (size_t)(*total - a->at));
+        if (!nl) return *total - a->at > 4096 ? -1 : 0;
+        long line = a->at, next = nl - d + 1;
+        if (a->trailer) {                                        /* lines after the last chunk, then an empty one */
+            a->at = next;
+            if (d[line] == '\r' || d[line] == '\n') a->want = next;
+            continue;
+        }
+        char *end;
+        unsigned long n = strtoul(d + line, &end, 16);
+        if (end == d + line || n > (1UL << 40)) return -1;
+        if (n) a->at = next + (long)n + 2;
+        else { a->trailer = 1; a->at = next; }
+    }
+    return a->want >= 0 && *total >= a->want;
+}
+
 /* ---------- Pages (one connection each, closed after) ---------- */
+const char *web_from;                                           /* (Ed10 V9) the page a script's web_send() is for */
 static struct conn main_conn;
 
 static long get_once(const struct web_url *u, const char *post, struct web_page *pg, void (*note)(const char *)) {
     struct conn *c = &main_conn;
     say(note, u->https ? "Connecting securely to %s...  (Esc stops)" : "Connecting to %s...  (Esc stops)", u->host);
     if (web_poll && web_poll()) { stopping = 1; return -1; }
-    long t0 = uptime_ms();
-    if (open_conn(c, u, pg)) return -1;
-    pg->connect_ms = uptime_ms() - t0;
+    long t0 = uptime_ms(), asked = asked_ms();
+    int bad = open_conn(c, u, pg);
+    asked = asked_ms() - asked;                                  /* (waiting for the user's yes isn't the page's time) */
+    pg->ask_ms += asked;
+    if (bad) return -1;
+    pg->connect_ms = uptime_ms() - t0 - asked;
     long t1 = uptime_ms();
-    static char req[8192];
-    int n = request(req, sizeof req, u, post, 0, 1, "text/html, text/plain, */*");
+    static char req[12288];
+    int n = request(req, sizeof req, u, post, 0, 1, "text/html, text/plain, */*", web_from);
     int plen = post ? (int)strlen(post) : 0;
-    if (conn_write(c, req, n) < 0 || (plen && conn_write(c, post, plen) < 0)) {
+    if (n < 0 || conn_write(c, req, n) < 0 || (plen && conn_write(c, post, plen) < 0)) {
         snprintf(pg->error, sizeof pg->error, "Couldn't send the request."); close_conn(c); return -1;
     }
     say(note, "Waiting for %s...  (Esc stops)", u->host);
     long total = 0, told = 0, told_at = uptime_ms();
+    struct answer an = { 0, -1, 0, 0, 0 };
     for (;;) {
+        int ended = answer_ended(&an, pg, &total);
+        if (ended) { if (ended > 0) total = an.want; break; }
         if (total >= WEB_PAGE_MAX - 1) break;                       /* only the first 4 MB is kept */
         if (web_poll && web_poll()) { stopping = 1; close_conn(c); return -1; }
         if (note && total - told >= 32768 && uptime_ms() - told_at >= 300) {
@@ -449,6 +582,8 @@ static long get_once(const struct web_url *u, const char *post, struct web_page 
         if (!total) pg->wait_ms = uptime_ms() - t1;
         total += r;
     }
+    pg->cut = an.hdr && total < WEB_PAGE_MAX - 1 && (an.want >= 0 ? total < an.want : an.chunked);   /* they stopped too early */
+    pg->receive_ms = uptime_ms() - t1 - pg->wait_ms;
     close_conn(c);
     pg->data[total] = 0;
     return total;
@@ -481,9 +616,11 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
     struct web_url u;
     if (!web_parse_url(address, &u)) { snprintf(pg->error, sizeof pg->error, "That doesn't look like a web address."); return -1; }
     long start = uptime_ms();
+    pg->ask_ms = pg->moves_ms = pg->unpack_ms = pg->receive_ms = pg->cut = pg->moves = 0;
     for (int hop = 0; hop < 6; hop++) {
         web_url_text(&u, pg->url, sizeof pg->url);
         pg->secure[0] = 0;
+        pg->status = 0; pg->body = 0; pg->body_len = 0; pg->type[0] = 0;     /* (Ed10 V9: the last answer isn't this address's) */
         long len = get_once(&u, post, pg, note);
         if (len < 0) {
             if (stopping) { pg->stopped = 1; snprintf(pg->error, sizeof pg->error, "Stopped."); }
@@ -497,9 +634,10 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
         const char *sp = strchr(pg->data, ' ');
         pg->status = sp ? atoi(sp + 1) : 0;
         header(pg->data, hdr_end, "Content-Type", pg->type, sizeof pg->type);
-        take_cookies(&u, pg->data, hdr_end);
+        if (!header(pg->data, hdr_end, "Referrer-Policy", pg->referrer, sizeof pg->referrer)) pg->referrer[0] = 0;
+        if (!web_no_cookies) take_cookies(&u, pg->data, hdr_end);
         char loc[1100] = "", next[1100];
-        if (pg->status >= 300 && pg->status < 400 && header(pg->data, hdr_end, "Location", loc, sizeof loc)) {
+        if (pg->status >= 300 && pg->status < 400 && !web_stay && header(pg->data, hdr_end, "Location", loc, sizeof loc)) {
             if (hop == 5) break;
             if (!web_resolve(pg->url, loc, next, sizeof next) || !web_parse_url(next, &u)) {
                 snprintf(pg->error, sizeof pg->error, "The page moved to %s, which can't be followed.", loc);
@@ -512,7 +650,10 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
                 return -1;
             }
             say(note, "Moved to %s", next);
+            web_extra = web_method = 0;
             post = 0;                                           /* a form's answer is fetched plainly */
+            pg->moves++;
+            pg->moves_ms = uptime_ms() - start - pg->ask_ms;
             continue;
         }
         pg->body = body;
@@ -520,8 +661,10 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
         char te[40] = "";
         if (header(pg->data, hdr_end, "Transfer-Encoding", te, sizeof te) && starts_ci(te, "chunked"))
             pg->body_len = unchunk(pg->body, pg->body_len);
-        if (unpack(pg, hdr_end) < 0) { snprintf(pg->error, sizeof pg->error, "The page came packed in a way that couldn't be unpacked."); return -1; }
-        pg->ms = uptime_ms() - start;
+        long tu = uptime_ms();
+        if (unpack(pg, hdr_end) < 0) { snprintf(pg->error, sizeof pg->error, pg->cut ? "The page was cut short on the way." : "The page came packed in a way that couldn't be unpacked."); return -1; }
+        pg->unpack_ms = uptime_ms() - tu;
+        pg->ms = uptime_ms() - start - pg->ask_ms;
         return 0;
     }
     snprintf(pg->error, sizeof pg->error, "The page kept moving; gave up.");
@@ -548,45 +691,33 @@ static struct conn *pool_conn(const struct web_url *u, struct web_page *pg, int 
     return c;
 }
 
+/* (One at a time: a goodbye nobody answers takes 2 s. All tabs share 16 connections.) */
+int web_close_idle(long ms) {
+    for (int i = 0; i < POOL; i++)
+        if (pool[i].open && uptime_ms() - pool[i].last > ms) { close_conn(&pool[i]); return 1; }
+    return 0;
+}
 void web_close_all(void) { for (int i = 0; i < POOL; i++) close_conn(&pool[i]); }
 
 /* Reads one HTTP/1.1 answer from c: headers, then exactly its body. -1 = failed. */
 static long read_answer(struct conn *c, struct web_page *pg, long max, int *keep) {
-    long total = 0, header_end = -1, want = -1;
-    int chunked = 0;
+    long total = 0, want;
+    struct answer an = { 0, -1, 0, 0, 0 };
     *keep = 1;
     for (;;) {
-        if (header_end < 0) {
-            char *e = total ? strstr(pg->data, "\r\n\r\n") : 0;
-            if (e) {
-                header_end = e - pg->data + 4;
-                char v[64];
-                if (header(pg->data, e, "Content-Length", v, sizeof v)) {
-                    long cl = strtol(v, 0, 10);
-                    if (cl < 0 || cl > max) { *keep = 0; cl = max; }      /* (nonsense, or too big: read what fits, then close) */
-                    want = header_end + cl;
-                }
-                if (header(pg->data, e, "Transfer-Encoding", v, sizeof v) && starts_ci(v, "chunked")) chunked = 1;
-                if (header(pg->data, e, "Connection", v, sizeof v) && starts_ci(v, "close")) *keep = 0;
-                const char *sp = strchr(pg->data, ' ');
-                int st = sp ? atoi(sp + 1) : 0;
-                if (st == 204 || st == 304 || (st >= 100 && st < 200)) want = header_end;
-                if (want < 0 && !chunked) *keep = 0;           /* ends when they close */
-            }
-        }
-        if (header_end >= 0 && want >= 0 && total >= want) break;
-        if (header_end >= 0 && chunked && total >= 5 && !memcmp(pg->data + total - 5, "0\r\n\r\n", 5)) { *keep = 0; break; }   /* (not reused: the guess could be wrong) */
-        if (total >= max - 1) { *keep = 0; break; }
+        int ended = answer_ended(&an, pg, &total);
+        if (ended > 0) break;
+        if (ended < 0 || total >= max - 1) { *keep = 0; break; }
         if (web_poll && web_poll()) { stopping = 1; close_conn(c); return -1; }
-        long room = max - 1 - total;
-        long ask = want >= 0 && want - total < room ? want - total : room;
-        if (ask <= 0) { *keep = 0; break; }
+        long room = max - 1 - total, ask = an.want >= 0 && an.want - total < room ? an.want - total : room;
         long r = conn_read(c, pg->data + total, ask);
         if (r == 0) { *keep = 0; break; }
-        if (r < 0) { if (total && header_end >= 0 && want < 0 && !chunked) { *keep = 0; break; } return -1; }
+        if (r < 0) { if (an.hdr && an.want < 0 && !an.chunked) { *keep = 0; break; } return -1; }
         total += r;
-        pg->data[total] = 0;
     }
+    char v[64];
+    want = an.want;
+    if (an.hdr && header(pg->data, pg->data + an.hdr, "Connection", v, sizeof v) && starts_ci(v, "close")) *keep = 0;
     if (want >= 0 && total > want) {                             /* (more than this answer: keep it for the next) */
         long extra = total - want;
         if (extra <= (long)sizeof c->spare) { memcpy(c->spare, pg->data + want, (size_t)extra); c->spare_n = extra; }
@@ -594,7 +725,7 @@ static long read_answer(struct conn *c, struct web_page *pg, long max, int *keep
         total = want;
     }
     pg->data[total] = 0;
-    return header_end < 0 ? -1 : total;
+    return an.hdr ? total : -1;
 }
 
 int web_resource(const char *address, const char *page_url, struct web_page *pg, const char *accept, long max) {
@@ -616,12 +747,15 @@ int web_resource(const char *address, const char *page_url, struct web_page *pg,
         (void)b;
     }
     for (int hop = 0; hop < 4; hop++) {
+        web_url_text(&u, pg->url, sizeof pg->url);                 /* (Ed10 V9: who answered, even if it goes wrong) */
+        pg->status = 0; pg->body = 0; pg->body_len = 0; pg->type[0] = 0;
         for (int attempt = 0; attempt < 2; attempt++) {
             int reused;
             struct conn *c = pool_conn(&u, pg, &reused);
             if (!c) return -1;
-            static char req[8192];
-            int n = request(req, sizeof req, &u, 0, 1, first_party, accept);
+            static char req[12288];
+            int n = request(req, sizeof req, &u, 0, 1, first_party, accept, page_url);
+            if (n < 0) { snprintf(pg->error, sizeof pg->error, "The address and cookies are too long."); return -1; }
             int keep;
             long len = -1;
             if (conn_write(c, req, n) >= 0) len = read_answer(c, pg, max, &keep);
@@ -641,7 +775,7 @@ int web_resource(const char *address, const char *page_url, struct web_page *pg,
             const char *sp = strchr(pg->data, ' ');
             pg->status = sp ? atoi(sp + 1) : 0;
             header(pg->data, hdr_end, "Content-Type", pg->type, sizeof pg->type);
-            if (first_party) take_cookies(&u, pg->data, hdr_end);
+            if (first_party && !web_no_cookies) take_cookies(&u, pg->data, hdr_end);
             pg->body = body;
             pg->body_len = len - (body - pg->data);
             char te[40] = "";
@@ -649,10 +783,12 @@ int web_resource(const char *address, const char *page_url, struct web_page *pg,
                 pg->body_len = unchunk(pg->body, pg->body_len);
             if (unpack(pg, hdr_end) < 0) return -1;
             char loc[1100];
-            if (pg->status >= 300 && pg->status < 400 && header(pg->data, hdr_end, "Location", loc, sizeof loc)) {
+            if (pg->status >= 300 && pg->status < 400 && !web_stay && header(pg->data, hdr_end, "Location", loc, sizeof loc)) {
                 char cur[1100], next[1100];
                 web_url_text(&u, cur, sizeof cur);
+                struct web_url was = u;
                 if (!web_resolve(cur, loc, next, sizeof next) || !web_parse_url(next, &u)) return -1;
+                if (!web_same_origin(&was, &u)) web_extra = 0;      /* (a script's own headers are for the site it asked) */
                 break;                                             /* the next hop */
             }
             web_url_text(&u, pg->url, sizeof pg->url);

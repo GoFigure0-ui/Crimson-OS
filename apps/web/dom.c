@@ -89,6 +89,7 @@ void dom_free(struct dom_node *n) {
             next = f;
         }
         for (int i = 0; i < c->nattrs; i++) { free(c->attrs[i].name); free(c->attrs[i].value); }
+        for (int i = 0; i < 2; i++) if (c->gen[i]) { c->gen[i]->parent = c->gen[i]->next = c->gen[i]->prev = 0; dom_free(c->gen[i]); c->gen[i] = 0; }   /* (Ed10 V9) */
         free(c->attrs); free(c->text); free(c->value); free(c->style); image_free(c->image);
         free(c);
         c = next;
@@ -310,6 +311,8 @@ static void parse_into(struct dom_node *root, const char *html, long len) {
         if (starts_ci(s, end, "<!--")) {
             const char *e = s + 4;
             while (e + 2 < end && !(e[0] == '-' && e[1] == '-' && e[2] == '>')) e++;
+            struct dom_node *cm = dom_new_text(s + 4, (e + 2 < end ? e : end) - (s + 4));
+            if (cm) { cm->type = DOM_COMMENT; dom_append(current(&p), cm); }
             s = text = e + 3 < end ? e + 3 : end;
             continue;
         }
@@ -451,6 +454,7 @@ static void serialize(struct buf *b, const struct dom_node *n, int depth) {
         else out_escaped(b, n->text ? n->text : "", 0);
         return;
     }
+    if (n->type == DOM_COMMENT) { out_str(b, "<!--"); out_str(b, n->text ? n->text : ""); out_str(b, "-->"); return; }
     if (n->type != DOM_ELEMENT) { for (const struct dom_node *c = n->first; c; c = c->next) serialize(b, c, depth + 1); return; }
     add_byte(b, '<'); out_str(b, n->tag);
     for (int i = 0; i < n->nattrs; i++) { add_byte(b, ' '); out_str(b, n->attrs[i].name); out_str(b, "=\""); out_escaped(b, n->attrs[i].value, 1); add_byte(b, '"'); }

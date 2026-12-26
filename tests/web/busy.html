@@ -1,0 +1,26 @@
+<!doctype html><title>busy scripts</title>
+<style>.ok { color: #080 } .bad { color: #c00 } p { margin: 4px 0 }</style>
+<h1>Scrolling while a script is busy</h1>
+<p>(Ed10 V9) A script starts one second after this page shows and works for 12 seconds. The wheel must scroll the page all that time, a little for each turn, and nothing may jump afterwards.</p>
+<div id="out"></div><div id="rows"></div>
+<script>
+var h = ''; for (var i = 1; i <= 400; i++) h += '<p>line ' + i + '</p>';
+document.getElementById('rows').innerHTML = h;
+function say(ok, t) { var p = document.createElement('p'); p.className = ok ? 'ok' : 'bad'; p.textContent = (ok ? 'right: ' : 'WRONG: ') + t; document.getElementById('out').appendChild(p); }
+// dates in order, backwards and mixed, sorted as CNN's charts do
+function points(n) { var a = []; for (var i = 0; i < n; i++) a.push({ at: (1950 + (i / 12 | 0)) + '-' + String(i % 12 + 1).padStart(2, '0'), n: i }); return a; }
+var a = points(900), t = performance.now(), calls = 0;
+for (var r = 0; r < 20; r++) var b = [...a].sort((e, t) => (calls++, e.at.localeCompare(t.at)));
+say(b.every((x, i) => x.n === i) && calls === 20 * 899, '900 dates in order, sorted 20 times: ' + Math.round(performance.now() - t) + ' ms, ' + calls / 20 + ' comparisons each');
+say(['résumé', 'Zebra', 'apple', 'resume', 'Resume', 'zebra', '10', '9', '_x'].sort((a, b) => a.localeCompare(b)).join(' ') === '_x 10 9 apple resume Resume résumé zebra Zebra', 'words in order: ' + ['résumé', 'Zebra', 'apple', 'resume', 'Resume', 'zebra', '10', '9', '_x'].sort((a, b) => a.localeCompare(b)).join(' '));
+say(['a10', 'a9', 'A9'].sort(new Intl.Collator('en', { numeric: true }).compare).join(' ') === 'a9 A9 a10', 'numbers as numbers');
+setTimeout(function () {
+    document.title = 'working';
+    var t = performance.now(), from = window.scrollY, seen = {}, n = 0;
+    while (performance.now() - t < 12000) { seen[window.scrollY] = 1; n++; }
+    var places = Object.keys(seen).length;
+    window.scrollTo(0, from);                                 // (as some scripts do when they're done: it mustn't undo your scrolling)
+    document.title = 'done';
+    say(places === 1, 'while it worked, the script itself saw the page stay where it was');
+}, 1000);
+</script>

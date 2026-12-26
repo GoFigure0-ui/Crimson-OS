@@ -1,0 +1,38 @@
+<!doctype html><title>narrow</title>
+<style>
+body { margin: 8px; font-size: 16px; background: #fff }
+.g { display: grid; width: 780px; gap: 8px; margin: 4px 0; background: #eee }
+.long { background: #cde }
+.sheet { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,.4) }
+.away { transform: translateX(-100%); position: absolute; top: 0; left: 0; width: 100%; height: 100% }
+.thin { max-width: 0 }
+.pop { position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 9 }
+.pop b { position: absolute; top: 200px; left: 300px; background: #fff; color: #c00; padding: 20px }
+</style>
+<p>(Ed10 V9) No text one letter a line, and no dark sheet over the page: this must be on white. The title counts the wrong ones.</p>
+<div class=g style="grid-template-columns: 1fr auto"><h2 id=a>Storm slams Midwest</h2><div class=long>an auto column with a text so long that it would like to have the whole width of the grid and more, which used to leave nothing at all for the fr column beside it</div></div>
+<div class=g style="grid-template-columns: minmax(0,1fr) auto"><h2 id=b>Storm slams Midwest</h2><div class=long style="width:760px">as wide as nearly all of it</div></div>
+<div class=g style="grid-template-columns: min-content 1fr"><h2 id=c>Storm slams Midwest</h2><div id=c2 class=long>the rest</div></div>
+<div class=g style="grid-template-columns: fit-content(200px) 1fr"><p id=d>Storm slams Midwest with heavy snow</p><div class=long>the rest</div></div>
+<div class=g style="grid-template-columns: minmax(300px,1fr) 1fr 1fr"><div id=e class=long>300 at least</div><div class=long>x</div><div class=long>y</div></div>
+<div style="width:4px"><b id=f>Storm slams Midwest</b></div>
+<div class=sheet style="display:none"></div>
+<div class="sheet thin" id=s1></div>
+<div style="opacity:0"><div class=sheet></div></div>
+<div class=pop style="opacity:0"><div class=sheet></div><b>A closed pop-up: must not show</b></div>
+<div class=away><div class=sheet id=s2></div></div>
+<div class=sheet style="mask-image: linear-gradient(transparent, transparent)"></div>
+<pre id=out></pre>
+<script>
+var bad = 0, out = document.getElementById('out'), $ = function (i) { return document.getElementById(i); };
+function R(i) { return $(i).getBoundingClientRect(); }
+function t(name, good, was) { if (!good) bad++; out.textContent += (good ? 'ok     ' : 'WRONG  ') + name + (good ? '' : ' (' + was + ')') + '\n'; document.title = bad + ' wrong'; }
+t('1fr beside a long auto column: as wide as its longest word', R('a').width >= 80, R('a').width);
+t('minmax(0,1fr) beside 760px: words whole, one a line', R('b').height < 150, R('b').height);
+t('min-content: its longest word', R('c').width >= 80 && R('c').width < 200 && R('c2').width > 550, R('c').width + ', ' + R('c2').width);
+t('fit-content(200px)', Math.abs(R('d').width - 200) < 2, R('d').width);
+t('minmax(300px,1fr)', R('e').width >= 300 && R('e').width < 310, R('e').width);
+t('a 4 px box: a line for each word', R('f').height < 80, R('f').height);
+t('EventSource says it is closed', typeof EventSource === 'function' && EventSource.CLOSED === 2, typeof EventSource);
+var es = new EventSource('/news'); es.onerror = function () { t('and tells the page', es.readyState === 2, es.readyState); };
+</script>

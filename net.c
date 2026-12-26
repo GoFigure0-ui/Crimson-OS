@@ -480,7 +480,10 @@ bool net_resolve(const char *name, uint32_t *ip, const char **why) {
    belongs to one of these. Each one belongs to a program (or the kernel,
    for 'fetch'); a program's are closed when it ends. */
 #define TCP_MAX   16
-#define TCP_RX    (32 * 1024)
+#define TCP_RX    (256 * 1024)            /* (a power of two) what may be on its way to us at once: over a
+                                          connection with a delay, one TCP_RX per round trip is the most that comes */
+#define TCP_WS    3                       /* our window is told in units of 8 bytes (RFC 7323), if they do that too */
+#define TCP_GAPS  8
 #define TCP_TX    (16 * 1024)
 #define TCP_MSS   1460
 #define TCP_SYN 0x02
@@ -498,6 +501,9 @@ struct tcb {
     uint8_t  mac[6];                       /* the next hop's card, found when connecting */
     uint32_t iss, snd_una, snd_nxt, snd_wnd, rcv_nxt;
     uint8_t *rx; size_t rx_head, rx_len;   /* came in, not yet read (a ring) */
+    uint32_t mss, adv;                     /* the most per piece to them; the end of the window we last told them */
+    uint8_t  snd_ws, rcv_ws;               /* window scaling (0: none) */
+    struct { uint32_t from, to; } gap[TCP_GAPS]; int ngaps;   /* pieces already here past a missing one (in rx, in place) */
     uint8_t *tx; size_t tx_len;            /* to send: [0, tx_len) starts at snd_una */
     bool     fin_rcvd, close_wanted, fin_sent;
     uint32_t rto, rto_at; int retries;
@@ -516,16 +522,24 @@ static uint16_t tcp_checksum(const struct tcb *t, const uint8_t *seg, size_t len
 
 /* One segment out, straight to the card we found when connecting. */
 static void tcp_emit(struct tcb *t, uint8_t flags, uint32_t seq, const uint8_t *data, size_t len) {
-    uint8_t pkt[sizeof(struct ipv4) + sizeof(struct tcp_hdr) + TCP_MSS];
+    uint8_t pkt[sizeof(struct ipv4) + sizeof(struct tcp_hdr) + 8 + TCP_MSS];
     struct ipv4 *h = (struct ipv4 *)pkt;
     struct tcp_hdr *s = (struct tcp_hdr *)(pkt + sizeof *h);
-    size_t free_rx = TCP_RX - t->rx_len;
+    size_t free_rx = TCP_RX - t->rx_len, opt = 0, win = free_rx >> t->rcv_ws;
+    if (win > 65535) win = 65535;
+    if (flags & TCP_SYN) {                                  /* the biggest piece we take, and window scaling */
+        static const uint8_t o[8] = { 2, 4, TCP_MSS >> 8, TCP_MSS & 0xFF, 1, 3, 3, TCP_WS };
+        memcpy(pkt + sizeof *h + sizeof *s, o, opt = sizeof o);
+        win = free_rx > 65535 ? 65535 : free_rx;            /* (a SYN's own window is never scaled) */
+    }
+    if (flags & TCP_ACK) t->adv = t->rcv_nxt + ((uint32_t)win << t->rcv_ws);
     s->sport = be16(t->lport); s->dport = be16(t->rport);
     s->seq = be32(seq); s->ack = be32((flags & TCP_ACK) ? t->rcv_nxt : 0);
-    s->off = (sizeof *s / 4) << 4; s->flags = flags;
-    s->win = be16((uint16_t)(free_rx > 65535 ? 65535 : free_rx));
+    s->off = (uint8_t)(((sizeof *s + opt) / 4) << 4); s->flags = flags;
+    s->win = be16((uint16_t)win);
     s->csum = 0; s->urg = 0;
-    if (len) memcpy(pkt + sizeof *h + sizeof *s, data, len);
+    if (len) memcpy(pkt + sizeof *h + sizeof *s + opt, data, len);
+    len += opt;
     s->csum = tcp_checksum(t, (uint8_t *)s, sizeof *s + len, true);
     h->ver_ihl = 0x45; h->tos = 0;
     h->len = be16((uint16_t)(sizeof *h + sizeof *s + len));
@@ -540,14 +554,14 @@ static void tcp_emit(struct tcb *t, uint8_t flags, uint32_t seq, const uint8_t *
    once everything's out. Called with tcp_lock held. */
 static void tcp_output(struct tcb *t) {
     if (t->state != TC_EST && t->state != TC_CLOSE_WAIT && t->state != TC_FIN_WAIT1 && t->state != TC_LAST_ACK) return;
-    uint32_t wnd = t->snd_wnd < 8 * TCP_MSS ? t->snd_wnd : 8 * TCP_MSS;
+    uint32_t wnd = t->snd_wnd < 8 * t->mss ? t->snd_wnd : 8 * t->mss;
     if (wnd == 0) wnd = 1;                                   /* (a little probe if they're full) */
     for (;;) {
         size_t sent = t->snd_nxt - t->snd_una;               /* (minus our FIN, if counted) */
         if (t->fin_sent && sent) sent--;
         if (sent >= t->tx_len || sent >= wnd) break;
         size_t n = t->tx_len - sent;
-        if (n > TCP_MSS) n = TCP_MSS;
+        if (n > t->mss) n = t->mss;
         if (n > wnd - sent) n = wnd - sent;
         tcp_emit(t, TCP_ACK | TCP_PSH, t->snd_nxt, t->tx + sent, n);
         t->snd_nxt += (uint32_t)n;
@@ -571,6 +585,50 @@ static void tcp_free(struct tcb *t) {
 
 static void tcp_wake(struct tcb *t) { thread_wake(t); }
 
+/* The options in their SYN: the biggest piece they take, window scaling. */
+static void tcp_options(struct tcb *t, const uint8_t *o, size_t n) {
+    t->mss = 536;                                           /* (what no option means: RFC 9293, 3.7.1) */
+    for (size_t i = 0; i < n && o[i]; ) {
+        if (o[i] == 1) { i++; continue; }
+        if (i + 1 >= n || o[i + 1] < 2 || i + o[i + 1] > n) break;
+        if (o[i] == 2 && o[i + 1] == 4) {
+            uint32_t m = (uint32_t)o[i + 2] << 8 | o[i + 3];
+            t->mss = m < 64 ? 64 : m > TCP_MSS ? TCP_MSS : m;
+        }
+        if (o[i] == 3 && o[i + 1] == 3) { t->snd_ws = o[i + 2] > 14 ? 14 : o[i + 2]; t->rcv_ws = TCP_WS; }
+        i += o[i + 1];
+    }
+}
+
+/* Into the ring, `at` bytes past the last one that came in order. */
+static void ring_put(struct tcb *t, size_t at, const uint8_t *d, size_t n) {
+    size_t w = (t->rx_head + t->rx_len + at) % TCP_RX, first = TCP_RX - w < n ? TCP_RX - w : n;
+    memcpy(t->rx + w, d, first);
+    memcpy(t->rx, d + first, n - first);
+}
+
+/* A piece past a missing one is kept where it belongs, so only the missing
+   one has to come again. */
+static void gap_add(struct tcb *t, uint32_t from, uint32_t to) {
+    for (int i = 0; i < t->ngaps; )                          /* joined with those it touches */
+        if ((int32_t)(from - t->gap[i].to) <= 0 && (int32_t)(t->gap[i].from - to) <= 0) {
+            if ((int32_t)(t->gap[i].from - from) < 0) from = t->gap[i].from;
+            if ((int32_t)(t->gap[i].to - to) > 0) to = t->gap[i].to;
+            t->gap[i] = t->gap[--t->ngaps];
+            i = 0;
+        } else i++;
+    if (t->ngaps < TCP_GAPS) { t->gap[t->ngaps].from = from; t->gap[t->ngaps++].to = to; }   /* (no room: it'll come again) */
+}
+static void gap_join(struct tcb *t) {                       /* what's now next in order */
+    for (int i = 0; i < t->ngaps; )
+        if ((int32_t)(t->gap[i].from - t->rcv_nxt) <= 0) {
+            int32_t more = (int32_t)(t->gap[i].to - t->rcv_nxt);
+            if (more > 0) { t->rx_len += (size_t)more; t->rcv_nxt += (uint32_t)more; t->bytes_in += (uint32_t)more; }
+            t->gap[i] = t->gap[--t->ngaps];
+            i = 0;
+        } else i++;
+}
+
 /* A TCP segment came in (from the network thread). False: not ours. */
 static bool tcp_input(uint32_t src, const uint8_t *seg, size_t len) {
     if (len < sizeof(struct tcp_hdr)) return true;
@@ -592,6 +650,7 @@ static bool tcp_input(uint32_t src, const uint8_t *seg, size_t len) {
     if (t->state == TC_SYN_SENT) {
         if ((fl & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && ack == t->iss + 1) {
             t->rcv_nxt = seq + 1;
+            tcp_options(t, seg + sizeof *s, off - sizeof *s);
             t->snd_una = ack;
             t->snd_wnd = be16(s->win);
             t->state = TC_EST;
@@ -621,15 +680,18 @@ static bool tcp_input(uint32_t src, const uint8_t *seg, size_t len) {
             }
             tcp_wake(t);
         }
-        t->snd_wnd = be16(s->win);
+        t->snd_wnd = (uint32_t)be16(s->win) << t->snd_ws;
     }
     if (dlen || (fl & TCP_FIN)) {
+        int32_t early = (int32_t)(t->rcv_nxt - seq);            /* (starts with bytes we have: only the rest) */
+        if (early > 0 && (size_t)early <= dlen) { data += early; dlen -= (size_t)early; seq += (uint32_t)early; }
         if (seq == t->rcv_nxt && !t->fin_rcvd) {               /* the next piece, in order */
             size_t room = TCP_RX - t->rx_len, n = dlen < room ? dlen : room;
-            for (size_t k = 0; k < n; k++) t->rx[(t->rx_head + t->rx_len + k) % TCP_RX] = data[k];
+            ring_put(t, 0, data, n);
             t->rx_len += n;
             t->rcv_nxt += (uint32_t)n;
             t->bytes_in += (uint32_t)n;
+            gap_join(t);
             if ((fl & TCP_FIN) && n == dlen) {
                 t->rcv_nxt++;
                 t->fin_rcvd = true;
@@ -638,6 +700,9 @@ static bool tcp_input(uint32_t src, const uint8_t *seg, size_t len) {
                 else if (t->state == TC_FIN_WAIT1) t->state = TC_CLOSED;
             }
             tcp_wake(t);
+        } else if (dlen && !t->fin_rcvd && seq - t->rcv_nxt < TCP_RX && seq - t->rcv_nxt + dlen <= TCP_RX - t->rx_len) {
+            ring_put(t, seq - t->rcv_nxt, data, dlen);
+            gap_add(t, seq, seq + (uint32_t)dlen);
         }
         tcp_emit(t, TCP_ACK, t->snd_nxt, NULL, 0);             /* (out of order: says again what we need) */
     }
@@ -690,6 +755,7 @@ int net_connect(uint32_t ip, uint16_t port, int owner) {
     t->iss = (uint32_t)random64();
     t->snd_una = t->iss; t->snd_nxt = t->iss + 1;
     t->rto = TIMER_HZ; t->rto_at = timer_ticks() + t->rto;
+    t->mss = 536;
     t->state = TC_SYN_SENT;
     tcp_emit(t, TCP_SYN, t->iss, NULL, 0);
     /* Wait for the answer (up to about a minute, with the tries above). */
@@ -758,11 +824,17 @@ long net_recv(int h, void *buf, size_t max, uint32_t wait_ms, int owner) {
         if (!mine(h, owner)) { mutex_unlock(&tcp_lock); return -1; }
     }
     size_t n = t->rx_len < max ? t->rx_len : max;
-    bool was_full = TCP_RX - t->rx_len < TCP_MSS;
-    for (size_t k = 0; k < n; k++) b[k] = t->rx[(t->rx_head + k) % TCP_RX];
+    size_t first = TCP_RX - t->rx_head < n ? TCP_RX - t->rx_head : n;
+    memcpy(b, t->rx + t->rx_head, first);
+    memcpy(b + first, t->rx, n - first);
     t->rx_head = (t->rx_head + n) % TCP_RX;
     t->rx_len -= n;
-    if (was_full && t->state != TC_CLOSED) tcp_emit(t, TCP_ACK, t->snd_nxt, NULL, 0);   /* "there's room again" */
+    /* "There's more room than we last said" (RFC 9293, 3.8.6.2.2: once it's two pieces' worth).
+       Not saying so left them with what was free before we read. */
+    uint32_t win = (uint32_t)((TCP_RX - t->rx_len) >> t->rcv_ws);
+    if (win > 65535) win = 65535;
+    if (!t->fin_rcvd && t->state != TC_CLOSED && (int32_t)(t->rcv_nxt + (win << t->rcv_ws) - t->adv) >= 2 * TCP_MSS)
+        tcp_emit(t, TCP_ACK, t->snd_nxt, NULL, 0);
     mutex_unlock(&tcp_lock);
     return (long)n;
 }
@@ -903,7 +975,7 @@ static void network_thread(void *arg) {
     dhcp_start();
     for (;;) {
         size_t n;
-        for (int k = 0; k < 32 && (n = e1000_receive(frame_in, sizeof frame_in)) > 0; k++) {
+        for (int k = 0; k < 512 && (n = e1000_receive(frame_in, sizeof frame_in)) > 0; k++) {
             frames_in++;
             bytes_in += (uint32_t)n;
             if (n < sizeof(struct eth)) continue;

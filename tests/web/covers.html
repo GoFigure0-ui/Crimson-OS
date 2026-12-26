@@ -1,0 +1,45 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Covers</title>
+<style>
+body { margin: 10px; font: 16px monospace; }
+h1 { margin: 0 0 4px; font-size: 16px; }
+.c { float: left; width: 290px; height: 84px; margin: 0 10px 4px 0; }
+.b { position: relative; width: 60px; height: 60px; background: #080; }
+.r { position: absolute; inset: 0; background: #d00; }
+.w { width: 60px; height: 60px; overflow: hidden; }
+.g { background: #080; }
+.t1 { opacity: 0; transition: opacity .3s; }
+.t2 { opacity: 0; transition: all 1s; } .t2::before { content: ""; position: absolute; inset: 0; background: #d00; }
+.t3 { visibility: hidden; &.open { opacity: 1; visibility: visible } }
+.t4 { transform: scale(0); } .t5 { clip-path: circle(0); } .t6 { content-visibility: hidden; } .t7 { transform: scaleY(0); }
+.gone { display: none; }
+.m { position: relative; width: 60px; background: #d00; } .m::after { content: ""; display: block; padding-bottom: 100%; }
+.m img { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cf::after { content: "."; display: block; height: 0; clear: both; visibility: hidden; }
+.fade { opacity: 0; transition: opacity .1s; } .fade.ok { opacity: 1; }
+body > .under { position: fixed; inset: 0; z-index: -1; background: #fff; }
+</style></head>
+<body>
+<div class="under"></div>
+<h1>Covers and shapes (Ed10 V9): every square should be all green, no red anywhere</h1>
+<div class="c">1. opacity: 0 with a transition, around it<div class="b"><div class="t1"><div class="r"></div></div></div></div>
+<div class="c">2. its ::before<div class="b"><div class="t2"></div></div></div>
+<div class="c">3. a nested rule isn't the outer one's<div class="b"><div class="r t3"></div></div></div>
+<div class="c">4. scale(0)<div class="b"><div class="r t4"></div></div></div>
+<div class="c">5. clip-path: circle(0)<div class="b"><div class="r t5"></div></div></div>
+<div class="c">6. content-visibility: hidden<div class="b"><div class="t6"><div class="r"></div></div></div></div>
+<div class="c">7. scaleY(0)<div class="b"><div class="r t7"></div></div></div>
+<div class="c">8. visibility: inherit<div class="b"><div style="visibility: hidden"><div class="r" style="visibility: inherit"></div></div></div></div>
+<div class="c">9. popover<div class="b"><div class="r" popover></div></div></div>
+<div class="c">10. the 12th class<div class="b"><div class="r a b1 c1 d e f h i j k gone"></div></div></div>
+<div class="c">11. a cover before what's on it<div class="b" style="background: none"><div class="r"></div><div class="w g" style="position: relative"></div></div></div>
+<div class="c">12. a square from ::after's 100%<div class="m"><img src="green.png"></div></div>
+<div class="c">13. 50% of its box, twice<div class="w" style="background: #d00"><div class="g" style="padding: 50% 0"></div></div></div>
+<div class="c">14. the old clearfix adds no line<div style="width: 60px; height: 60px; overflow: hidden"><div class="cf"><div class="g" style="float: left; width: 60px; height: 30px"></div></div><div class="g" style="height: 30px"></div></div></div>
+<div class="c">15. faded in once it's loaded<div class="b" style="background: #d00"><img class="fade" src="green.png" width="60" height="60" onload="this.classList.add('ok')"></div></div>
+<div class="c">16. moved off with what it holds<div class="b" style="overflow: hidden"><div style="transform: translateX(-200px); width: 60px; height: 60px"><div class="r"></div></div></div></div>
+<div class="c">17. showPopover()<div class="b" style="background: #d00"><div class="r" style="background: #080" popover id="p17"></div></div></div>
+<div class="c">18. see-through border: a bit darker<div style="width: 44px; height: 44px; border: 8px solid rgba(0,0,0,.1)" class="g"></div></div>
+<div class="c">19. 25% padding, border-box, 60px wide<div style="width: 60px"><div class="g" style="box-sizing: border-box; width: 60px; height: 60px; padding: 0 25%"></div></div></div>
+<script>document.getElementById('p17').showPopover();</script>
+</body></html>

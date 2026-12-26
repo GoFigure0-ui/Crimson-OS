@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Layers</title>
+<style>
+body { margin: 10px; font: 16px monospace; }
+h1 { margin: 0 0 4px; font-size: 16px; }
+.c { float: left; width: 290px; height: 100px; margin: 0 10px 4px 0; }
+.b { position: relative; width: 60px; height: 60px; background: #d00; }
+.g { background: #080; } .r { background: #d00; }
+.f { width: 60px; height: 60px; }
+.a { position: absolute; top: 0; left: 0; }
+</style></head>
+<body>
+<h1>Layers (Ed10 V9): every square should be all green, no red anywhere</h1>
+<div class="c">1. z-index: 2 over 1<div class="b"><div class="a f g" style="z-index: 2"></div><div class="a f r" style="z-index: 1"></div></div></div>
+<div class="c">2. positioned over what follows<div class="b" style="background: none"><div class="g f" style="position: relative"></div><div class="r f" style="margin-top: -60px"></div></div></div>
+<div class="c">3. z-index: -1 goes under<div class="b" style="background: none; z-index: 0"><div class="a f r" style="z-index: -1"></div><div class="f g"></div></div></div>
+<div class="c">4. a 99 inside a 1 stays under a 2<div class="b"><div class="a" style="z-index: 1"><div class="a f r" style="z-index: 99"></div></div><div class="a f g" style="z-index: 2"></div></div></div>
+<div class="c">5. overflow: hidden cuts off<div class="b g" style="overflow: hidden"><div class="g" style="height: 60px"></div><div class="r" style="height: 60px"></div></div></div>
+<div class="c">6. and to the side<div style="overflow: hidden; width: 60px; height: 60px"><div style="width: 200px"><div class="g f" style="float: left"></div><div class="r f" style="float: left"></div></div></div></div>
+<div class="c">7. translate(-100%) out of a cutting box<div class="b g" style="overflow: hidden"><div class="a f r" style="transform: translateX(-100%)"></div></div></div>
+<div class="c">8. centred: 50% and translate(-50%, -50%)<div class="b"><div style="position: absolute; top: 50%; left: 50%; width: 60px; height: 60px; transform: translate(-50%, -50%)" class="g"></div></div></div>
+<div class="c">9. an absolute child escapes its cutting parent<div class="b"><div style="overflow: hidden; height: 5px"><div class="a f g"></div></div></div></div>
+<div class="c">10. max-height with overflow: hidden<div class="b" style="background: none; height: auto; max-height: 60px; overflow: hidden"><div class="g" style="height: 60px"></div><div class="r" style="height: 40px"></div></div></div>
+<div class="c">11. a stand-in stays under its picture<div class="b"><img src="red.png" style="position: absolute; width: 100%"><img src="green.png" width="60" height="60" style="width: 100%"></div></div>
+<div class="c">12. a picture's load event<div class="b" id="b12"><img src="green.png" width="20" height="20" id="i12"></div></div>
+<div class="c">13. clicks go to the top one<div class="b" style="background: none"><div class="a f r" id="top13" style="z-index: 5"></div><div class="a f r" style="z-index: 1"></div></div></div>
+<div class="c">15. pinned to all four sides<div class="b"><div class="g" style="position: absolute; inset: 0"></div></div></div>
+<div class="c">16. margin-left: -60px<div class="b g" style="overflow: hidden"><div class="r f" style="margin-left: -60px"></div></div></div>
+<div class="c">17. an opacity: 0 cover shows nothing<div class="b g"><div class="r" style="position: absolute; inset: 0; opacity: 0; transition: opacity 1s"></div></div></div>
+<div class="c">18. a half see-through black: dark green<div class="b g"><div style="position: absolute; inset: 0; background: rgba(0,0,0,.5)"></div></div></div>
+<div style="position: fixed; top: 0; right: 0; width: 200px; height: 400px; transform: translate(100%)" class="r">14. off the edge</div>
+<script>
+var i = document.getElementById("i12"), before = i.complete;
+i.addEventListener("load", function () { if (!before && i.complete && i.naturalWidth > 0) { document.getElementById("b12").style.background = "#080"; } });
+document.getElementById("top13").onclick = function () { this.className = "a f g"; };
+</script>
+</body></html>

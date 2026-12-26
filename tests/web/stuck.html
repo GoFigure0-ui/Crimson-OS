@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html><head><title>One stuck part</title><style>.ok { color: #080; } .bad { color: #c00; }</style></head><body>
+<h1>One stuck part</h1>
+<p>This page starts five parts in turn, each in a <code>try</code>. The second never ends by itself, and the third (a regular expression) not for years: after 30 seconds, and 5 more, they're stopped, and the others must start all the same. (Esc stops everything.)</p>
+<div id="out"></div>
+<script>
+var parts = {
+    first: function () { return 'started'; },
+    stuck: function () { var n = 0; while (document.body.childElementCount > 0) n++; return 'never'; },
+    regular: function () { return /^(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!') ? 'yes' : 'no'; },
+    third: function () { return 'started'; },
+    fourth: function () { return 'started'; }
+};
+Object.keys(parts).forEach(function (name) {
+    var said, d = document.createElement('p');
+    try { said = parts[name](); } catch (e) { said = 'stopped: ' + e.message; }
+    d.className = name === 'stuck' || name === 'regular' ? (/interrupted/.test(said) ? 'ok' : 'bad') : 'ok';
+    d.textContent = name + ' part ' + said;
+    document.getElementById('out').appendChild(d);
+});
+</script>
+</body></html>

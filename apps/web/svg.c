@@ -103,7 +103,11 @@ static const char *style_value(struct dom_node *n, const char *name, char *buf, 
 }
 static const char *prop(struct dom_node *n, const char *name, char *buf, int max) {
     const char *v = style_value(n, name, buf, max);
-    return v ? v : dom_attr(n, name);
+    if (!v) v = dom_attr(n, name);
+    static char out[4][256];                                         /* (var(): its value; four at a time are enough) */
+    static int at;
+    if (v && strstr(v, "var(")) { at = (at + 1) & 3; v = css_resolve(n, v, out[at], sizeof out[at]); }
+    return v;
 }
 
 /* ---------- Transforms: x' = a x + c y + e, y' = b x + d y + f ---------- */
@@ -439,6 +443,7 @@ struct paint {
     float sw, opacity;
     int evenodd;
     unsigned current;
+    float fill_a, stroke_a;               /* how solid the paint itself is */
 };
 
 struct ctx {
@@ -448,9 +453,17 @@ struct ctx {
     int depth;
 };
 
+static float opacity_of(const char *v) {
+    if (!v) return 1;
+    float f = (float)atof(v);
+    if (strchr(v, '%')) f /= 100;
+    return f < 0 ? 0 : f > 1 ? 1 : f;
+}
+
 /* A colour: none, currentColor, a CSS colour, or url(#gradient) (its
    first stop's colour stands in). */
-static int paint_colour(struct ctx *c, const char *v, unsigned current, unsigned *out) {
+static int paint_colour(struct ctx *c, const char *v, unsigned current, unsigned *out, float *alpha) {
+    *alpha = 1;
     if (!v) return -1;
     while (*v == ' ') v++;
     if (!strncmp(v, "none", 4) || !strncmp(v, "transparent", 11)) return 0;
@@ -462,38 +475,62 @@ static int paint_colour(struct ctx *c, const char *v, unsigned current, unsigned
         if (h) for (h++; *h && *h != ')' && *h != '"' && *h != '\'' && k < 63; ) id[k++] = *h++;
         id[k] = 0;
         struct dom_node *g = k && c->doc ? dom_by_id(c->doc, id) : 0;
+        /* (its most solid stop's colour stands in, as see-through as its stops are on average) */
+        float best = -1, sum = 0;
+        int ns = 0;
         for (struct dom_node *s = g ? g->first : 0; s; s = s->next) {
             if (s->type != DOM_ELEMENT || strcmp(s->tag, "stop")) continue;
             char buf[64];
-            const char *sc = prop(s, "stop-color", buf, sizeof buf);
-            if (sc && css_parse_color(sc, out)) return 1;
+            unsigned col = 0;
+            float a = 1;
+            const struct css_style *ss = s->style;
+            if (ss && ss->stop_k == 2) { col = ss->stop & 0xFFFFFF; a = (255 - (ss->stop >> 24)) / 255.0f; }
+            else {
+                const char *sc = prop(s, "stop-color", buf, sizeof buf);
+                int r = sc ? css_parse_color(sc, &col) : 1;             /* (not said: black) */
+                if (!r) continue;
+                a = r == 2 ? 0 : sc ? (255 - css_see) / 255.0f : 1;
+            }
+            const char *so = prop(s, "stop-opacity", buf, sizeof buf);
+            if (so) a *= opacity_of(so);
+            if (a > best) { best = a; *out = col & 0xFFFFFF; }
+            sum += a; ns++;
         }
+        if (ns) { *alpha = sum / ns; return 1; }
         *out = 0x888888;                                        /* (no stops: grey) */
         return 1;
     }
-    return css_parse_color(v, out) ? 1 : -1;
+    int r = css_parse_color(v, out);
+    if (r == 1) *alpha = (255 - css_see) / 255.0f;
+    return r == 2 ? 0 : r ? 1 : -1;
 }
-
-static float opacity_of(const char *v) {
-    if (!v) return 1;
-    float f = (float)atof(v);
-    if (strchr(v, '%')) f /= 100;
-    return f < 0 ? 0 : f > 1 ? 1 : f;
+/* Fill or stroke: what the styles say (they know style="" too), else the attribute. */
+static int paint_of(struct ctx *c, struct dom_node *n, const char *name, int k, unsigned css, unsigned current, unsigned *out, float *alpha) {
+    char buf[96];
+    *alpha = 1;
+    if (k == 1) return 0;
+    if (k == 3) { *out = current; return 1; }
+    if (k == 2) { *out = css & 0xFFFFFF; *alpha = (255 - (css >> 24)) / 255.0f; return 1; }
+    return paint_colour(c, prop(n, name, buf, sizeof buf), current, out, alpha);
 }
 
 static struct paint inherit_paint(struct ctx *c, struct dom_node *n, struct paint p) {
     char buf[96];
     const char *v;
     unsigned col;
+    float al;
+    const struct css_style *st = n->style;
     if ((v = prop(n, "color", buf, sizeof buf)) && css_parse_color(v, &col)) p.current = col;
     int r;
-    if ((v = prop(n, "fill", buf, sizeof buf)) && (r = paint_colour(c, v, p.current, &col)) >= 0) { p.fill_on = r; if (r) p.fill = col; }
-    if ((v = prop(n, "stroke", buf, sizeof buf)) && (r = paint_colour(c, v, p.current, &col)) >= 0) { p.stroke_on = r; if (r) p.stroke = col; }
-    if ((v = prop(n, "stroke-width", buf, sizeof buf))) p.sw = length(v, c->vbw, p.sw);
+    if ((r = paint_of(c, n, "fill", st ? st->fill_k : 0, st ? st->fill : 0, p.current, &col, &al)) >= 0) { p.fill_on = r; p.fill_a = al; if (r) p.fill = col; }
+    if ((r = paint_of(c, n, "stroke", st ? st->stroke_k : 0, st ? st->stroke : 0, p.current, &col, &al)) >= 0) { p.stroke_on = r; p.stroke_a = al; if (r) p.stroke = col; }
+    if (st && st->stroke_w) p.sw = (st->stroke_w - 1) / 1000.0f;
+    else if ((v = prop(n, "stroke-width", buf, sizeof buf))) p.sw = length(v, c->vbw, p.sw);
     if ((v = prop(n, "fill-opacity", buf, sizeof buf))) p.fill_op = opacity_of(v);
     if ((v = prop(n, "stroke-opacity", buf, sizeof buf))) p.stroke_op = opacity_of(v);
     if ((v = prop(n, "fill-rule", buf, sizeof buf))) p.evenodd = !strncmp(v, "evenodd", 7);
-    if ((v = prop(n, "opacity", buf, sizeof buf))) p.opacity *= opacity_of(v);
+    if (st && st->opacity) p.opacity *= (255 - st->opacity) / 255.0f;
+    else if ((v = prop(n, "opacity", buf, sizeof buf))) p.opacity *= opacity_of(v);
     return p;
 }
 
@@ -505,10 +542,10 @@ static void draw_shape(struct ctx *c, struct outline *o, struct mat m, const str
         o->p[i].y = m.b * x + m.d * y + m.f;
     }
     if (!o->ns) { int keep = o->n; o->n = 0; ol_begin(o); o->n = keep; }     /* (one part, from the start) */
-    if (p->fill_on) fill_outlines(c->cv, o->p, o->starts, o->ns, o->n, p->fill, p->fill_op * p->opacity, p->evenodd);
+    if (p->fill_on) fill_outlines(c->cv, o->p, o->starts, o->ns, o->n, p->fill, p->fill_op * p->fill_a * p->opacity, p->evenodd);
     if (p->stroke_on && p->sw > 0) {
         float s = sqrtf(fabsf(m.a * m.d - m.b * m.c));
-        stroke_outlines(c->cv, o->p, o->starts, o->ns, o->n, p->sw * s, p->stroke, p->stroke_op * p->opacity);
+        stroke_outlines(c->cv, o->p, o->starts, o->ns, o->n, p->sw * s, p->stroke, p->stroke_op * p->stroke_a * p->opacity);
     }
 }
 
@@ -534,6 +571,7 @@ static void draw_node(struct ctx *c, struct dom_node *n, struct mat m, struct pa
     char buf[64];
     const char *disp = prop(n, "display", buf, sizeof buf);
     if (disp && !strncmp(disp, "none", 4)) return;
+    if (n->style && n->style->display == D_NONE) return;
     const char *vis = prop(n, "visibility", buf, sizeof buf);
     if (vis && !strncmp(vis, "hidden", 6)) return;
     p = inherit_paint(c, n, p);
@@ -679,7 +717,9 @@ struct web_image *svg_render(struct dom_node *svg, struct dom_node *doc, int w, 
         svg_natural_size(svg, &nw, &nh);
         if (nw > 0 && nh > 0) { m.a = (float)w / nw; m.d = (float)h / nh; c.vbw = (float)nw; c.vbh = (float)nh; }
     }
-    struct paint p = { 1, 0x000000, 1, 0, 0, 1, 1, 1, 0, colour };
+    struct paint p = { 1, 0x000000, 1, 0, 0, 1, 1, 1, 0, colour, 1, 1 };
+    for (struct dom_node *a = svg->parent; a && a->type == DOM_ELEMENT; a = a->parent)      /* (fill is passed down: .icon { fill: red } on what holds it) */
+        if (a->style && a->style->fill_k) { p.fill_on = a->style->fill_k != 1; p.fill = a->style->fill_k == 3 ? colour : a->style->fill & 0xFFFFFF; break; }
     p = inherit_paint(&c, svg, p);
     draw_children(&c, svg, m, p);
     free(cv.cov);

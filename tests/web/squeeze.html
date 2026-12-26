@@ -1,0 +1,31 @@
+<!doctype html><title>squeeze</title>
+<style>
+body { margin: 8px; font-size: 16px; background: #fff }
+.g { display: grid; margin: 4px 0; background: #eee }
+.g > * { background: #cde }
+.wide { width: 900px; background: #fc9 }
+.moved { transform: translateX(0) }
+.menu { position: fixed; top: 300px; left: 700px; width: 300px; background: #cfc }
+</style>
+<p>(Ed10 V9) Boxes that have to be squeezed, or mustn't be. Each line below must say ok; the title counts the wrong ones.</p>
+<div style="width:300px"><table border=1><tr><th id=t1><span>Manufacturing</span><th id=t2><span>Constitution</span><th>Unemployment<th>Legislature</table></div>
+<div class=g style="grid-auto-flow:column;gap:16px;overflow-x:auto"><div id=s1 style="width:200px">Card one</div><div id=s2 style="width:200px">Card two</div><div style="width:200px">Card</div><div style="width:200px">Card</div><div style="width:200px">Card</div><div style="width:200px">Card</div><div style="width:200px">Card</div><div style="width:200px">Card</div></div>
+<div style="display:flex"><div class=g id=m style="grid-template-columns:repeat(3,minmax(200px,300px))"><div>A</div><div>B</div><div>C</div></div><div id=next>Next thing</div></div>
+<div class=g style="grid-template-columns:auto auto auto"><div style="grid-column:1/-1">One long line over all three of the columns, which used to give nearly the whole of its width to the first of them, so that the other two were squeezed at the right edge of the page</div><div id=a1>One</div><div>Two</div><div id=a3>Three</div></div>
+<div class=g style="grid-template-columns:repeat(3,1fr)"><div id=f1 style="overflow:hidden"><div class=wide>a wide strip in a box that cuts it</div></div><div>Second</div><div id=f3>Third</div></div>
+<div class=g style="grid-template-columns:3fr 1fr"><div style="min-width:0"><pre style="overflow:auto">a_long_line_of_code_a_long_line_of_code_a_long_line_of_code_a_long_line_of_code_a_long_line_of_code_a_long_line_of_code_a_long_line_of_code_a_long_line_of_code_a_long_line_of_code</pre></div><div id=side>side bar</div></div>
+<p>Words <span class=moved>in a line<span class=menu id=n1>Must show (1)</span></span></p>
+<div class=moved style="height:120px"><div style="position:relative;height:20px"><div class=menu id=n2 style="top:0;height:100%">As tall as the box around (2)</div></div></div>
+<pre id=out></pre>
+<script>
+var bad = 0, out = document.getElementById('out');
+function R(i) { return document.getElementById(i).getBoundingClientRect(); }
+function t(name, good, was) { if (!good) bad++; out.textContent += (good ? 'ok     ' : 'WRONG  ') + name + (good ? '' : ' (' + was + ')') + '\n'; document.title = bad + ' wrong'; }
+t('strip of cards: side by side', R('s2').left - R('s1').left >= 200, R('s2').left - R('s1').left);
+t('minmax() in a flex row: as wide as its columns', R('next').left >= R('m').left + 600, R('next').left);
+t('a line over three auto columns: shared', R('a1').width > 200 && R('a3').width > 200, R('a1').width + ', ' + R('a3').width);
+t('1fr with overflow: hidden: a third', Math.abs(R('f1').width - R('f3').width) < 4, R('f1').width + ', ' + R('f3').width);
+t('min-width: 0 round a long line: the side bar keeps its share', R('side').width > 200, R('side').width);
+t('fixed, in moved words: still there', R('n1').width === 300, R('n1').width);
+t('fixed, in a moved box: against that box', R('n2').height === 120, R('n2').height);
+</script>

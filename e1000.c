@@ -54,7 +54,7 @@
 #define TX_RS   0x08
 #define DESC_DD 0x01                 /* "done" */
 
-#define NDESC 32
+#define NDESC 256
 #define BUFSZ 2048
 
 struct rx_desc { uint64_t addr; uint16_t length, csum; uint8_t status, errors; uint16_t special; } __attribute__((packed));

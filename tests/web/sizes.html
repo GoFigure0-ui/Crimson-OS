@@ -1,0 +1,39 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Sizes and rows</title>
+<style>
+body { margin: 10px; font: 16px monospace; }
+h1 { margin: 0 0 4px; font-size: 16px; }
+.case p { margin: 3px 0 2px; padding: 2px 6px; color: #fff; background: #777; }
+.case p.ok { background: #080; } .case p.bad { background: #b00; }
+.box { width: 400px; background: #ddd; }
+.box i { display: block; background: #68c; }
+.bb i { box-sizing: border-box; width: 200px; height: 20px; padding: 0 20px; border: 2px solid #000; }
+.cb i { width: 200px; height: 20px; padding: 0 20px; }
+.inh { box-sizing: border-box; } .inh i { box-sizing: inherit; width: 200px; height: 20px; padding-left: 50px; }
+.mx i { box-sizing: border-box; max-width: 150px; height: 20px; padding: 0 20px; }
+.fx { display: flex; } .fx i { box-sizing: border-box; flex: 0 0 50%; height: 20px; padding: 0 10px; }
+.fw { display: flex; } .fw i { box-sizing: border-box; width: 50%; height: 20px; padding: 0 10px; flex-shrink: 0; }
+.menu { text-align: center; white-space: nowrap; } .menu ul { display: inline-block; margin: 0; padding: 0; } .menu li { display: inline-block; } .menu a { display: block; padding: 8px; }
+.ib b { display: inline-block; background: #fc8; } .ib i { width: 60px; height: 14px; }
+.cen { text-align: center; } .cen b { display: inline-block; width: 100px; height: 16px; background: #fc8; }
+.if b { display: inline-flex; gap: 10px; background: #fc8; } .if i { width: 30px; height: 14px; }
+
+</style></head>
+<body>
+<h1>Sizes and rows (Ed10 V9): every line should be green</h1>
+<div class="case" data-want="0,0,200,20"><p>1. border-box: 200px wide with its padding and border</p><div class="box bb"><i></i></div></div>
+<div class="case" data-want="0,0,240,20"><p>2. without it, the padding is added</p><div class="box cb"><i></i></div></div>
+<div class="case" data-want="0,0,200,20"><p>3. box-sizing: inherit</p><div class="box inh"><i></i></div></div>
+<div class="case" data-want="0,0,150,20"><p>4. border-box and max-width</p><div class="box mx"><i></i></div></div>
+<div class="case" data-want="0,0,200,20;200,0,200,20"><p>5. flex: 0 0 50% twice, with padding: one line</p><div class="box fx"><i></i><i></i></div></div>
+<div class="case" data-want="0,0,200,20;200,0,200,20"><p>6. width: 50% twice in a flex box, with padding</p><div class="box fw"><i></i><i></i></div></div>
+<div class="case" data-want="row" data-of="a"><p>7. BBC's menu: inline-blocks in a centred inline-block</p><div class="box menu"><ul><li><div><a>US</a></div></li><li><div><a>UK</a></div></li><li><div><a>Africa</a></div></li></ul></div></div>
+<div class="case" data-want="0,0,60,14"><p>8. an inline-block is as wide as what is in it</p><div class="box ib"><b><i></i></b></div></div>
+<div class="case" data-want="100,0,100,16;200,0,100,16"><p>9. two centred inline-blocks</p><div class="box cen"><b></b><b></b></div></div>
+<div class="case" data-want="0,?,30,14;40,?,30,14" data-of="i"><p>10. inline-flex: side by side, with a gap</p><div class="box if"><b><i></i><i></i></b></div></div>
+<div class="case" data-want="0,0,40,30;40,10,50,10" data-of="img, b"><p>11. a picture and a box right inside a flex box show</p><div class="box" style="display: flex; align-items: center"><img src="green.png" width="40" height="30"><b style="width: 50px; height: 10px; background: #fc8"></b></div></div>
+<div class="case" data-want="0,0,300,?;300,0,100,?" data-of="input, button"><p>12. an input that grows beside a button</p><div class="box" style="display: flex"><input style="flex: 1"><button style="width: 100px">Go</button></div></div>
+<div class="case" data-want="5,?,32,32" data-of="svg"><p>13. an icon in an inline-flex link</p><div class="box" style=""><a style="display: inline-flex; padding: 5px"><svg width="32" height="32"><rect width="32" height="32" fill="green"/></svg></a></div></div>
+<div class="case" data-want="10,5,40,30;60,0,50,10" data-of="img, b"><p>14. a picture with margins in a flex box</p><div class="box" style="display: flex"><img src="green.png" width="40" height="30" style="margin: 5px 10px"><b style="width: 50px; height: 10px; background: #fc8"></b></div></div>
+<script src="place.js"></script>
+</body></html>

@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Live lists</title>
+<style>body { margin: 10px; font: 16px monospace; } p { margin: 0; } .ok { color: #080; } .no { color: #d00; } #work { width: 300px; }
+#t { width: 300px; overflow: hidden; } #t i { display: block; width: 100px; height: 50px; }</style></head>
+<body><h1>Live lists (Ed10 V9): every line should say ok</h1><div id="out"></div><div id="work"></div><div id="t"><i></i><i></i></div>
+<script>
+var work = document.getElementById('work'), out = document.getElementById('out'), t = document.getElementById('t');
+function fresh(n) { work.innerHTML = '<ul id=a>' + Array(n + 1).join('<li class="x y">i</li>') + '</ul><ul id=b></ul>'; return [document.getElementById('a'), document.getElementById('b')]; }
+function test(name, f) {
+    var r;
+    try { r = f(fresh(5)); } catch (e) { r = String(e); }
+    var p = document.createElement('p');
+    p.className = r === true ? 'ok' : 'no';
+    p.textContent = (r === true ? 'ok   ' : 'NO   ') + name + (r === true ? '' : ': ' + r);
+    out.appendChild(p);
+}
+// (every loop gives up after 50 rounds)
+test('moving children[0] until two are left', function (u) { var c = u[0].children, k = 0; while (u[0].childElementCount > 2 && k++ < 50) u[1].append(c[0]); return u[0].childElementCount === 2 && u[1].childElementCount === 3 || k; });
+test('removing children[0]', function (u) { var c = u[0].children, k = 0; while (c.length && k++ < 50) c[0].remove(); return k === 5 || k; });
+test('childNodes and removeChild', function (u) { var c = u[0].childNodes, k = 0; while (c.length && k++ < 50) u[0].removeChild(c[c.length - 1]); return k === 5 || k; });
+test('getElementsByTagName', function (u) { var c = u[0].getElementsByTagName('LI'), k = 0; while (c.length && k++ < 50) u[1].appendChild(c[0]); return k === 5 || k; });
+test('getElementsByClassName', function (u) { var c = work.getElementsByClassName('y x'), k = 0; while (c.length && k++ < 50) c[0].classList.remove('x'); return k === 5 || k; });
+test('outerHTML', function (u) { u[0].lastElementChild.outerHTML = '<li id=new>n</li><li>m</li>'; return u[0].children.length === 6 && document.getElementById('new') === u[0].children[4] || u[0].innerHTML; });
+test('item, namedItem, index past the end', function (u) { var c = u[0].children; c[1].id = 'second'; return c.item(1) === c[1] && c.item(9) === null && c.namedItem('second') === c[1] && c[9] === undefined; });
+test('the same object, instanceof, iteration', function (u) { var c = u[0].children, n = 0; for (var x of c) n++; return c === u[0].children && c instanceof HTMLCollection && u[0].childNodes instanceof NodeList && n === 5 && Array.from(c).length === 5 && [].slice.call(c, 1).length === 4 && [...u[0].childNodes].length === 5; });
+test('querySelectorAll stays as it was', function (u) { var c = u[0].querySelectorAll('li'); u[0].innerHTML = ''; return c.length === 5 && c instanceof NodeList; });
+test('an empty 100x50 box measures so', function () { var i = t.children[0]; return i.offsetWidth === 100 && i.offsetHeight === 50 || i.offsetWidth + 'x' + i.offsetHeight; });
+test('measured again after a change', function (u) { var h = work.offsetHeight; work.style.height = (h + 120) + 'px'; var g = work.offsetHeight; work.style.height = ''; return g === h + 120 || h + ' then ' + g; });
+test('growing until tall enough', function (u) { var k = 0; while (u[1].offsetHeight < 100 && k++ < 50) { var l = document.createElement('li'); l.textContent = 'more'; u[1].appendChild(l); } return k > 2 && k < 10 || k; });
+test('class fields named complete', function () { class X extends HTMLElement { constructor() { super(); this.complete = false; } } customElements.define('x-y', X); return document.createElement('x-y').complete === false; });
+work.innerHTML = '';
+document.title = document.querySelectorAll('.no').length + ' wrong';
+</script></body></html>

@@ -358,6 +358,7 @@ struct JSRuntime {
     struct JSStackFrame *current_stack_frame;
 
     JSInterruptHandler *interrupt_handler;
+    int interrupt_kind; /* Crimson OS: what it said last */
     void *interrupt_opaque;
 
     JSHostPromiseRejectionTracker *host_promise_rejection_tracker;
@@ -7858,7 +7859,8 @@ static JSValue JS_ThrowTypeErrorInvalidClass(JSContext *ctx, int class_id)
 static void JS_ThrowInterrupted(JSContext *ctx)
 {
     JS_ThrowInternalError(ctx, "interrupted");
-    JS_SetUncatchableException(ctx, TRUE);
+    if (ctx->rt->interrupt_kind != 2) /* Crimson OS: 2 = the script may catch it */
+        JS_SetUncatchableException(ctx, TRUE);
 }
 
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
@@ -7866,7 +7868,8 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
     JSRuntime *rt = ctx->rt;
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
     if (rt->interrupt_handler) {
-        if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
+        rt->interrupt_kind = rt->interrupt_handler(rt, rt->interrupt_opaque);
+        if (rt->interrupt_kind) {
             JS_ThrowInterrupted(ctx);
             return -1;
         }
@@ -22709,6 +22712,12 @@ static JSAtom parse_ident(JSParseState *s, const uint8_t **pp,
 }
 
 
+/* Crimson OS: called now and then while a script is read (compiled), so the
+   Browser can scroll the page meanwhile. It must not run any JavaScript. */
+void (*js_read_breathe)(void);
+static unsigned js_read_steps;
+#define JS_READ_BREATHE(every) do { if (!(++js_read_steps & (every)) && js_read_breathe) js_read_breathe(); } while (0)
+
 static __exception int next_token(JSParseState *s)
 {
     const uint8_t *p;
@@ -22719,6 +22728,7 @@ static __exception int next_token(JSParseState *s)
     if (js_check_stack_overflow(s->ctx->rt, 0)) {
         return js_parse_error(s, "stack overflow");
     }
+    JS_READ_BREATHE(1023);
 
     free_token(s, &s->token);
 
@@ -23366,6 +23376,7 @@ static __exception int json_next_token(JSParseState *s)
     if (js_check_stack_overflow(s->ctx->rt, 0)) {
         return js_parse_error(s, "stack overflow");
     }
+    JS_READ_BREATHE(1023);
 
     free_token(s, &s->token);
 
@@ -35913,7 +35924,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
     BOOL strip_var_debug;
-    
+
+    JS_READ_BREATHE(63);
     /* recompute scope linkage */
     for (scope = 0; scope < fd->scope_count; scope++) {
         fd->scopes[scope].first = -1;
@@ -43193,6 +43205,33 @@ exception:
     return 0;
 }
 
+/* Crimson OS: a merge sort, for as few comparisons as can be (each may be a
+   call of the page's own function): n - 1 if the array is in order already.
+   tmp: room for (n + 1) / 2 slots. */
+static void js_array_merge(ValueSlot *a, size_t n, ValueSlot *tmp, struct array_sort_context *psc)
+{
+    size_t half = (n + 1) / 2, i, j, k;
+    if (n < 2 || psc->exception)
+        return;
+    js_array_merge(a, half, tmp, psc);
+    js_array_merge(a + half, n - half, tmp, psc);
+    if (psc->exception || js_array_cmp_generic(&a[half - 1], &a[half], psc) <= 0)
+        return;
+    memcpy(tmp, a, half * sizeof(*a));
+    if (half >= 8 && js_array_cmp_generic(&tmp[0], &a[n - 1], psc) > 0 && !psc->exception) {
+        memmove(a, a + half, (n - half) * sizeof(*a)); /* it was backwards */
+        memcpy(a + n - half, tmp, half * sizeof(*a));
+        return;
+    }
+    for (i = 0, j = half, k = 0; i < half; k++) {
+        /* (after an exception every answer is 0: nothing is lost) */
+        if (j < n && js_array_cmp_generic(&tmp[i], &a[j], psc) > 0)
+            a[k] = a[j++];
+        else
+            a[k] = tmp[i++];
+    }
+}
+
 static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
@@ -43238,7 +43277,13 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
         array[pos].pos = i;
         pos++;
     }
-    rqsort(array, pos, sizeof(*array), js_array_cmp_generic, &asc);
+    if (pos > 1) {
+        ValueSlot *tmp = js_malloc(ctx, (pos + 1) / 2 * sizeof(*tmp));
+        if (!tmp)
+            goto exception;
+        js_array_merge(array, pos, tmp, &asc);
+        js_free(ctx, tmp);
+    }
     if (asc.exception)
         goto exception;
 
@@ -47781,7 +47826,7 @@ int lre_check_timeout(void *opaque)
     JSContext *ctx = opaque;
     JSRuntime *rt = ctx->rt;
     return (rt->interrupt_handler && 
-            rt->interrupt_handler(rt, rt->interrupt_opaque));
+            (rt->interrupt_kind = rt->interrupt_handler(rt, rt->interrupt_opaque)));
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)

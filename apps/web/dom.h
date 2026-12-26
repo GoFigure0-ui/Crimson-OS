@@ -7,11 +7,13 @@
 #ifndef DOM_H
 #define DOM_H
 
-enum { DOM_DOCUMENT, DOM_ELEMENT, DOM_TEXT };
+enum { DOM_DOCUMENT, DOM_ELEMENT, DOM_TEXT, DOM_COMMENT };   /* (Ed10 V9: comments: React finds its places by them; text holds what's in one) */
 
 struct dom_attr { char *name, *value; };
 struct css_style;
 struct web_image;
+
+struct dom_drawn { int x0, y0, x1, y1, cx, cy, corner; };    /* (Ed10 V9) around all that's drawn in it; its own corner */
 
 struct dom_node {
     int type;
@@ -30,6 +32,19 @@ struct dom_node {
     void *js;                             /* JavaScript's handle on it */
     int mmin, mmax; unsigned mgen;        /* (layout.c: its measured widths, and for which layout) */
     unsigned flags;
+    /* (Ed10 V9) Its ::before and ::after boxes (0 = none): elements of their own (generated = 1), not in the
+       tree; layout.c puts them in while it lays the page out. on: whether each shows now. */
+    struct dom_node *gen[2];
+    unsigned char gen_on[2], generated;
+    int cq_w, cq_used;                    /* (Ed10 V9) as a container: its width as laid out, and as the styles took it to be */
+    unsigned char cq_dep, cq_moved, cq_in, cq_new;   /* some @container rule is about it; (container) an answer changed; inside such a one; its style came out different */
+    unsigned char redo;                   /* (css.c) scripts changed it: 1 its style is to be worked out again, 2 and that of all in it; 4 children came or went, so the others' places changed */
+    unsigned char hid, hid_inline; const char *hid_by;   /* (css.c, for the report) what hid it */
+    unsigned long long bits;              /* (css.c) its tag, id and classes, as bits */
+    int box_w, box_h;                     /* (layout.c) a block's size, for scripts that measure it (0: not a block, or not there) */
+    unsigned svg_run, svg_key;            /* (paint.c) an <svg>: when its paint was last looked at, and what it was */
+    struct dom_drawn drawn;               /* (browser.c, for scripts that measure) */
+    int ord;                              /* (layout.c) its place in the page, for layers that tie */
     int static_item;                      /* (layout.c, Ed9 V3.3) an absolute box's place in the flow: an item number + 1 */
 };
 

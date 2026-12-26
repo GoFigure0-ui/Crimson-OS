@@ -22,7 +22,9 @@ struct paint_view {
     const struct paint_mark *marks;
     int nmarks;
     int dark;
+    int still;                       /* (Ed10 V9) drawn in the middle of other work: an <svg> isn't drawn anew (paint_missed says one was wanted) */
 };
+extern int paint_missed;
 
 void paint_page(struct paint_target *t, const struct layout *L, const struct paint_view *v);
 

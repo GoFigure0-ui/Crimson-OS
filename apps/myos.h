@@ -77,6 +77,7 @@ void lock_give(struct lock *l);
 /* Time */
 void sleep_ms(long ms);
 long uptime_ms(void);
+long asked_ms(void);      /* how long this program has waited for the user to answer "allow the internet?" */
 
 /* Memory */
 void *malloc(long size);             /* 0 if there's no more */

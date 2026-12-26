@@ -1,0 +1,22 @@
+<!doctype html><title>keys</title>
+<style>pre{font:13px monospace;margin:4px 0} .ok{color:green} .bad{color:red}</style>
+<form id=f action="/got"><textarea id=ta name=q rows=1></textarea> <input id=one name=one> <button id=b name=btn value=go type=submit>Send</button></form>
+<label id=lb><input type=checkbox id=cb name=cb> tick me</label>
+<pre id=out></pre><pre id=log></pre>
+<script>
+var L=[], sent=0;
+function log(s){ L.push(s); document.getElementById('log').textContent=L.slice(-14).join('\n'); }
+var ta=document.getElementById('ta'), one=document.getElementById('one'), f=document.getElementById('f'), cb=document.getElementById('cb');
+'keydown keypress keyup beforeinput input change focusin focusout'.split(' ').forEach(function(t){
+  document.addEventListener(t,function(e){ log(t+' '+(e.target.id||e.target.tagName)+' key='+e.key+' code='+e.code+' kc='+e.keyCode+' cc='+e.charCode+' sh='+e.shiftKey+' '+(e.inputType||'')+' '+(e.data||'')+' v='+(e.target.value===undefined?'':JSON.stringify(e.target.value))+' act='+(document.activeElement&&(document.activeElement.id||document.activeElement.tagName))); });
+});
+// React's way: its own value/checked on the element, over the prototype's
+function track(n,k){ var d=Object.getOwnPropertyDescriptor(n.constructor.prototype,k); if(!d||!d.get){ log('NO TRACKER for '+k); return null; } var cur=''+n[k];
+  Object.defineProperty(n,k,{configurable:true,get:function(){return d.get.call(this)},set:function(v){cur=''+v;d.set.call(this,v)}});
+  return function(){ var v=''+n[k]; if(v===cur) return false; cur=v; return true; }; }
+var tc=track(cb,'checked'), tv=track(one,'value');
+cb.addEventListener('click',function(){ log('REACT checkbox onChange='+(tc?tc():'?')+' checked='+cb.checked); });
+one.addEventListener('input',function(){ log('REACT text onChange='+(tv?tv():'?')); });
+ta.addEventListener('keydown',function(e){ if(e.key==='Enter'&&!e.shiftKey){ e.preventDefault(); log('enter: requestSubmit='+typeof f.requestSubmit); f.requestSubmit(); } });
+f.addEventListener('submit',function(e){ log('submit by '+(e.submitter&&e.submitter.id)+' cancelable='+e.cancelable); if(!/send/.test(one.value)) e.preventDefault(); });
+</script>

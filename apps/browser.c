@@ -65,7 +65,7 @@ struct kept_sheet { char *url, *text; long len; };   /* (Ed10 V5) a linked style
 struct tab {
     char url[1100], title[160], base[1100];
     struct dom_node *dom;
-    struct css_sheet *css;
+    struct css_sheet *css, **css_old; int ncss_old;   /* (Ed10 V9) old: the ones before, which what's laid out may still point to */
     struct layout lay;
     int laid_w, awake, edited, internal, images;
     long scroll, keep;                     /* keep: where it was scrolled to, while asleep */
@@ -77,6 +77,7 @@ struct tab {
     struct kept_sheet *kept; int nkept;    /* (Ed10 V5) its linked stylesheets, to read again without fetching */
     int sheets_due;                        /* (Ed10 V5) a script changed a <style> or <link>: read the styles again */
     char load_status[300];                 /* (Ed10 V5) the bottom line as loading left it, while scripts run */
+    int refer;                             /* (Ed10 V9) how far its requests may say they're for this page (web_referrer) */
     long gen;                              /* (Ed10 V7) which page this is (new each time one is freed) */
     long pic_ms, pic_kb;
     char **hist; int hist_n, hist_at, hist_room;
@@ -89,6 +90,8 @@ struct tab {
     long mem_kb, js_kb, taken_kb;
     long ping_at;                          /* (Ed10 V8) when it was asked to answer (0 = it has) */
     int stopped_by_you;                    /* (Ed10 V8) you stopped it: it wasn't answering */
+#define KEYS_KEPT 64
+    int keys[KEYS_KEPT], nkeys, key_turn;  /* (Ed10 V9) the keys passed to it lately, and how often it has given them back (typing with nothing chosen: the address bar's) */
 };
 static struct tab **tabs;
 static int ntabs, cur, first_tab;
@@ -333,8 +336,49 @@ static struct msg *q_take_if(int (*want)(struct msg *)) {
     }
     return 0;
 }
+/* (Ed10 V9) What the page was doing while it couldn't answer you, for about:page. work(what) says what comes
+   next, and returns what it was; tab_pump, which hears you, closes the account. */
+enum { W_REST, W_SCRIPT, W_READ, W_STYLE, W_LAYOUT, W_SHEETS, W_DRAW, W_NET, W_N };
+static const char *const work_names[W_N] = { "other things", "running scripts", "reading scripts", "working out styles", "laying out", "reading stylesheets", "drawing", "waiting for the network" };
+static int working; static long work_at, work_ms[W_N], work_all[W_N], heard_at;
+static struct deaf { long ms, at; long did[W_N]; char who[100]; } deafs[4];
+static long wheel_worst, wheel_late, wheel_n;           /* a turn of the wheel: how long the slowest waited; how many waited over 1/4 s; of how many */
+static int work(int what) {
+    int was = working;
+    long now = uptime_ms();
+    work_ms[was] += now - work_at; work_all[was] += now - work_at;
+    working = what; work_at = now;
+    return was;
+}
+static long page_at;                                                  /* the page came */
+static long size_at, size_heard, size_shown, size_styled, size_told, size_done, size_work[W_N];   /* the window's last new size: when it was given, and what came of it */
+static int style_all, style_some, sheets_all, sheets_new; static long style_all_ms, style_some_ms;   /* how often styles were worked out, and stylesheets read */
+static void deafs_none(void) { style_all = style_some = sheets_all = sheets_new = 0; style_all_ms = style_some_ms = 0; page_at = uptime_ms(); size_at = 0; memset(deafs, 0, sizeof deafs); memset(work_all, 0, sizeof work_all); wheel_worst = wheel_late = wheel_n = 0; }
+static void heard(void) {
+    work(working);
+    long ms = 0;
+    for (int i = 1; i < W_N; i++) ms += work_ms[i];
+    if (ms >= 200) {
+        int k = 0;
+        for (int i = 1; i < 4; i++) if (deafs[i].ms < deafs[k].ms) k = i;
+        if (ms > deafs[k].ms) {
+            deafs[k].ms = ms; deafs[k].at = work_at;
+            memcpy(deafs[k].did, work_ms, sizeof work_ms);
+            snprintf(deafs[k].who, sizeof deafs[k].who, "%s", js_running());
+        }
+    }
+    memset(work_ms, 0, sizeof work_ms);
+    heard_at = work_at;
+}
+static void wheel_took(struct msg *m) {
+    long ms = (long)(unsigned)((unsigned)uptime_ms() - (unsigned)m->b);
+    wheel_n++;
+    if (ms > 250) wheel_late++;
+    if (ms > wheel_worst) wheel_worst = ms;
+}
 static void tab_pump(void) {
     int gone;
+    heard();
     struct msg *m;
     while ((m = get_msg(0, &gone))) {
         if (m->type == M_PING) { struct msg pong = { T_PONG, 0, 0, 0, 0 }; chan_send(0, &pong, (long)sizeof pong); free(m); continue; }   /* (at once: loading, scripts, anywhere) */
@@ -359,6 +403,33 @@ static int escape_waiting(void) {
     tab_pump();
     struct msg *m = q_take_if(is_escape);
     if (m) { free(m); return 1; }
+    return 0;
+}
+
+/* (Ed10 V9) A wheel's steps, waiting to be scrolled. What you turned while the page couldn't answer goes no
+   further than a screen: it used to be gone through all at once. */
+static int is_wheel(struct msg *m) { return m->type == M_EVENT && m->len >= (long)sizeof(struct event) && ((struct event *)MSG_DATA(m))->type == EVENT_WHEEL; }
+static int is_first_wheel(struct msg *m) { static int blocked; if (m == q_first->m) blocked = 0; if (blocked) return 0;
+    if (is_wheel(m)) return 1;
+    int t = m->type == M_EVENT && m->len >= (long)sizeof(struct event) ? ((struct event *)MSG_DATA(m))->type : -1;
+    if (m->type != M_REPLY && t != EVENT_MOUSE_MOVE && t != EVENT_MOUSE_UP) blocked = 1;     /* (a click before it is for the page as it stands) */
+    return 0; }
+static long wheel_waiting(void) {
+    long steps = 0;
+    for (struct msg *m; q_first && (m = q_take_if(is_first_wheel)); ) { steps += ((struct event *)MSG_DATA(m))->key; wheel_took(m); free(m); }
+    return steps;
+}
+
+/* (Ed10 V9) Only where the mouse is now matters, not each place it passed: on a busy page, whose timers run between
+   one thing you do and the next, a click waited behind them all (17 s, once). */
+static int is_move(struct msg *m) { return m->type == M_EVENT && m->len >= (long)sizeof(struct event) && ((struct event *)MSG_DATA(m))->type == EVENT_MOUSE_MOVE; }
+static struct msg *newest_move(struct msg *m) {
+    while (is_move(m) && q_first && is_move(q_first->m)) { free(m); m = q_take(); }
+    return m;
+}
+/* Is a click or a key next? */
+static int press_next(void) {
+    for (struct queued *e = q_first; e; e = e->next) if (is_input(e->m) && !is_move(e->m) && !is_wheel(e->m)) return 1;
     return 0;
 }
 
@@ -408,17 +479,22 @@ static long max_scroll(void) { long m = (long)T->lay.height + 16 - view_h(); ret
 static void keep_in_range(void) { if (T->scroll > max_scroll()) T->scroll = max_scroll(); if (T->scroll < 0) T->scroll = 0; }
 
 static void draw_scrollbar(void);
+static int breathing;                                      /* (Ed10 V9) in the middle of other work (breathe) */
+static long drawn_scroll; static unsigned lays, drawn_lay;   /* (Ed10 V9) what the picture shows: which layout, scrolled how far */
 static void draw_page(void) {
+    int was = work(W_DRAW);
     keep_in_range();
+    drawn_scroll = T->scroll; drawn_lay = lays;
     struct paint_target t = { pic.width, pic.height, pic.pixels };
     struct paint_view v;
     memset(&v, 0, sizeof v);
     v.x = 0; v.y = page_y; v.w = view_w(); v.h = view_h(); v.scroll = (int)T->scroll; v.font = font;
-    v.hover = hover; v.focus = focus == F_FIELD ? field : 0; v.chosen = chosen; v.dark = set.dark;
+    v.hover = hover; v.focus = focus == F_FIELD ? field : 0; v.chosen = chosen; v.dark = set.dark; v.still = breathing;
     if (focus == F_FIND) { v.marks = finds; v.nmarks = nfinds; }
     if (T->awake && T->dom) paint_page(&t, &T->lay, &v);
     else { block(0, page_y, view_w(), view_h(), set.dark ? 0 : 0xFFFFFF); text_at(12, page_y + 8, "Loading...", 0x888888, 20); }
     draw_scrollbar();
+    work(was);
 }
 
 static void draw_scrollbar(void) {
@@ -546,13 +622,17 @@ static void draw_all(void) {
 /* (Ed10 V7) After a scroll from `was`: what's already drawn is moved, and only
    the newly shown strip is painted (a page with fixed parts is drawn whole:
    they stay put while the rest moves). */
-static void draw_scrolled(long was) {
-    long dy = T->scroll - was;
+static void draw_scrolled(void) {
+    long dy = T->scroll - drawn_scroll;                         /* (a script may have moved it, or had the page laid out, since) */
     int h = view_h(), w = view_w();
-    if (!dy) return;
-    int whole = !T->awake || !T->dom || focus == F_FIND || dy >= h || -dy >= h;
-    for (int i = 0; !whole && i < T->lay.n; i++) if (T->lay.items[i].flags & LF_FIXED) whole = 1;
+    if (!dy && lays == drawn_lay) return;
+    int whole = lays != drawn_lay || !T->awake || !T->dom || focus == F_FIND || dy >= h || -dy >= h;
+    for (int i = 0; !whole && i < T->lay.n; i++) {
+        const struct layout_item *it = &T->lay.items[i];
+        if ((it->flags & LF_FIXED) && !it->gone && !it->unseen && it->w > 0 && it->h > 0 && it->kind != LI_CLIP && !(it->kind == LI_RECT && it->color >> 24 == 255)) whole = 1;
+    }
     if (whole) { draw_page(); show_part(0, page_y, pic.width, h); return; }
+    drawn_scroll = T->scroll;
     int d = (int)(dy < 0 ? -dy : dy);
     unsigned *px = pic.pixels;
     if (dy > 0) for (int r = 0; r < h - d; r++) memcpy(px + (long)(page_y + r) * pic.width, px + (long)(page_y + r + d) * pic.width, (size_t)w * 4);
@@ -561,12 +641,78 @@ static void draw_scrolled(long was) {
     struct paint_view v;
     memset(&v, 0, sizeof v);
     v.x = 0; v.w = w; v.font = font;
-    v.hover = hover; v.focus = focus == F_FIELD ? field : 0; v.chosen = chosen; v.dark = set.dark;
+    v.hover = hover; v.focus = focus == F_FIELD ? field : 0; v.chosen = chosen; v.dark = set.dark; v.still = breathing;
     if (dy > 0) { v.y = page_y + h - d; v.h = d; v.scroll = (int)(T->scroll + h - d); }
     else { v.y = page_y; v.h = d; v.scroll = (int)T->scroll; }
     paint_page(&t, &T->lay, &v);
     draw_scrollbar();
     show_part(0, page_y, pic.width, h);
+}
+
+static int wholes;                                         /* how often all of them were worked out since the page was laid out (each time's are kept until then: css_laid) */
+static int js_stop(void);
+extern void (*js_read_breathe)(void);                      /* (third_party/quickjs) */
+static long scroll_draws, scroll_page_ms, scroll_worst;  /* (Ed10 V7) scrolling's draws, for about:page */
+static void scroll_steps(long steps) {
+    long most = view_h() / (54 * zoom());
+    if (most < 1) most = 1;
+    if (steps > most) steps = most;
+    if (steps < -most) steps = -most;
+    T->scroll += steps * 54 * zoom();
+    keep_in_range();
+    T->images = set.pictures;
+    long t0 = uptime_ms();
+    draw_scrolled();
+    long took = uptime_ms() - t0;
+    scroll_draws++; scroll_page_ms += took; if (took > scroll_worst) scroll_worst = took;
+    send_msg(0, T_SCROLLSTAT, (int)scroll_draws, (int)scroll_page_ms, (int)scroll_worst, 0, 0);
+}
+/* (Ed10 V9) Asked now and then while a script runs, or waits for what it asked for: Esc stops it (1). And the
+   page can be scrolled meanwhile, as it was last laid out. */
+static int pointing;                                       /* a click is on its way: it's for the page as it stands */
+static void scroll_meanwhile(void) {
+    if (!shown || !T->awake || !T->dom || !pic.pixels || !T->lay.n || pointing) return;
+    long steps = wheel_waiting();
+    if (steps) { int was = work(W_DRAW); scroll_steps(steps); work(was); }
+}
+/* A new size (and being shown, or asked to draw) is heard at once too: a page's scripts can go on for a long time. */
+static void tab_control(struct msg *m);
+static int is_window(struct msg *m) {
+    static int blocked;
+    if (m == q_first->m) blocked = 0;
+    if (blocked) return 0;
+    if (m->type == M_SIZE || m->type == M_SHOW || m->type == M_REDRAW) return 1;
+    int t = m->type == M_EVENT && m->len >= (long)sizeof(struct event) ? ((struct event *)MSG_DATA(m))->type : -1;
+    if (m->type != M_REPLY && t != EVENT_MOUSE_MOVE && t != EVENT_MOUSE_UP && t != EVENT_WHEEL) blocked = 1;
+    return 0;
+}
+static int fetching;                                       /* a script's request is on its way: no stylesheets can be fetched now */
+static int meanwhile(void) {
+    int stop = escape_waiting();                                /* (hears what's new, too) */
+    if (stop) return stop;
+    if (T->awake && T->dom && T->css && !pointing && !breathing && !fetching && q_first)
+        for (struct msg *m; q_first && (m = q_take_if(is_window)); ) {
+            int was = work(W_REST);
+            if (js_unsaid(T->js)) T->restyle_due = 1;           /* (what this script changed so far may have a style from long ago: see relayout) */
+            tab_control(m);
+            work(was);
+            free(m);
+        }
+    scroll_meanwhile();
+    return 0;
+}
+/* The same from the middle of working out styles, laying out, reading a stylesheet or a script: only scrolling
+   (Esc, a new size and the rest wait), with the pictures there are (paint_missed: some have to be drawn anew after). */
+static void breathe(void) {
+    static long last;
+    if (!as_tab || breathing) return;
+    long now = uptime_ms();
+    if (now - last < 40) return;
+    breathing = 1;
+    tab_pump();
+    scroll_meanwhile();
+    breathing = 0;
+    last = uptime_ms();
 }
 
 static void parent_status(void);
@@ -597,6 +743,13 @@ static void set_title(void) {
 
 /* ---------- A page: tree, styles, layout ---------- */
 static long page_gens;
+static int size_ready;                                       /* (Ed10 V9) the page is as it should be at its new size: its scripts can hear of it */
+static long resized_at;                                      /* (Ed10 V9) the window got wider or narrower then, and the styles for that aren't in yet (0: they are) */
+static int measure_due, resize_due;                          /* (Ed10 V9) tell the page's scripts: it was laid out; the window has another size */
+static void old_sheets_free(struct tab *t) {
+    for (int i = 0; i < t->ncss_old; i++) css_free(t->css_old[i]);
+    free(t->css_old); t->css_old = 0; t->ncss_old = 0;
+}
 static void free_page(struct tab *t) {
     t->gen = ++page_gens;                  /* (Ed10 V7: a picture decoded for the old page isn't for this one) */
     /* (Ed10 V5) Forget the old page's elements first: the bottom line is
@@ -609,11 +762,12 @@ static void free_page(struct tab *t) {
     layout_free(&t->lay);
     js_page_free(t->js);
     t->js = 0;
-    css_free(t->css);
+    css_free(t->css); old_sheets_free(t);
     dom_free(t->dom);
     t->css = 0; t->dom = 0;
     for (int i = 0; i < t->nkept; i++) { free(t->kept[i].url); free(t->kept[i].text); }
     free(t->kept); t->kept = 0; t->nkept = 0; t->sheets_due = 0;
+    if (t == T) { resize_due = measure_due = 0; resized_at = 0; }
     t->laid_w = 0;
 }
 
@@ -622,15 +776,39 @@ static void free_page(struct tab *t) {
 static int layoutlog;
 static void js_console(int level, const char *text);
 
+static int rects_ok;                                       /* (Ed10 V9) where each element's drawn things are has been worked out since the last layout (js_rect) */
+/* (Ed10 V9) Styles: only what changed, if that can be told (css_touch_...). */
+static int styled_w, styled_h;                             /* (not 0: they're still for a window of that size; tab_resize) */
+static void styles_now(struct tab *t) {
+    int w = styled_w ? styled_w : view_w() / zoom(), h = styled_h ? styled_h : view_h() / zoom();
+    int was = work(W_STYLE), all = css_touched_all(t->dom, t->css, w, h);
+    long a = uptime_ms();
+    if (all) { wholes++; style_all++; } else style_some++;
+    css_compute_touched(t->dom, t->css, w, h);
+    *(all ? &style_all_ms : &style_some_ms) += uptime_ms() - a;
+    work(was);
+}
 static void relayout(struct tab *t) {
     if (!t->dom) return;
     /* (Ed10 V6.1) Elements a script added since the last restyle have no style yet;
        laying them out read a null style (the Browser's crash of 2026-12-13, 23:28).
        Then their styles are worked out first. */
-    for (struct dom_node *n = t->dom; n; n = dom_next(n, t->dom))
-        if (n->type == DOM_ELEMENT && !n->style && t->css) { css_compute(t->dom, t->css, view_w() / zoom(), view_h() / zoom()); break; }
+    /* (Ed10 V9) The same if a restyle is due: what a script took out and put back has a style from before,
+       and what that points to (its grid areas, its variables) may be gone. */
+    if (t->restyle_due && t->css) styles_now(t);
+    else for (struct dom_node *n = t->dom; n; n = dom_next(n, t->dom))
+        if (n->type == DOM_ELEMENT && !n->style && t->css) { styles_now(t); break; }
     layout_set_view_height(view_h());               /* (Ed9 V3.3) for position: fixed */
-    layout_page(&t->lay, t->dom, view_w(), set.dark, zoom());
+    /* (Ed10 V9) Beside the old one, which can be scrolled until this is done. */
+    struct layout now, old = t->lay;
+    memset(&now, 0, sizeof now);
+    int was = work(W_LAYOUT);
+    layout_page(&now, t->dom, view_w(), set.dark, zoom());
+    work(was);
+    t->lay = now;
+    layout_free(&old);
+    css_laid(t->css); old_sheets_free(t);
+    rects_ok = 0; wholes = 0; lays++;
     if (layoutlog && t == T) {
         int shown = 0;
         for (int i = 0; i < t->lay.n && shown < 20; i++) {
@@ -648,9 +826,13 @@ static void relayout(struct tab *t) {
     if (t == T) keep_in_range();
 }
 
+static long report_at; static int report_due;   /* (Ed10 V9) about:page is sent again after the page has changed, at most every 5 s */
 static long t_parse, t_style, t_layout;     /* (timings, for the bottom line while testing) */
 static long t_scripts;
+static int page_refer;                                       /* (Ed10 V9) the next page's Referrer-Policy header */
 static void stylesheets(struct tab *t, int fetch);
+static long whole_ms;                                        /* (Ed10 V9) what working out all the styles took, the last time */
+static int sheets_poll(void) { int stop = escape_waiting(); if (!stop) breathe(); return stop; }   /* (Ed10 V9) */
 static void restyle(struct tab *t) {
     if (!t->dom) return;
     long a = uptime_ms();
@@ -658,18 +840,38 @@ static void restyle(struct tab *t) {
         char was[300];
         int was_bad = t->bad;
         snprintf(was, sizeof was, "%s", t->status);
-        css_free(t->css);
+        int doing = work(W_SHEETS);
+        int (*polled)(void) = web_poll;
+        web_poll = as_tab ? sheets_poll : 0;
         stylesheets(t, !t->internal && is_web(t->url));
+        web_poll = polled;
+        work(doing);
         t->sheets_due = 0;
         snprintf(t->status, sizeof t->status, "%s", was);   /* (not "Getting the page's styles..." for good) */
         t->bad = was_bad;
     }
-    css_compute(t->dom, t->css, view_w() / zoom(), view_h() / zoom());
-    long b = uptime_ms();
+    int whole = css_touched_all(t->dom, t->css, view_w() / zoom(), view_h() / zoom());
+    styles_now(t);
+    if (whole) whole_ms = uptime_ms() - a;
+    t->restyle_due = 0;                     /* (relayout would do it again) */
+    long styles = uptime_ms() - a, b = uptime_ms();
     relayout(t);
-    t_style = b - a; t_layout = uptime_ms() - b;
+    long layout = uptime_ms() - b;
+    for (int again = 0; again < 2; again++) {               /* (Ed10 V9) @container rules: now that the widths are known */
+        b = uptime_ms();
+        int moved = css_containers_moved(t->dom, t->css);
+        if (moved) css_compute_moved(t->dom, t->css, view_w() / zoom(), view_h() / zoom());
+        styles += uptime_ms() - b;
+        if (!moved) break;
+        b = uptime_ms();
+        relayout(t);
+        layout += uptime_ms() - b;
+    }
+    t_style = styles; t_layout = layout;
     t->restyled_at = uptime_ms(); t->restyle_cost = t->restyled_at - a;
     t->restyle_due = t->relayout_due = 0;
+    report_due = measure_due = 1;
+    if (t == T) { js_laid(t->js); size_ready = 1; }
 }
 
 /* Elements that plainly hold an advert: taken out of the tree. */
@@ -737,8 +939,26 @@ static char *sheet_urls(const char *css, long len, const char *sheet_url) {
     return out;
 }
 
+/* (Ed10 V9) First all the texts, in the page's order; then only what's new among them is read, if that can be
+   done (css_update), or all of it, for a new css_sheet. */
+#define STYLES_MAX 4096
+static struct css_text *texts; static char **texts_own; static int ntexts, texts_room;
+static void text_add(const char *text, char *own, long len) {
+    if (ntexts == texts_room && ntexts < STYLES_MAX) {
+        int room = texts_room ? texts_room * 2 : 64;
+        struct css_text *a = realloc(texts, (size_t)room * sizeof *a);
+        if (a) texts = a;
+        char **b = realloc(texts_own, (size_t)room * sizeof *b);
+        if (b) texts_own = b;
+        if (a && b) texts_room = room;
+    }
+    if (ntexts == texts_room) { free(own); return; }
+    texts_own[ntexts] = own;
+    texts[ntexts++] = (struct css_text){ text, len };
+}
 static void stylesheets(struct tab *t, int fetch) {
-    t->css = css_new();
+    const int linked = fetch;
+    ntexts = 0;
     int w = view_w() / zoom(), got = 0, tried = 0;
     long bytes = 0;
     sheets_got = sheets_failed = sheets_skipped = 0;
@@ -747,10 +967,10 @@ static void stylesheets(struct tab *t, int fetch) {
         if (!strcmp(n->tag, "style") && n->first) {
             const char *media = dom_attr(n, "media");
             if (media && strstr(media, "print")) continue;
-            if (!n->first->next) { if (n->first->text) css_add(t->css, n->first->text, (long)strlen(n->first->text), w); }
-            else { char *all = dom_text_content(n); if (all) { css_add(t->css, all, (long)strlen(all), w); free(all); } }  /* (a rule per text node, from scripts) */
+            if (!n->first->next) { if (n->first->text) text_add(n->first->text, 0, (long)strlen(n->first->text)); }
+            else { char *all = dom_text_content(n); if (all) text_add(all, all, (long)strlen(all)); }  /* (a rule per text node, from scripts) */
         }
-        if (fetch && !strcmp(n->tag, "link")) {
+        if (linked && !strcmp(n->tag, "link")) {
             const char *rel = dom_attr(n, "rel"), *href = dom_attr(n, "href"), *media = dom_attr(n, "media");
             if (!rel || !href || !strstr(rel, "stylesheet") || strstr(rel, "alternate") || (media && strstr(media, "print"))) continue;
             if (tried >= SHEETS_MAX || bytes >= SHEETS_BYTES) { sheets_skipped++; continue; }
@@ -760,19 +980,23 @@ static void stylesheets(struct tab *t, int fetch) {
             int k = 0;
             while (k < t->nkept && strcmp(t->kept[k].url, url)) k++;
             if (k < t->nkept) {                                  /* (had it already) */
-                if (t->kept[k].text) { css_add(t->css, t->kept[k].text, t->kept[k].len, w); got++; bytes += t->kept[k].len; }
+                if (t->kept[k].text) { text_add(t->kept[k].text, 0, t->kept[k].len); got++; bytes += t->kept[k].len; }
                 else sheets_failed++;
                 continue;
             }
+            if (!fetch) { sheets_failed++; continue; }
             snprintf(m, sizeof m, "Getting the page's styles (%d)...  (Esc stops)", tried);
             say(m, 0);
+            web_referrer = t->refer;
+            int doing = work(W_NET);
             int ok = web_resource(url, t->url, &res, "text/css,*/*", 2L << 20) == 0;
-            if (!ok && res.stopped) break;
+            work(doing);
+            if (!ok && res.stopped) { fetch = 0; continue; }     /* (Esc: no more are fetched; those that are here still count) */
             /* (Ed10 V6) its url()s made whole from its own address; kept to read again later */
             char *text = ok ? sheet_urls(res.body, res.body_len, url) : 0;
             long tl = text ? (long)strlen(text) : 0;
             if (ok) {
-                if (text) css_add(t->css, text, tl, w); else { css_add(t->css, res.body, res.body_len, w); tl = res.body_len; }
+                if (text) { char *own = malloc((size_t)tl + 1); if (own) { memcpy(own, text, (size_t)tl + 1); text_add(own, own, tl); } }
                 got++; bytes += tl;
             } else sheets_failed++;
             struct kept_sheet *ks = realloc(t->kept, (size_t)(t->nkept + 1) * sizeof *ks);
@@ -787,20 +1011,39 @@ static void stylesheets(struct tab *t, int fetch) {
         }
     }
     sheets_got = got;
+    if (t->css && css_update(t->css, t->dom, texts, ntexts, w)) sheets_new++;
+    else {
+        struct css_sheet *s = css_new();
+        css_fill(s, texts, ntexts, w);
+        struct css_sheet **m = t->css ? realloc(t->css_old, (size_t)(t->ncss_old + 1) * sizeof *m) : 0;
+        if (m) { t->css_old = m; m[t->ncss_old++] = t->css; }  /* (no memory for that: it's left, not freed under what's drawn) */
+        t->css = s;
+        sheets_all++;
+    }
+    for (int i = 0; i < ntexts; i++) free(texts_own[i]);
+    ntexts = 0;
 }
 
 static void page_title(void);
 
 /* The page's tree from HTML, styled and laid out. */
 static long mem_between;                    /* (Ed10 V5) memory in use once the last page was freed (for the console) */
+static struct dom_node *tab_from;                             /* where Tab goes on from when nothing has the focus (only compared, never read) */
+static void find_all(void);
 static void build_page(const char *html, long len, int internal) {
     free_page(T);
+    deafs_none();
     { long tk = 0, fr = 0, hd = 0; malloc_stats(&tk, &fr, &hd); mem_between = tk - fr - hd; }
     T->internal = internal;
     long t0 = uptime_ms();
     T->dom = dom_parse(html, len);
     t_parse = uptime_ms() - t0;
     if (!T->dom) T->dom = dom_parse("<p>Not enough memory for this page.", 33);
+    T->refer = page_refer; page_refer = 0;                     /* (Ed10 V9) from its headers, or <meta name="referrer"> */
+    for (struct dom_node *m = T->dom; m; m = dom_next(m, T->dom)) {
+        const char *k = m->type == DOM_ELEMENT && !strcmp(m->tag, "meta") ? dom_attr(m, "name") : 0, *v = k && strlen(k) == 8 && starts_ci(k, "referrer") ? dom_attr(m, "content") : 0;
+        if (v) T->refer = web_referrer_policy(v);
+    }
     T->ads = set.ads && !internal ? remove_ads(T->dom) : 0;
     /* Scripts: web pages only, if allowed. (Ed10 V5) They run after the page is
        shown, one at a time from the main loop (run_one_script). */
@@ -825,10 +1068,11 @@ static void build_page(const char *html, long len, int internal) {
     T->keep = 0;
     T->images = set.pictures;
     T->pics_ok = T->pics_bad = 0;
-    hover = chosen = field = 0;
+    hover = chosen = field = tab_from = 0;
     find_at = -1; nfinds = 0;
-    if (focus == F_FIELD || focus == F_FIND) focus = F_PAGE;
+    if (focus == F_FIELD) focus = F_PAGE;                      /* (not from Find: the new page could take the keys) */
     restyle(T);
+    if (focus == F_FIND && find_text[0]) find_all();
     set_title();
 }
 
@@ -1242,13 +1486,15 @@ static void page_cookies(void) {
    pictures that couldn't be shown and why. It's what decides what the
    Browser learns next. */
 struct page_report {
-    char url[300];
+    char url[1100];
+    long ask_ms, moves_ms, moves, receive_ms, unpack_ms;
     long net_ms, kb, wire_kb, connect_ms, wait_ms, parse_ms, script_ms, style_ms, layout_ms;
     int js_errors, rules;
     int sheets_got, sheets_failed, sheets_skipped;            /* (Ed10 V3) linked stylesheets */
     struct css_report css;
     int pics_ok, pics_bad;
     char bad_why[8][60]; int bad_n[8], nbad;
+    struct { char url[160], why[120]; int status; } asked[8]; int nasked, asked_bad;   /* (Ed10 V9) what scripts asked for and didn't get */
 };
 static struct page_report rep;
 static void report_bad_picture(const char *why) {
@@ -1260,8 +1506,31 @@ static void report_bad_picture(const char *why) {
     rep.bad_n[rep.nbad++] = 1;
 }
 static char *rep_html;                      /* (Ed10 V8, the Browser) about:page as the tab last sent it */
-static long scroll_draws, scroll_page_ms, scroll_worst;  /* (Ed10 V7) scrolling's draws, for about:page */
 static void report_html(void);
+#define CONSOLE_N 100
+static char console_lines[CONSOLE_N][700];
+static int console_n, console_at;
+/* (Ed10 V9) Its scripts' last errors, for the report (so one screenshot tells both). */
+static void report_errors(void) {
+    const char *said[8], *code[3];
+    int n = 0, more = 0, nc = 0;
+    for (int i = 0; i < console_n; i++) {
+        const char *l = console_lines[(console_at + CONSOLE_N - 1 - i) % CONSOLE_N];   /* (the newest first) */
+        const char *at = strstr(l, "its code at ");
+        if (at && nc < 3 && (nc == 0 || strcmp(code[0], at)) && (nc < 2 || strcmp(code[1], at))) code[nc++] = at;   /* (where a stopped script was) */
+        if (strncmp(l, "ERROR: ", 7)) continue;
+        int again = 0;
+        for (int k = 0; k < n; k++) again |= !strcmp(said[k], l);
+        if (again) continue;
+        if (n < 8) said[n++] = l; else more++;
+    }
+    if (!n) return;
+    ab_add("<h2>What scripts said</h2><ul>");
+    for (int i = 0; i < n; i++) { char b[640]; snprintf(b, sizeof b, "%s", said[i] + 7); ab_add("<li>"); ab_esc(b); ab_add("</li>"); }
+    if (more) { char b[60]; snprintf(b, sizeof b, "<li>and %d more</li>", more); ab_add(b); }
+    for (int i = nc - 1; i >= 0; i--) { ab_add("<li class=dim>"); ab_esc(code[i]); ab_add("</li>"); }
+    ab_add("</ul>");
+}
 static void page_report(void) {
     if (!as_tab) {                                     /* (Ed10 V8) as the page's tab made it */
         internal_site = "report";                      /* (written by a tab: shown where it can't ask for the Browser's actions) */
@@ -1272,7 +1541,10 @@ static void page_report(void) {
             snprintf(line, sizeof line, "<p class=dim>(Ed10 V7) Scrolling: %ld moves drawn, on average %ld ms each (moving, painting the new strip and showing it); the slowest %ld ms.</p>",
                      scroll_draws, scroll_draws ? scroll_page_ms / scroll_draws : 0, scroll_worst);
             char *mark = strstr(rep_html, "<!--scrolling-->");
-            if (mark) { *mark = 0; ab_add(rep_html); ab_add(line); ab_add(mark + 16); *mark = '<'; }
+            if (mark) { *mark = 0; ab_add(rep_html); ab_add(line);
+                char *c = strstr(mark + 16, "<!--console-->");
+                if (c) { *c = 0; ab_add(mark + 16); report_errors(); ab_add(c + 14); *c = '<'; } else ab_add(mark + 16);
+                *mark = '<'; }
             else { ab_add(rep_html); ab_add(line); }
         }
         ab_show();
@@ -1281,21 +1553,260 @@ static void page_report(void) {
     report_html();
     ab_show();
 }
+/* (Ed10 V9) An element, as the report names it. */
+static void report_tag(const struct dom_node *n) {
+    char b[200];
+    const char *id = dom_attr(n, "id"), *cl = dom_attr(n, "class");
+    snprintf(b, sizeof b, "<%.20s%s%.40s%s%.80s>", n->tag, id ? " id=" : "", id ? id : "", cl ? " class=" : "", cl ? cl : "");
+    ab_add("<b>"); ab_esc(b); ab_add("</b>");
+}
+/* The element, and up to `up` around it, each with the rules that decide those properties. */
+static void report_why(struct dom_node *n, int up, int narrow, struct dom_node *until, const char *props) {
+    static char why[3000];
+    ab_add("<ul>");
+    for (int i = 0, wide = 0; n && n->type == DOM_ELEMENT && i <= up && !wide && strcmp(n->tag, "body"); i++, n = n->parent) {
+        wide = i > 0 && narrow && n->box_w > 300 * zoom();         /* (the first box with room enough is the last one shown) */
+        struct dom_node *el = n->generated ? n->parent : n;
+        int pe = !n->generated ? 0 : n == el->gen[0] ? 1 : 2;
+        ab_add(i ? "<li>in " : "<li>"); report_tag(el);
+        if (pe) ab_add(pe == 1 ? "::before" : "::after");
+        if (n->box_w) { snprintf(why, sizeof why, " %d x %d", n->box_w, n->box_h); ab_add(why); }
+        css_explain(T->css, el, pe, props, why, sizeof why);
+        if (why[0]) { ab_add("<br><span class=dim>"); ab_esc(why); ab_add("</span>"); }
+        ab_add("</li>");
+        if (n == until) break;
+    }
+    ab_add("</ul>");
+}
+/* Things that are surely not as the page means them: sheets left out (layout.c, empty_sheets), and text in a
+   box narrower than its words. */
+#define BOX_PROPS " display position left right inset width inline-size min-width max-width flex flex-basis flex-grow flex-shrink flex-flow flex-direction flex-wrap justify-content justify-items justify-self align-items align-self grid-template-columns grid-template-areas grid-template grid-column grid-column-start grid-column-end grid-row grid-row-start grid-row-end grid-area grid-auto-flow grid-auto-columns order float padding padding-left padding-right padding-inline margin margin-left margin-right margin-inline container container-type contain column-gap columns column-count "
+/* (Ed10 V9) What of a piece of text shows, in the page's own places; 0: none of it. */
+static int text_shows(const struct layout_item *it, int r[4]) {
+    if (it->kind != LI_TEXT || it->gone || it->unseen || it->len < 1 || !it->node) return 0;
+    r[0] = it->x; r[1] = it->y; r[2] = it->x + it->w; r[3] = it->y + it->h;
+    if (it->clip && it->clip <= T->lay.nclips) {
+        const struct layout_cut *k = &T->lay.clips[it->clip - 1];
+        if (k->x0 > r[0]) r[0] = k->x0;
+        if (k->y0 > r[1]) r[1] = k->y0;
+        if (k->x1 < r[2]) r[2] = k->x1;
+        if (k->y1 < r[3]) r[3] = k->y1;
+    }
+    return r[2] > r[0] && r[3] > r[1];
+}
+static void report_words(const struct layout_item *it) {
+    char b[40];
+    int n = 0;
+    for (int i = 0; i < it->len && n < 30; i++) b[n++] = it->text[i] >= ' ' && it->text[i] < 127 ? (char)it->text[i] : '?';
+    b[n] = 0;
+    ab_add(" \""); ab_esc(b); ab_add(it->len > 30 ? "...\"" : "\"");
+}
+static struct dom_node *box_of(struct dom_node *n) { while (n && n->type == DOM_ELEMENT && !n->box_w) n = n->parent; return n && n->type == DOM_ELEMENT ? n : 0; }
+static struct dom_node *both_in(struct dom_node *a, struct dom_node *b) {
+    for (; a; a = a->parent) for (struct dom_node *k = b; k; k = k->parent) if (k == a) return a;
+    return 0;
+}
+/* Words printed over other words, text that's off the side of the window, and big boxes with nothing in them. */
+static int report_laid(void) {
+    const struct layout *l = &T->lay;
+    int found = 0, *idx = malloc((size_t)(l->n + 1) * sizeof *idx), nt = 0, ra[4], rb[4];
+    if (!idx) return 0;
+    for (int i = 0; i < l->n && nt < 20000; i++) if (text_shows(&l->items[i], ra) && !(l->items[i].len == 1 && l->items[i].text[0] == ' ')) idx[nt++] = i;
+    for (int i = 1; i < nt; i++) {                                 /* from the top down (they nearly are already) */
+        int k = idx[i], j = i;
+        while (j > 0 && l->items[idx[j - 1]].y > l->items[k].y) { idx[j] = idx[j - 1]; j--; }
+        idx[j] = k;
+    }
+    struct dom_node *seen[3];
+    int over = 0;
+    long tries = 300000;                                           /* (a page can have thousands of words in one place) */
+    for (int i = 0; i < nt && over < 3 && tries > 0; i++) {
+        const struct layout_item *a = &l->items[idx[i]];
+        if ((a->flags & LF_FIXED) || !text_shows(a, ra)) continue;
+        for (int j = i + 1; j < nt && l->items[idx[j]].y < ra[3] - 4 && --tries > 0; j++) {
+            const struct layout_item *b = &l->items[idx[j]];
+            if ((b->flags & LF_FIXED) || b->node == a->node || !text_shows(b, rb)) continue;
+            int w = (ra[2] < rb[2] ? ra[2] : rb[2]) - (ra[0] > rb[0] ? ra[0] : rb[0]), h = (ra[3] < rb[3] ? ra[3] : rb[3]) - (ra[1] > rb[1] ? ra[1] : rb[1]);
+            if (w < 12 || h < 6) continue;
+            struct dom_node *in = both_in(a->node, b->node), *ba = box_of(a->node), *bb = box_of(b->node);
+            int dup = !in || !ba || !bb;
+            for (int k = 0; k < over; k++) dup |= seen[k] == in;
+            if (dup) continue;
+            seen[over++] = in; found++;
+            char line[120];
+            ab_add("<li>Words over other words:"); report_words(a);
+            snprintf(line, sizeof line, " at %d, %d, over", a->x, a->y); ab_add(line);
+            report_words(b);
+            snprintf(line, sizeof line, " at %d, %d. The first is in:", b->x, b->y); ab_add(line);
+            report_why(ba, 9, 0, in, BOX_PROPS);
+            ab_add("and the second in:");
+            report_why(bb, 9, 0, in, BOX_PROPS);
+            ab_add("</li>");
+            break;
+        }
+    }
+    int off = 0;                                                   /* off the right or the left of the window: can't be scrolled to */
+    struct dom_node *first = 0;
+    for (int i = 0; i < nt; i++) {
+        const struct layout_item *a = &l->items[idx[i]];
+        if (!text_shows(a, ra) || (ra[0] < l->width && ra[2] > 0)) continue;
+        if (!off++) first = box_of(a->node);
+    }
+    if (off) {
+        char line[120];
+        found++;
+        snprintf(line, sizeof line, "<li>%d piece%s of text off the side of the window (it can't be scrolled to). The first:", off, off == 1 ? "" : "s");
+        ab_add(line);
+        if (first) report_why(first, 4, 0, 0, BOX_PROPS " transform translate overflow overflow-x ");
+        ab_add("</li>");
+    }
+    int empty = 0;                                                 /* a big box with a colour and nothing in it: something that never came */
+    for (int i = 0; i < l->n && empty < 3; i++) {
+        const struct layout_item *s = &l->items[i];
+        if (s->kind != LI_RECT || s->gone || (s->color >> 24) || s->w < 300 * zoom() || s->h < 150 * zoom() || (s->flags & LF_FIXED) || !s->node || (s->color & 0xFFFFFF) == (l->background & 0xFFFFFF)) continue;
+        if (s->node->type != DOM_ELEMENT || !strcmp(s->node->tag, "body") || !strcmp(s->node->tag, "html")) continue;
+        int any = 0;
+        if ((tries -= l->n) < -3000000) break;
+        for (int j = 0; j < l->n && !any; j++) {
+            const struct layout_item *t = &l->items[j];
+            if (j == i || t->gone || t->kind == LI_CLIP || (t->kind == LI_RECT && (t->w < 4 || t->h < 4 || t->color == s->color))) continue;
+            any = t->x < s->x + s->w && t->x + t->w > s->x && t->y < s->y + s->h && t->y + t->h > s->y;
+        }
+        if (any) continue;
+        empty++; found++;
+        ab_add("<li>A big box with a colour and nothing in it:");
+        report_why(s->node, 2, 0, 0, " display background background-color height min-height aspect-ratio padding-top padding-bottom ");
+        ab_add("</li>");
+    }
+    free(idx);
+    return found;
+}
+static void report_odd(void) {
+    if (!as_tab || !T->awake || !T->dom || !T->css || strcmp(rep.url, T->url)) return;
+    struct dom_node *seen[4];
+    int n = 0, sheets = 0;
+    ab_add("<h2>Things that look wrong</h2><ul>");
+    for (int i = 0; i < T->lay.n && sheets < 3; i++) if (T->lay.items[i].gone == 2) {
+        sheets++;
+        ab_add("<li>A see-through sheet over everything, with nothing on it (left out):");
+        report_why(T->lay.items[i].node, 3, 0, 0, " display position visibility opacity background background-color transform translate scale top right bottom left inset width height max-width max-height z-index animation transition clip-path pointer-events ");
+        ab_add("</li>");
+    }
+    for (int i = 0; i < T->lay.n && n < 4; i++) {
+        const struct layout_item *it = &T->lay.items[i];
+        if (it->kind != LI_TEXT || it->gone || !it->node || it->len < 2) continue;
+        struct dom_node *b = it->node;
+        while (b && b->type == DOM_ELEMENT && !b->box_w) b = b->parent;
+        if (!b || b->type != DOM_ELEMENT || b->box_w >= it->w || b->box_w > 60 * zoom()) continue;
+        int dup = 0;
+        for (int k = 0; k < n; k++) dup |= seen[k] == b || seen[k]->parent == b->parent;
+        if (dup) continue;
+        seen[n++] = b;
+        ab_add("<li>Text in a box narrower than its words:");
+        report_why(b, 12, 1, 0, BOX_PROPS);
+        ab_add("</li>");
+    }
+    int laid = report_laid();
+    for (int i = 0; i < rep.nasked; i++) {
+        char line[80];
+        ab_add(i ? "<li>" : "<li>Things its scripts asked for and didn't get:<ul><li>");
+        if (rep.asked[i].status) snprintf(line, sizeof line, "%d", rep.asked[i].status); else snprintf(line, sizeof line, "%s", rep.asked[i].why[0] ? "refused" : "no answer");
+        ab_add("<b>"); ab_add(line); ab_add("</b> "); ab_esc(rep.asked[i].url);
+        if (rep.asked[i].why[0]) { ab_add(" <span class=dim>("); ab_esc(rep.asked[i].why); ab_add(")</span>"); }
+        ab_add("</li>");
+    }
+    if (rep.nasked) {
+        char line[60];
+        if (rep.asked_bad > rep.nasked) { snprintf(line, sizeof line, "<li>and %d more</li>", rep.asked_bad - rep.nasked); ab_add(line); }
+        ab_add("</ul></li>");
+    }
+    if (!n && !sheets && !rep.nasked && !laid) ab_add("<li>Nothing.</li>");
+    ab_add("</ul><!--console-->");                             /* (the Browser puts its scripts' errors here) */
+    /* How wide the page is: from <body> down its biggest boxes, each that's narrower than the one around it. */
+    struct dom_node *b = dom_find(T->dom, "body");
+    int shown_w = b ? b->box_w : 0, shown = 0;
+    if (b && b->box_w && b->box_w < view_w() - 40 * zoom()) {
+        char line[80];
+        snprintf(line, sizeof line, "<h2>How wide it is</h2><ul><li>In a window of %d, %d pixels:", view_w(), b->box_w);
+        ab_add(line);
+        report_why(b, 1, 0, 0, BOX_PROPS);
+        ab_add("</li>");
+        shown++;
+    }
+    for (int depth = 0; b && depth < 60 && shown < 5; depth++) {
+        struct dom_node *big = 0;
+        for (struct dom_node *c = b->first; c; c = c->next)
+            if (c->type == DOM_ELEMENT && c->box_w && (!big || (long)c->box_w * c->box_h > (long)big->box_w * big->box_h)) big = c;
+        if (!big) for (struct dom_node *c = b->first; c && !big; c = c->next) if (c->type == DOM_ELEMENT && c->first && c->style && c->style->contents) big = c;
+        if (!big) break;
+        if (big->box_w && big->box_w < shown_w - 40 * zoom()) {
+            if (!shown++) ab_add("<h2>How wide it is</h2><ul>");
+            char line[80];
+            snprintf(line, sizeof line, "<li>From %d to %d pixels:", shown_w, big->box_w);
+            ab_add(line);
+            report_why(big, 1, 0, 0, BOX_PROPS);
+            ab_add("</li>");
+            shown_w = big->box_w;
+        }
+        b = big;
+    }
+    if (shown) ab_add("</ul>");
+}
+/* (Ed10 V9) When the page couldn't answer you, and what kept it. */
+static void what_kept(const long *did) {
+    char b[80];
+    int order[W_N], n = 0;
+    for (int i = 1; i < W_N; i++) if (did[i] >= 20) order[n++] = i;
+    for (int i = 1; i < n; i++) { int k = order[i], j = i; while (j > 0 && did[order[j - 1]] < did[k]) { order[j] = order[j - 1]; j--; } order[j] = k; }
+    for (int i = 0; i < n; i++) { snprintf(b, sizeof b, "%s%s %ld ms", i ? ", " : "", work_names[order[i]], did[order[i]]); ab_add(b); }
+}
+static void report_waits(void) {
+    char b[300];
+    ab_add("<h2>When it couldn't answer you</h2><ul>");
+    int done[4] = { 0 };
+    for (int r = 0; r < 4; r++) {
+        int k = -1;
+        for (int i = 0; i < 4; i++) if (!done[i] && deafs[i].ms && (k < 0 || deafs[i].ms > deafs[k].ms)) k = i;
+        if (k < 0) break;
+        done[k] = 1;
+        snprintf(b, sizeof b, "<li>%ld ms, at %ld.%ld s: ", deafs[k].ms, (deafs[k].at - page_at) / 1000, (deafs[k].at - page_at) / 100 % 10);
+        ab_add(b);
+        what_kept(deafs[k].did);
+        if (deafs[k].who[0]) { ab_add(" <span class=dim>("); ab_esc(deafs[k].who); ab_add(")</span>"); }
+        ab_add("</li>");
+    }
+    snprintf(b, sizeof b, "<li>Turns of the wheel: %ld, of which %ld waited over 1/4 s, the longest %ld ms</li>", wheel_n, wheel_late, wheel_worst);
+    ab_add(b);
+    snprintf(b, sizeof b, "<li>Styles: all of them worked out %d times (%ld ms), some of them %d times (%ld ms); stylesheets all read %d times, only new ones %d times</li>", style_all, style_all_ms, style_some, style_some_ms, sheets_all, sheets_new);
+    ab_add(b);
+    ab_add("<li>In all: "); what_kept(work_all); ab_add("</li>");
+    if (size_at) {
+        snprintf(b, sizeof b, "<li>The window's last new size: heard after %ld ms, shown after %ld, in the right styles after %ld, its scripts told after %ld and done after %ld", size_heard - size_at, size_shown ? size_shown - size_at : -1, size_styled ? size_styled - size_at : -1, size_told ? size_told - size_at : -1, size_done ? size_done - size_at : -1);
+        ab_add(b);
+        ab_add("; since then: "); { long d[W_N]; for (int i = 0; i < W_N; i++) d[i] = work_all[i] - size_work[i]; what_kept(d); }
+        ab_add("</li>");
+    }
+    ab_add("</ul>");
+}
 /* The page report's HTML (in ab). */
 static void report_html(void) {
-    char line[400];
+    char line[700];
     ab_start();
     ab_add("<title>Page report</title><h1>Page report</h1>");
     if (!rep.url[0]) { ab_add("<p>No web page has been opened yet.</p>"); return; }
     ab_add("<p class=dim>For the last page opened: what took time, and what the Browser didn't understand.</p><p><b>");
     ab_esc(rep.url);
     ab_add("</b></p><h2>Time</h2><ul>");
-    snprintf(line, sizeof line, "<li>Arriving: %ld ms (%ld KB; %ld KB on the way): connecting %ld ms, the first byte %ld ms later</li><li>Reading the HTML: %ld ms</li><li>Scripts: %ld ms (%d errors: see <a href=\"about:console\">what scripts said</a>)</li>"
+    char moved[80] = "", asked[80] = "";
+    if (rep.moves) snprintf(moved, sizeof moved, "sent on %ld time%s %ld ms, ", rep.moves, rep.moves == 1 ? "" : "s", rep.moves_ms);
+    if (rep.ask_ms) snprintf(asked, sizeof asked, " (and before that %ld ms waiting for your answer)", rep.ask_ms);
+    snprintf(line, sizeof line, "<li>Arriving: %ld ms (%ld KB; %ld KB on the way): %sconnecting %ld ms, the first byte %ld ms later, the rest %ld ms (%ld KB a second), unpacking %ld ms%s</li><li>Reading the HTML: %ld ms</li><li>Scripts: %ld ms (%d errors: see <a href=\"about:console\">what scripts said</a>)</li>"
              "<li>Styles: %ld ms (%d rules)</li><li>Layout: %ld ms</li></ul>",
-             rep.net_ms, rep.kb, rep.wire_kb, rep.connect_ms, rep.wait_ms, rep.parse_ms, rep.script_ms, rep.js_errors, rep.style_ms, rep.rules, rep.layout_ms);
+             rep.net_ms, rep.kb, rep.wire_kb, moved, rep.connect_ms, rep.wait_ms, rep.receive_ms, rep.receive_ms > 0 ? rep.wire_kb * 1000 / rep.receive_ms : 0, rep.unpack_ms, asked, rep.parse_ms, rep.script_ms, rep.js_errors, rep.style_ms, rep.rules, rep.layout_ms);
     ab_add(line);
     snprintf(line, sizeof line, "<p class=dim>Stylesheets: %d loaded, %d couldn't be, %d left out (past 48, or 16 MB).</p>", rep.sheets_got, rep.sheets_failed, rep.sheets_skipped);
     ab_add(line);
+    if (as_tab) report_waits();
     ab_add("<!--scrolling-->");                                      /* (Ed10 V8: the Browser puts its latest scrolling figures here) */
     {                                                                /* (Ed10 V2) where the styles' time went */
         unsigned long long all = 0;
@@ -1309,6 +1820,7 @@ static void report_html(void) {
             ab_add("</ul>");
         }
     }
+    report_odd();
     snprintf(line, sizeof line, "<h2>Elements</h2><ul><li>%d elements; %d part%s of the page %s hidden (each with everything in it)%s</li><ul>",
              rep.css.elements, rep.css.hidden, rep.css.hidden == 1 ? "" : "s", rep.css.hidden == 1 ? "is" : "are", rep.css.hidden ? ":" : ".");
     ab_add(line);
@@ -1350,13 +1862,10 @@ static void report_html(void) {
     if (!n) ab_add("<li>Nothing: every rule was understood.</li>");
     ab_add("</ul>");
 }
-static void send_report(void) { if (!as_tab) return; report_html(); send_msg(0, T_REPORT, 0, 0, 0, ab ? ab : "", ab ? ab_len + 1 : 1); }
+static void send_report(void) { if (!as_tab) return; report_at = uptime_ms(); report_due = 0; report_html(); send_msg(0, T_REPORT, 0, 0, 0, ab ? ab : "", ab ? ab_len + 1 : 1); }
 
 /* What scripts said (console.log, errors): the last 100 things.
    (Ed10 V5: longer lines, so an error's whole place in the script shows.) */
-#define CONSOLE_N 100
-static char console_lines[CONSOLE_N][700];
-static int console_n, console_at;
 /* (Ed10 V5) about:memory: where the Browser's memory is. */
 static void page_memory(void) {
     long taken = 0, waiting = 0, held = 0;
@@ -1744,6 +2253,7 @@ static void open_page(const char *where, const char *post, int remember) {
             snprintf(T->url, sizeof T->url, "%s", pg.url);
             int program = is_program_body(T->url, pg.type, pg.body, pg.body_len);
             int html = !program && (starts_ci(pg.type, "text/html") || starts_ci(pg.type, "application/xhtml") || !pg.type[0]);
+            page_refer = web_referrer_policy(pg.referrer);
             if (html) build_page(pg.body, pg.body_len, 0);         /* (fetches its stylesheets too) */
             else if (!program && starts_ci(pg.type, "text/")) show_text(pg.body, pg.body_len);
             else if (!program && starts_ci(pg.type, "image/")) show_picture();
@@ -1769,6 +2279,7 @@ static void open_page(const char *where, const char *post, int remember) {
             }
             char head[120] = "";
             if (pg.status != 200) snprintf(head, sizeof head, " - the site answered %d", pg.status);
+            if (pg.cut) snprintf(head + strlen(head), sizeof head - strlen(head), " - it stopped before the end");
             long kb = (pg.body_len + 1023) / 1024;
             if (pg.secure[0]) {
                 char version[40];
@@ -1792,9 +2303,10 @@ static void open_page(const char *where, const char *post, int remember) {
             /* (Ed10 V1) For about:page. */
             memset(&rep, 0, sizeof rep);
             snprintf(rep.url, sizeof rep.url, "%s", T->url);
-            rep.net_ms = pg.ms; rep.kb = kb; rep.wire_kb = (pg.len + 1023) / 1024; rep.connect_ms = pg.connect_ms; rep.wait_ms = pg.wait_ms; rep.parse_ms = t_parse; rep.script_ms = t_scripts; rep.js_errors = js_errors(T->js);
+            rep.ask_ms = pg.ask_ms; rep.moves = pg.moves; rep.moves_ms = pg.moves_ms; rep.receive_ms = pg.receive_ms; rep.unpack_ms = pg.unpack_ms; rep.net_ms = pg.ms; rep.kb = kb; rep.wire_kb = (pg.len + 1023) / 1024; rep.connect_ms = pg.connect_ms; rep.wait_ms = pg.wait_ms; rep.parse_ms = t_parse; rep.script_ms = t_scripts; rep.js_errors = js_errors(T->js);
             rep.style_ms = t_style; rep.layout_ms = t_layout; rep.rules = css_rule_count(T->css);
             rep.sheets_got = sheets_got; rep.sheets_failed = sheets_failed; rep.sheets_skipped = sheets_skipped;
+            css_report_hidden(T->dom, T->css);
             const struct css_report *cr = css_report_of(T->css);
             if (cr) rep.css = *cr;
         }
@@ -1924,6 +2436,7 @@ static int picture_type_ok(const char *t) {                     /* (<source type
 }
 
 static const char *picture_src(struct dom_node *n, char *buf, int max) {
+    if (!strcmp(n->tag, "video")) { const char *p = dom_attr(n, "poster"); return p && *p ? p : 0; }   /* (Ed10 V9) */
     /* (Ed10 V6) <picture>: its first <source> whose media and type suit us */
     if (n->parent && n->parent->type == DOM_ELEMENT && !strcmp(n->parent->tag, "picture")) {
         for (struct dom_node *c = n->parent->first; c && c != n; c = c->next) {
@@ -2005,8 +2518,14 @@ static struct web_image *shrink(struct web_image *im) {
 /* Loads one picture that's on screen (or nearly). 1 = did something. */
 /* A picture (decoded, or 0 if it couldn't be) put where it belongs. */
 static struct web_image *shrink(struct web_image *im);
+static int pic_events;                      /* (Ed10 V9) a picture's script ran: see what it changed */
+static void picture_event(struct dom_node *n, const char *type) {
+    if (!T->js || strcmp(n->tag, "img")) return;
+    js_dispatch(T->js, n, type);
+    pic_events = 1;
+}
 static void put_picture(struct dom_node *want, int want_bg, struct web_image *im, const char *why) {
-    if (!im) { T->pics_bad++; report_bad_picture(why && why[0] ? why : "not a picture the Browser can read"); return; }
+    if (!im) { T->pics_bad++; report_bad_picture(why && why[0] ? why : "not a picture the Browser can read"); if (!want_bg) picture_event(want, "error"); return; }
     T->pics_ok++;
     want->image = im;
     want->image_state = 2;
@@ -2014,7 +2533,8 @@ static void put_picture(struct dom_node *want, int want_bg, struct web_image *im
     const char *aw = dom_attr(want, "width"), *ah = dom_attr(want, "height");
     long w = aw ? atoi(aw) : 0, h = ah ? atoi(ah) : 0;
     long said = w > 0 && h > 0 ? w * 1000 / h : 0, real = want->image->height ? (long)want->image->width * 1000 / want->image->height : 0;
-    if (!said || real * 50 < said * 49 || real * 50 > said * 51) T->relayout_due = 1;     /* (its box may change shape) */
+    if (!said || real * 50 < said * 49 || real * 50 > said * 51) { T->relayout_due = 1; js_stale(T->js); }     /* (its box may change shape) */
+    picture_event(want, "load");
 }
 
 /* (Ed10 V7) Pictures are decoded on a thread of their own, so a big one
@@ -2079,7 +2599,7 @@ static int load_one_picture(void) {
     int want_bg = 0;
     for (int i = 0; i < T->lay.n; i++) {
         struct layout_item *it = &T->lay.items[i];
-        if ((it->kind != LI_IMAGE && it->kind != LI_BGIMAGE) || it->node->image_state || !strcmp(it->node->tag, "svg")) continue;   /* (<svg>: drawn by paint) */
+        if ((it->kind != LI_IMAGE && it->kind != LI_BGIMAGE) || it->gone || it->node->image_state || !strcmp(it->node->tag, "svg")) continue;   /* (<svg>: drawn by paint) */
         if (it->y + it->h < top || it->y > bottom) continue;
         want = it->node;
         want_bg = it->kind == LI_BGIMAGE ? ((it->flags & LF_MASK) ? 2 : 1) : 0;
@@ -2126,6 +2646,7 @@ static int load_one_picture(void) {
         web_poll = idle_poll;
         cookies_enabled = set.cookies;
         long t0 = uptime_ms();
+        web_referrer = T->refer;
         int r = web_resource(url, T->url, &res, "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.5", 6L << 20);
         web_poll = 0;
         if (r && res.stopped) { want->image_state = 0; return 1; }   /* you did something: try again later */
@@ -2390,11 +2911,14 @@ static void sleep_check(void) {
    0 (the page's own timers): only when there's time. A big page can take
    seconds to restyle, and a page changing itself every second must never
    stop the Browser listening to you. */
+static int form_ready;                                    /* (Ed10 V9) a form waits to be sent: 1 GET, 2 POST */
+static int send_form(void);
 static int after_scripts_when(int now) {
     if (!T->js) return 0;
     int replace = 0;
     const char *to = js_navigation(T->js, &replace);
-    if (to) { char u[1100]; snprintf(u, sizeof u, "%s", to); open_page(u, 0, replace ? 2 : 1); return 1; }
+    if (to) { form_ready = 0; char u[1100]; snprintf(u, sizeof u, "%s", to); open_page(u, 0, replace ? 2 : 1); return 1; }
+    if (send_form()) return 1;                             /* (Ed10 V9) */
     if (js_changed(T->js)) T->restyle_due = 1;
     if (js_styles_changed(T->js)) T->sheets_due = T->restyle_due = 1;   /* (Ed10 V5) */
     if (T->restyle_due && now) { restyle(T); page_title(); set_title(); T->images = set.pictures; }
@@ -2407,7 +2931,8 @@ static int catch_up(void);
 static void run_one_script(void) {
     if (!T->load_status[0]) snprintf(T->load_status, sizeof T->load_status, "%s", T->status[0] ? T->status : " ");
     say("Running the page's scripts...  (Esc stops them)", 0);
-    int more = js_run_next(T->js);
+    int was = work(W_SCRIPT), more = js_run_next(T->js);
+    work(was);
     if (after_scripts_when(0)) return;                      /* (a script sent the page elsewhere) */
     if (!more) {
         snprintf(T->status, sizeof T->status, "%s", T->load_status);
@@ -2433,9 +2958,11 @@ static int catch_up(void) {
     if (!T->awake || (!T->restyle_due && !T->relayout_due)) return 0;
     long gap = T->restyle_cost * 4;
     if (gap < 333) gap = 333;
-    if (uptime_ms() - T->restyled_at < gap) return 0;
-    if (T->restyle_due) { restyle(T); page_title(); set_title(); }
-    else { long a = uptime_ms(); relayout(T); T->restyled_at = uptime_ms(); if (T->restyled_at - a > T->restyle_cost) T->restyle_cost = T->restyled_at - a; T->relayout_due = 0; }
+    if (uptime_ms() - T->restyled_at < gap && !(resized_at && uptime_ms() - resized_at >= 250)) return 0;   /* (a new window's size: as soon as you've stopped) */
+    int sized = resized_at != 0;
+    resized_at = 0;
+    if (T->restyle_due) { restyle(T); page_title(); set_title(); if (sized) size_styled = uptime_ms(); }
+    else { long a = uptime_ms(); relayout(T); T->restyled_at = uptime_ms(); if (T->restyled_at - a > T->restyle_cost) T->restyle_cost = T->restyled_at - a; T->relayout_due = 0; measure_due = 1; js_laid(T->js); }
     T->images = set.pictures;
     return 1;
 }
@@ -2502,12 +3029,13 @@ static struct dom_node *chosen_option(struct dom_node *sel) {
     return pick ? pick : first;
 }
 
-static void submit(struct dom_node *by) {
-    struct dom_node *form = dom_ancestor(by, "form");
-    if (!form) { if (!T->js) say("That box isn't part of a form, and needs JavaScript to do anything.", 1); return; }
-    if (T->js && js_dispatch(T->js, form, "submit")) { after_scripts(); return; }   /* the page's script sends it its own way */
-    static char q[16384];
+/* (Ed10 V9) A form, ready to go: worked out at once (as it is now), sent once no script is running. by: the button, or 0. */
+static char form_to[1100 + 16384], form_post[16384];
+static void prepare_form(struct dom_node *form, struct dom_node *by) {
+    char *q = form_post;
+    enum { QMAX = sizeof form_post };
     int n = 0;
+    form_ready = 0;
     q[0] = 0;
     for (struct dom_node *c = form; c; c = dom_next(c, form)) {
         if (c->type != DOM_ELEMENT) continue;
@@ -2533,10 +3061,10 @@ static void submit(struct dom_node *by) {
             }
         }
         if (!value) continue;
-        if (n && n < (int)sizeof q - 1) q[n++] = '&';
-        put_encoded(q, &n, sizeof q, name);
-        if (n < (int)sizeof q - 1) q[n++] = '=';
-        put_encoded(q, &n, sizeof q, value);
+        if (n && n < QMAX - 1) q[n++] = '&';
+        put_encoded(q, &n, QMAX, name);
+        if (n < QMAX - 1) q[n++] = '=';
+        put_encoded(q, &n, QMAX, value);
     }
     char to[1100];
     const char *action = dom_attr(form, "action");
@@ -2544,24 +3072,51 @@ static void submit(struct dom_node *by) {
     else if (!web_resolve(page_base(), action, to, sizeof to)) { say("This form can't be sent (it needs JavaScript).", 1); return; }
     if (!T->internal && is_web(T->url) && !is_web(to)) { say("A web page can't send a form to this computer.", 1); return; }
     const char *method = dom_attr(form, "method");
-    focus = F_PAGE;
-    if (method && starts_ci(method, "post")) { open_page(to, q, 1); return; }
+    if (method && starts_ci(method, "post")) { snprintf(form_to, sizeof form_to, "%s", to); form_ready = 2; return; }
     char *qm = strchr(to, '?');
     if (qm) *qm = 0;
-    static char full[1100 + 16384];
-    snprintf(full, sizeof full, "%s?%s", to, q);
-    full[1099] = 0;
-    open_page(full, 0, 1);
+    snprintf(form_to, sizeof form_to, "%s?%s", to, q);
+    form_to[1099] = 0;
+    form_ready = 1;
 }
+/* 1 = sent it. */
+static int send_form(void) {
+    int r = form_ready;
+    form_ready = 0;
+    if (!r) return 0;
+    if (focus != F_FIND) focus = F_PAGE;
+    open_page(form_to, r == 2 ? form_post : 0, 1);
+    return 1;
+}
+/* Send the form, as its button (by) or the page asked: its scripts hear "submit" first. */
+static void submit(struct dom_node *form, struct dom_node *by) {
+    if (T->js) { js_submit(T->js, form, by); after_scripts(); return; }
+    prepare_form(form, by);
+    send_form();
+}
+
+/* ---------- (Ed10 V9) The page's focus ---------- */
+static int is_inside(struct dom_node *n, struct dom_node *of) { for (; n; n = n->parent) if (n == of) return 1; return 0; }
+/* n has the focus now (0: nothing has). Called by js.c when a script or page_focus moves it. */
+static void focus_here(struct dom_node *n) {
+    int box = n && is_typing_box(n);
+    field = box ? n : 0;
+    if (box && !n->value) n->value = strdup_(control_value(n));
+    if (n) tab_from = 0; else if (chosen) tab_from = chosen;
+    chosen = box ? 0 : n;                                     /* (so Enter never presses a button that lost the focus) */
+    if (focus != F_FIND) focus = box ? F_FIELD : F_PAGE;      /* (a page can't take the keys from Find; the address bar's never come here) */
+}
+/* You moved the focus: its scripts hear blur and focus. */
+static void page_focus(struct dom_node *n) { if (T->js) js_focus(T->js, n); else focus_here(n); }
 
 /* Clicking (or Enter on) a form control. */
 static void use_control(struct dom_node *n) {
-    if (is_typing_box(n)) { focus = F_FIELD; field = n; if (!n->value) n->value = strdup_(control_value(n)); return; }
+    if (is_typing_box(n)) return;                             /* (page_focus did it) */
     if (!strcmp(n->tag, "input") && input_type(n, "checkbox")) {
         n->checked = !(n->checked >= 0 ? n->checked : dom_attr(n, "checked") != 0);
         mark_edited();
+        css_touch_attr(n, "checked", 0, "");
         T->restyle_due = 1;                                   /* (Ed10 V6: for :checked styles) */
-        if (T->js) { js_dispatch(T->js, n, "input"); js_dispatch(T->js, n, "change"); after_scripts(); }
         return;
     }
     if (!strcmp(n->tag, "input") && input_type(n, "radio")) {
@@ -2572,8 +3127,8 @@ static void use_control(struct dom_node *n) {
             if (o->type == DOM_ELEMENT && !strcmp(o->tag, "input") && input_type(o, "radio") && name && dom_attr(o, "name") && !strcmp(dom_attr(o, "name"), name)) o->checked = 0;
         n->checked = 1;
         mark_edited();
+        css_touch_all();                                      /* (the others of its group aren't any more) */
         T->restyle_due = 1;
-        if (T->js) { js_dispatch(T->js, n, "input"); js_dispatch(T->js, n, "change"); after_scripts(); }
         return;
     }
     if (!strcmp(n->tag, "select")) {                          /* the next choice */
@@ -2588,18 +3143,48 @@ static void use_control(struct dom_node *n) {
         }
         if (!next) next = first;
         if (next) next->checked = 1;
+        css_touch_attr(n, "value", 0, "");
         mark_edited();
         char *t = next ? dom_text_content(next) : 0;
         char m[200];
         snprintf(m, sizeof m, "Chose: %s   (click again for the next one)", t ? t : "");
         free(t);
         say(m, 0);
+        if (T->js) { js_dispatch(T->js, n, "input"); js_dispatch(T->js, n, "change"); after_scripts(); }
         return;
     }
-    if (is_button(n)) { submit(n); return; }
+    if (is_button(n)) {                                       /* (with scripts, js_click has sent it) */
+        struct dom_node *form = dom_ancestor(n, "form");
+        if (form) submit(form, n);
+        return;
+    }
     if (!T->js) say("That button needs JavaScript, which is off in Settings.", 1);
 }
+/* (Ed10 V9) A click on it, by the mouse or a key; at: what in it was clicked. */
+static void click_control(struct dom_node *n, struct dom_node *at) {
+    if (dom_attr(n, "disabled")) return;
+    if (T->js) {
+        if (js_click(T->js, n, at)) { if (input_type(n, "checkbox") || input_type(n, "radio")) mark_edited(); after_scripts(); return; }
+        if (after_scripts()) return;
+    }
+    use_control(n);
+}
+/* Enter in a one-line box: as a click on the form's first submit button, or without one just send it. */
+static void enter_sends(struct dom_node *f) {
+    struct dom_node *form = dom_ancestor(f, "form");
+    if (!form) { if (!T->js) say("That box isn't part of a form, and needs JavaScript to do anything.", 1); return; }
+    for (struct dom_node *c = form; c; c = dom_next(c, form))
+        if (c->type == DOM_ELEMENT && is_button(c)) { click_control(c, c); return; }
+    submit(form, 0);
+}
 
+/* (Ed10 V9) Is it there to be clicked at (x, py), not cut off by a box around it? */
+static int shows_at(const struct layout_item *it, int x, long py) {
+    if (it->gone || it->unseen || it->kind == LI_CLIP || (it->node && it->node->style && it->node->style->no_click)) return 0;
+    if (!it->clip) return 1;
+    const struct layout_cut *k = &T->lay.clips[it->clip - 1];
+    return x >= k->x0 && x < k->x1 && py >= k->y0 && py < k->y1;
+}
 /* The element at a point on screen (the deepest), for scripts' events. */
 static struct dom_node *node_at(int x, int y) {
     if (y < page_y || y >= pic.height - STATUS_H || x >= view_w()) return 0;
@@ -2607,7 +3192,7 @@ static struct dom_node *node_at(int x, int y) {
     for (int i = T->lay.n - 1; i >= 0; i--) {
         struct layout_item *it = &T->lay.items[i];
         long iy = (it->flags & LF_FIXED) ? py - T->scroll : py;    /* (Ed9 V3.3) fixed: where it's drawn */
-        if (x >= it->x && x < it->x + it->w && iy >= it->y && iy < it->y + it->h) return it->node;
+        if (x >= it->x && x < it->x + it->w && iy >= it->y && iy < it->y + it->h && shows_at(it, x, iy)) { struct dom_node *n = it->node; while (n && n->generated) n = n->parent; return n; }   /* (Ed10 V9: a ::before is its element's) */
     }
     return T->dom ? dom_find(T->dom, "body") : 0;
 }
@@ -2626,9 +3211,9 @@ static struct dom_node *thing_at(int x, int y) {
     long py = y - page_y + T->scroll;
     for (int i = T->lay.n - 1; i >= 0; i--) {
         struct layout_item *it = &T->lay.items[i];
-        if (it->kind == LI_RECT || it->kind == LI_MARKER) continue;
+        if (it->kind == LI_MARKER || (it->kind == LI_RECT && it->color != 0xFF000000u)) continue;   /* (that colour: a link over a card) */
         long iy = (it->flags & LF_FIXED) ? py - T->scroll : py;    /* (Ed9 V3.3) */
-        if (x < it->x || x >= it->x + it->w || iy < it->y || iy >= it->y + it->h) continue;
+        if (x < it->x || x >= it->x + it->w || iy < it->y || iy >= it->y + it->h || !shows_at(it, x, iy)) continue;
         if (it->kind == LI_CONTROL) return it->node;
         struct dom_node *bt = dom_ancestor(it->node, "button");   /* (Ed10 V6) a <button>: anything in it */
         if (bt) return bt;
@@ -2652,11 +3237,13 @@ static void scroll_to_item(int i) {
 /* Tab: the next link or control after the chosen one (or from the top of the window). */
 static void next_link(void) {
     int start = 0;
-    if (chosen) {
+    struct dom_node *from = chosen ? chosen : tab_from;
+    tab_from = 0;
+    if (from) {
         for (int i = 0; i < T->lay.n; i++) {
             struct layout_item *it = &T->lay.items[i];
             struct dom_node *t = it->kind == LI_CONTROL ? it->node : dom_ancestor(it->node, "button") ? dom_ancestor(it->node, "button") : dom_ancestor(it->node, "a");
-            if (t == chosen) start = i + 1;
+            if (t == from) start = i + 1;
         }
     } else {
         for (int i = 0; i < T->lay.n; i++) if (T->lay.items[i].y >= T->scroll) { start = i; break; }
@@ -2664,12 +3251,13 @@ static void next_link(void) {
     for (int i = start; i < T->lay.n; i++) {
         struct layout_item *it = &T->lay.items[i];
         struct dom_node *t = 0;
+        if (it->gone || it->unseen) continue;
         if (it->kind == LI_CONTROL) t = it->node;
         else if (it->kind == LI_TEXT || it->kind == LI_IMAGE) {
             t = dom_ancestor(it->node, "button");                  /* (Ed10 V6) */
             if (!t) { t = dom_ancestor(it->node, "a"); if (t && !dom_attr(t, "href")) t = 0; }
         }
-        if (!t || t == chosen) continue;
+        if (!t || t == from || (is_control(t) && dom_attr(t, "disabled"))) continue;
         chosen = t;
         scroll_to_item(i);
         if (t->type == DOM_ELEMENT && !strcmp(t->tag, "a")) {
@@ -2695,7 +3283,7 @@ static void find_all(void) {
     if (!fl) return;
     for (int i = 0; i < T->lay.n; i++) {
         struct layout_item *it = &T->lay.items[i];
-        if (it->kind != LI_TEXT) continue;
+        if (it->kind != LI_TEXT || it->gone) continue;
         for (int k = 0; k + fl <= it->len; k++) {
             int m = 1;
             for (int j = 0; j < fl && m; j++) if (lower(it->text[k + j]) != lower((unsigned char)find_text[j])) m = 0;
@@ -2805,7 +3393,7 @@ static void press(int x, int y, int ctrl) {
         if (ui_inside(x, y, btn_x(0), 6, 30, 24)) back();
         else if (ui_inside(x, y, btn_x(1), 6, 30, 24)) forward();
         else if (ui_inside(x, y, btn_x(2), 6, 30, 24)) {
-            if (T->loading && T->chan) { struct event esc = { EVENT_KEY, 0, 0, KEY_ESCAPE }; send_msg(T->chan, M_EVENT, 0, 0, 0, &esc, (long)sizeof esc); }   /* (Ed10 V8) stop */
+            if (T->loading && T->chan) { struct event esc = { EVENT_KEY, 0, 0, KEY_ESCAPE }; send_msg(T->chan, M_EVENT, T->nkeys, 0, T->key_turn, &esc, (long)sizeof esc); }   /* (Ed10 V8) stop */
             else open_page(T->url[0] ? T->url : "about:start", 0, 0);
         }
         else if (ui_inside(x, y, go_x(), 6, 40, 24)) { char t[1100]; snprintf(t, sizeof t, "%s", address.text); go_typed(t); }
@@ -2838,74 +3426,144 @@ page:
         return;
     }
     struct dom_node *t = thing_at(x, y);
-    if (focus == F_FIELD && t != field) focus = F_PAGE;
-    if (T->js) {
-        struct dom_node *target = node_at(x, y);
+    struct dom_node *target = node_at(x, y), *to = t;
+    pointing = 0;
+    if (!to) for (to = target; to && !(to->type == DOM_ELEMENT && dom_attr(to, "tabindex")); to = to->parent) {}
+    if (focus == F_FIND && to && is_control(to) && is_typing_box(to) && !dom_attr(to, "disabled")) focus = F_PAGE;   /* (you may take the keys from Find; a page can't) */
+    page_focus(to);                                         /* (Ed10 V9) */
+    if (T->js && !(t && is_control(t) && is_inside(target, t))) {     /* (a control's own click: click_control) */
         if (target && js_dispatch(T->js, target, "click")) { after_scripts(); return; }   /* a script handled it */
         if (after_scripts()) return;
     }
     /* (Ed10 V3) A <details>' <summary>: opens or closes it. */
     {
-        struct dom_node *hit = node_at(x, y);
+        struct dom_node *hit = target && is_inside(target, T->dom) ? target : 0;
         struct dom_node *sum = hit ? dom_ancestor(hit, "summary") : 0;
         if (sum && sum->parent && sum->parent->type == DOM_ELEMENT && !strcmp(sum->parent->tag, "details") && !(t && dom_attr(t, "href"))) {
+            css_touch_attr(sum->parent, "open", dom_attr(sum->parent, "open") ? "" : 0, dom_attr(sum->parent, "open") ? 0 : "");
             if (dom_attr(sum->parent, "open")) dom_remove_attr(sum->parent, "open"); else dom_set_attr(sum->parent, "open", "");
             T->restyle_due = 1;
             return;
         }
     }
     if (!t) return;
-    if (is_control(t)) { chosen = 0; use_control(t); return; }
-    follow_href(dom_attr(t, "href"), ctrl);
+    if (is_control(t)) { chosen = 0; click_control(t, is_inside(target, t) ? target : t); return; }
+    const char *href = dom_attr(t, "href");
+    if (href) follow_href(href, ctrl);
 }
 
 /* ---------- Keys ---------- */
-static void type_in_field(int k) {
-    struct dom_node *f = field;
+/* (Ed10 V9) A key as the web names it. Crimson OS sends characters, not keys: the
+   code is where a US keyboard has it. 1 = it types something (a keypress too). */
+static int keys_mods;                                       /* Shift, Ctrl, Alt with the key being handled (from the Browser) */
+static int web_key(int k, char key[16], char code[16], int *kc, int *mods) {
+    static const struct { int k; const char *key, *code; int kc; } named[] = {
+        { '\n', "Enter", "Enter", 13 }, { '\r', "Enter", "Enter", 13 }, { '\t', "Tab", "Tab", 9 }, { '\b', "Backspace", "Backspace", 8 },
+        { KEY_ESCAPE, "Escape", "Escape", 27 }, { ' ', " ", "Space", 32 }, { KEY_UP, "ArrowUp", "ArrowUp", 38 }, { KEY_DOWN, "ArrowDown", "ArrowDown", 40 },
+        { KEY_LEFT, "ArrowLeft", "ArrowLeft", 37 }, { KEY_RIGHT, "ArrowRight", "ArrowRight", 39 }, { KEY_HOME, "Home", "Home", 36 }, { KEY_END, "End", "End", 35 },
+        { KEY_PAGE_UP, "PageUp", "PageUp", 33 }, { KEY_PAGE_DOWN, "PageDown", "PageDown", 34 }, { KEY_DELETE, "Delete", "Delete", 46 } };
+    static const char marks[] = "`~-_=+[{]}\\|;:'\",<.>/?", digits[] = ")!@#$%^&*(";
+    static const struct { const char *code; int kc; } mark[] = { { "Backquote", 192 }, { "Minus", 189 }, { "Equal", 187 }, { "BracketLeft", 219 }, { "BracketRight", 221 },
+        { "Backslash", 220 }, { "Semicolon", 186 }, { "Quote", 222 }, { "Comma", 188 }, { "Period", 190 }, { "Slash", 191 } };
+    for (unsigned i = 0; i < sizeof named / sizeof *named; i++) if (named[i].k == k) {
+        snprintf(key, 16, "%s", named[i].key); snprintf(code, 16, "%s", named[i].code); *kc = named[i].kc;
+        return k == '\n' || k == '\r' || k == ' ';
+    }
+    int c = k;
+    if (k > 0 && k < 27) { c = 'a' + k - 1; *mods |= MOD_CTRL_KEY; }         /* Ctrl+letter */
+    if (c <= ' ' || c > '~') { key[0] = code[0] = 0; *kc = 0; return 0; }
+    key[0] = (char)c; key[1] = 0;
+    const char *d;
+    int shift = 0;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { shift = c <= 'Z'; *kc = c & ~32; snprintf(code, 16, "Key%c", *kc); }
+    else if (c >= '0' && c <= '9') { *kc = c; snprintf(code, 16, "Digit%c", c); }
+    else if ((d = strchr(digits, c))) { shift = 1; *kc = '0' + (int)(d - digits); snprintf(code, 16, "Digit%c", *kc); }
+    else { int i = (int)(strchr(marks, c) - marks); shift = i & 1; *kc = mark[i / 2].kc; snprintf(code, 16, "%s", mark[i / 2].code); }
+    if (k >= ' ') *mods = shift ? *mods | MOD_SHIFT_KEY : *mods & ~MOD_SHIFT_KEY;   /* (the character says it best) */
+    return k >= ' ';
+}
+/* Tells the page's scripts about it. 1 = they prevented it. */
+static int tell_key(const char *type, int k) {
+    char key[16], code[16];
+    int kc = 0, mods = keys_mods, types = web_key(k, key, code, &kc, &mods);
+    if (!strcmp(type, "keypress") && !types) return 0;
+    return js_key(T->js, type, key, code, kc, k == '\n' || k == '\r' ? 13 : k, mods);
+}
+
+/* Changes the box's text as asked: its scripts may stop it (beforeinput), and hear about it (input). add: 0 = Backspace. */
+static void edit_field(const char *how, const char *add) {
+    if (!field || dom_attr(field, "readonly") || dom_attr(field, "disabled")) return;
+    const char *data = add && *add != '\n' ? add : 0;
+    if (T->js && js_input(T->js, "beforeinput", how, data)) return;
+    struct dom_node *f = field;                               /* (as the scripts left it) */
+    if (!f) return;
     if (!f->value) f->value = strdup_(control_value(f));
     if (!f->value) return;
-    int n = (int)strlen(f->value);
-    int area = !strcmp(f->tag, "textarea");
+    long n = (long)strlen(f->value);
+    if (!add) {
+        if (!n) return;
+        do n--; while (n && (f->value[n] & 0xC0) == 0x80);     /* (a whole UTF-8 character) */
+        f->value[n] = 0;
+    } else {
+        int area = !strcmp(f->tag, "textarea");
+        char *m = n < 4000 ? realloc(f->value, (size_t)n + strlen(add) + 1) : 0;
+        if (!m) return;
+        f->value = m;
+        for (; *add; add++) if ((*add >= ' ' && *add <= '~') || (area && *add == '\n')) m[n++] = *add;
+        m[n] = 0;
+    }
+    css_touch_attr(f, "value", 0, "");                        /* (:placeholder-shown) */
+    mark_edited();
+    if (T->js) js_input(T->js, "input", how, data);
+}
+static void type_in_field(int k) {
+    struct dom_node *f = field;
     if (k == '\n' || k == '\r') {
-        if (area) { char *m = realloc(f->value, (size_t)n + 2); if (m) { f->value = m; m[n] = '\n'; m[n + 1] = 0; mark_edited(); } return; }
-        submit(f);
+        if (!strcmp(f->tag, "textarea")) { edit_field("insertLineBreak", "\n"); return; }
+        if (T->js) js_change(T->js);
+        enter_sends(f);
         return;
     }
-    if (k == KEY_ESCAPE) { focus = F_PAGE; return; }
-    if (k == '\t') { focus = F_PAGE; chosen = f; next_link(); return; }
-    if (k == '\b') { if (n) f->value[n - 1] = 0; mark_edited(); return; }
+    if (k == KEY_ESCAPE) { page_focus(0); return; }
+    if (k == '\t') { chosen = f; next_link(); page_focus(chosen); return; }
+    if (k == '\b') { edit_field("deleteContentBackward", 0); return; }
     if (k == KEY_CTRL('v')) {
         char clip[1024];
         long c = as_tab ? rpc(T_CLIP_GET, 0, "", clip, sizeof clip, 0) : clipboard_get(clip, sizeof clip - 1);
         if (c < 0) c = 0;
         if (c > (long)sizeof clip - 1) c = sizeof clip - 1;
-        char *m = realloc(f->value, (size_t)(n + c + 1));
-        if (!m) return;
-        f->value = m;
-        for (long i = 0; i < c; i++) if ((clip[i] >= ' ' && clip[i] <= '~') || (area && clip[i] == '\n')) m[n++] = clip[i];
-        m[n] = 0;
-        mark_edited();
+        clip[c] = 0;
+        if (c) edit_field("insertFromPaste", clip);
         return;
     }
-    if (k >= ' ' && k <= '~' && n < 4000) {
-        char *m = realloc(f->value, (size_t)n + 2);
-        if (!m) return;
-        f->value = m;
-        m[n] = (char)k; m[n + 1] = 0;
-        mark_edited();
-        if (T->js) { js_dispatch(T->js, f, "input"); after_scripts(); }
-    }
+    if (k >= ' ' && k <= '~') { char one[2] = { (char)k, 0 }; edit_field("insertText", one); }
 }
 
 static void type_in_find(int k) {
     int n = (int)strlen(find_text);
-    if (k == KEY_ESCAPE) { focus = F_PAGE; return; }
+    if (k == KEY_ESCAPE) { focus = field ? F_FIELD : F_PAGE; return; }
     if (k == '\n' || k == '\r') { find_next(1); return; }
     if (k == '\b') { if (n) find_text[n - 1] = 0; find_at = -1; find_next(0); return; }
     if (k >= ' ' && k <= '~' && n < (int)sizeof find_text - 1) { find_text[n] = (char)k; find_text[n + 1] = 0; find_at = -1; find_next(0); }
 }
 
+/* (Ed10 V8) Typing with nothing chosen goes to the address bar, which is the Browser's. (Ed10 V9) Until it has
+   the keys, those already on their way here go back to it too: none of them to the page's scripts. */
+static int key_turn, key_number, turn_wanted;              /* from the Browser with each key: whose turn, and its number */
+static void to_address(void) { turn_wanted = key_turn + 1; send_msg(0, T_ADDRKEY, key_number, 0, key_turn, 0, 0); }
+static void key_does(int k);
 static void key(int k) {
+    if (focus == F_FIELD && field && !is_inside(field, T->dom)) page_focus(0);     /* (a script took it out of the page) */
+    int letter = k > ' ' && k <= '~';
+    if (as_tab && key_turn < turn_wanted) return;             /* (typed before the Browser took over: it has them) */
+    struct js_page *p = T->js;
+    if (!p || focus == F_FIND || focus == F_ADDRESS || (focus == F_PAGE && letter)) { key_does(k); return; }   /* (not the page's) */
+    if (!tell_key("keydown", k) && !tell_key("keypress", k)) key_does(k);
+    if (T->js != p) return;                                   /* (it went elsewhere) */
+    tell_key("keyup", k);                                     /* (Crimson OS doesn't say when a key is let go) */
+    after_scripts();
+}
+static void key_does(int k) {
     switch (k) {
     case KEY_CTRL('l'): leave_address(); focus = F_ADDRESS; text_box_select_all(&address); return;
     case KEY_CTRL('r'): leave_address(); open_page(T->url, 0, 0); return;
@@ -2931,15 +3589,22 @@ static void key(int k) {
     case KEY_PAGE_DOWN: case ' ': T->scroll += page; break;
     case KEY_HOME:      T->scroll = 0; break;
     case KEY_END:       T->scroll = max_scroll(); break;
-    case '\t':          next_link(); break;
+    case '\t':          next_link(); page_focus(chosen); break;
     case '\n': case '\r':
-        if (chosen) { if (is_control(chosen)) use_control(chosen); else follow_href(dom_attr(chosen, "href"), 0); }
+        if (chosen && !is_inside(chosen, T->dom)) chosen = 0;    /* (a script took it out of the page) */
+        if (chosen && is_control(chosen)) click_control(chosen, chosen);
+        else if (chosen && dom_attr(chosen, "href")) {
+            struct dom_node *a = chosen;                       /* (its script may move the focus, or take the href away) */
+            if (T->js && js_dispatch(T->js, a, "click")) return;
+            const char *href = dom_attr(a, "href");
+            if (href) follow_href(href, 0);
+        }
         return;
     case '\b': case KEY_LEFT: back(); return;
     case KEY_RIGHT:     forward(); return;
-    case KEY_ESCAPE:    if (menu_open) menu_open = 0; else chosen = 0; break;
+    case KEY_ESCAPE:    if (menu_open) menu_open = 0; else chosen = tab_from = 0; break;
     default:
-        if (k > ' ' && k <= '~' && as_tab) { send_msg(0, T_ADDRKEY, k, 0, 0, 0, 0); return; }
+        if (k > ' ' && k <= '~' && as_tab) { to_address(); return; }
         if (k > ' ' && k <= '~') { focus = F_ADDRESS; text_box_set(&address, ""); text_box_key(&address, k); }
         break;
     }
@@ -2947,19 +3612,209 @@ static void key(int k) {
 }
 
 /* ---------- What scripts can ask of the Browser ---------- */
-static int js_fetch(const char *url, const char *method, const char *body, char **text, long *len, int *status, char *type, int typemax) {
+/* ---------- (Ed10 V9) What a page's scripts ask of other sites ----------
+   As every browser does it (the Fetch standard's "CORS"): the other site is told which site asks (Origin).
+   A request a plain form couldn't make (a header of the script's own, another method, or for us any POST)
+   isn't sent until that site has said yes to it (an OPTIONS request first). And the script is given the
+   answer only if that site says this one may read it. No cookies, unless the script asks for them to be
+   sent and the site agrees. */
+struct own { char *out; int n, max; char need[600]; };   /* the lines to send; the names the other site must allow, in alphabetical order ("," between) */
+/* May the value go to a site that hasn't been asked? (what a plain form or link could say) */
+static int plain_value(const char *name, const char *v, int l) {
+    if (l > 128) return 0;
+    int lang = !strcmp(name, "accept-language") || !strcmp(name, "content-language");
+    for (int i = 0; i < l; i++) {
+        unsigned char q = (unsigned char)v[i];
+        if (lang && !((q >= 'a' && q <= 'z') || (q >= 'A' && q <= 'Z') || (q >= '0' && q <= '9') || strchr(" *,-.;=", q))) return 0;
+        if (strchr("\"():<>?@[\\]{}\x7f", q)) return 0;
+    }
+    if (lang || !strcmp(name, "accept")) return 1;
+    if (strcmp(name, "content-type")) return 0;
+    static const char *const types[] = { "application/x-www-form-urlencoded", "text/plain", "multipart/form-data", 0 };
+    for (int i = 0; types[i]; i++) { int t = (int)strlen(types[i]); if (l >= t && starts_ci(v, types[i]) && (l == t || v[t] == ';' || v[t] == ' ')) return 1; }
+    return 0;
+}
+/* `name` into the list, where it belongs (once). 0 = no room. */
+static int need_name(char *list, int max, const char *name) {
+    int l = (int)strlen(name), n = (int)strlen(list);
+    char *a = list;
+    while (*a) {
+        char *e = strchr(a, ',');
+        int al = e ? (int)(e - a) : (int)strlen(a), c = strncmp(a, name, (size_t)(al < l ? al : l));
+        if (!c) c = al - l;
+        if (!c) return 1;
+        if (c > 0) break;
+        a += al + (e ? 1 : 0);
+        if (!e) break;
+    }
+    if (n + l + 2 > max) return 0;
+    if (!*a) { snprintf(a, (size_t)(max - (a - list)), "%s%s", a > list ? "," : "", name); return 1; }
+    memmove(a + l + 1, a, strlen(a) + 1);
+    memcpy(a, name, (size_t)l); a[l] = ',';
+    return 1;
+}
+static void own_headers(const char *h, int own, int post, int blind, int noauth, struct own *w) {
+    static const char *never[] = { "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method", "connection", "content-length",
+        "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding", "upgrade", "user-agent", "via", 0 };
+    w->n = 0;
+    w->out[0] = w->need[0] = 0;
+    for (const char *e; h && *h; h = *e ? e + 1 : e) {
+        e = strchr(h, '\n');
+        if (!e) e = h + strlen(h);
+        const char *c = memchr(h, ':', (size_t)(e - h));
+        char name[80];
+        int l = c ? (int)(c - h) : 0, bad = l < 1 || l >= (int)sizeof name;
+        for (int i = 0; i < l && !bad; i++) {
+            char q = h[i];
+            if (q >= 'A' && q <= 'Z') q += 32;
+            if (!((q >= 'a' && q <= 'z') || (q >= '0' && q <= '9') || q == '-' || q == '_')) bad = 1;
+            name[i] = q;
+        }
+        if (bad) continue;
+        name[l] = 0;
+        for (int i = 0; never[i]; i++) if (!strcmp(name, never[i])) bad = 1;
+        if (!strncmp(name, "proxy-", 6) || !strncmp(name, "sec-", 4)) bad = 1;
+        const char *v = c + 1;
+        while (v < e && *v == ' ') v++;
+        for (const char *q = v; q < e; q++) if ((unsigned char)*q < ' ' && *q != '\t') bad = 1;
+        int type = !strcmp(name, "content-type"), plain = plain_value(name, v, (int)(e - v));
+        if (bad || (type && !post) || (blind && !plain) || (noauth && !strcmp(name, "authorization"))) continue;
+        if (w->n + l + (e - v) + 8 >= w->max) continue;
+        if (!own && !plain && !need_name(w->need, sizeof w->need, name)) continue;
+        const char *as = type ? "Content-Type" : !strcmp(name, "accept") ? "Accept" : !strcmp(name, "accept-language") ? "Accept-Language" : name;
+        w->n += snprintf(w->out + w->n, (size_t)(w->max - w->n), "%s: %.*s\r\n", as, (int)(e - v), v);
+    }
+}
+/* Is the word in the list ("a, b, c")? all: a "*" means every word. */
+static int listed(const char *list, const char *word, int l, int all) {
+    while (*list) {
+        while (*list == ' ' || *list == ',' || *list == '\t') list++;
+        const char *a = list;
+        while (*list && *list != ',' && *list != ' ' && *list != '\t') list++;
+        if (all && list - a == 1 && *a == '*') return 1;
+        if (list - a != l) continue;
+        int same = 1;
+        for (int i = 0; i < l && same; i++) { char x = a[i], y = word[i]; if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; same = x == y; }
+        if (same && l) return 1;
+    }
+    return 0;
+}
+/* Does the answer let `page`'s scripts read it? */
+static int may_read(const struct web_page *pg, const char *me, int cookies) {   /* me: "https://www.cnn.com" */
+    char v[600];
+    if (!web_header(pg, "Access-Control-Allow-Origin", v, sizeof v)) return 0;
+    if (!strcmp(v, "*")) return !cookies;
+    if (strcmp(v, me)) return 0;
+    return !cookies || (web_header(pg, "Access-Control-Allow-Credentials", v, sizeof v) && !strcmp(v, "true"));
+}
+/* What other sites said yes to, for as long as they said (each address on its own, as the standard has it). */
+static struct yes { char url[400], me[300], method[10], need[600]; int cookies; long until; } yeses[64];
+static int yes_at;
+/* Asks the other site whether this request may be sent. 1 = yes; 0 = no (why: in words). */
+static int site_allows(const char *url, const char *method, const char *need, int cookies, const char *me, char *why, int max) {
+    static struct web_page pre;
+    for (int i = 0; i < 64; i++) {
+        struct yes *y = &yeses[i];
+        if (y->until > uptime_ms() && y->cookies == cookies && !strcmp(y->url, url) && !strcmp(y->me, me) && !strcmp(y->method, method) && !strcmp(y->need, need)) return 1;
+    }
+    char ask[800], v[4096];
+    snprintf(ask, sizeof ask, "Access-Control-Request-Method: %s\r\n%s%s%s", method, need[0] ? "Access-Control-Request-Headers: " : "", need, need[0] ? "\r\n" : "");
+    const char *extra = web_extra, *was = web_method;
+    int none = web_no_cookies;
+    web_stay = 1;                                               /* (being sent elsewhere is no yes) */
+    web_extra = ask; web_method = "OPTIONS"; web_no_cookies = 1;
+    web_resource(url, T->url, &pre, "*/*", 64L << 10);
+    web_extra = extra; web_method = was; web_no_cookies = none;
+    if (!pre.status) { snprintf(why, (size_t)max, "it didn't answer when asked first"); return 0; }
+    if (pre.status < 200 || pre.status > 299) { snprintf(why, (size_t)max, "asked first, it said %d", pre.status); return 0; }
+    if (!may_read(&pre, me, cookies)) { snprintf(why, (size_t)max, "asked first, it doesn't let this site in"); return 0; }
+    int plain = !strcmp(method, "GET") || !strcmp(method, "HEAD") || !strcmp(method, "POST");
+    if (!plain && !(web_header(&pre, "Access-Control-Allow-Methods", v, sizeof v) && listed(v, method, (int)strlen(method), !cookies))) { snprintf(why, (size_t)max, "it doesn't allow %s", method); return 0; }
+    if (!web_header(&pre, "Access-Control-Allow-Headers", v, sizeof v)) v[0] = 0;
+    for (const char *a = need, *e; *a; a = *e ? e + 1 : e) {
+        e = strchr(a, ',');
+        if (!e) e = a + strlen(a);
+        int l = (int)(e - a);
+        if (!listed(v, a, l, !cookies && !(l == 13 && !strncmp(a, "authorization", 13)))) { snprintf(why, (size_t)max, "it doesn't allow the header %.*s", l, a); return 0; }
+    }
+    long keep = 5;                                              /* (seconds, if it doesn't say) */
+    if (web_header(&pre, "Access-Control-Max-Age", v, sizeof v)) keep = strtol(v, 0, 10);
+    if (keep > 0 && strlen(url) < sizeof yeses[0].url) {
+        struct yes *y = &yeses[yes_at++ % 64];
+        snprintf(y->url, sizeof y->url, "%s", url); snprintf(y->me, sizeof y->me, "%s", me); snprintf(y->method, sizeof y->method, "%s", method); snprintf(y->need, sizeof y->need, "%s", need);
+        y->cookies = cookies; y->until = uptime_ms() + (keep > 7200 ? 7200 : keep) * 1000;
+    }
+    return 1;
+}
+static void asked_in_vain(const char *url, int status, const char *why) {
+    if (strcmp(rep.url, T->url)) return;
+    rep.asked_bad++;
+    report_due = 1;
+    if (rep.nasked == 8) return;
+    size_t l = 0;
+    while (url[l] && url[l] != '?' && url[l] != '#') l++;
+    snprintf(rep.asked[rep.nasked].url, sizeof rep.asked[0].url, "%.*s%s", l > 150 ? 150 : (int)l, url, url[l] ? "?..." : l > 150 ? "..." : "");   /* (what's after the ? may be private) */
+    snprintf(rep.asked[rep.nasked].why, sizeof rep.asked[0].why, "%s", why);
+    rep.asked[rep.nasked++].status = status;
+}
+/* An answer that sends the request elsewhere is taken a step at a time: at each address it's decided anew
+   what may be sent and whether that site was asked. Once another site has been involved, its rules hold to
+   the end, even back home; and one that sends us on to a third isn't told who we are ("null"). */
+static int js_fetch(const char *url, const char *method, const char *body, const char *headers, int how, char **text, long *len, int *status, char *type, int typemax) {
     struct web_url u, page;
     if (!web_parse_url(url, &u) || !web_parse_url(T->url, &page)) return -1;
-    int post = method && !strcmp(method, "POST");
-    if (post) {                                               /* (only to the page's own site: no forged forms elsewhere) */
-        size_t a = strlen(u.host), b = strlen(page.host);
-        if (strcmp(u.host, page.host) && !(a > b && u.host[a - b - 1] == '.' && !strcmp(u.host + a - b, page.host))) return -1;
-    }
+    static const char *const methods[] = { "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", 0 };
+    int m = 0;
+    while (methods[m] && method && strcmp(methods[m], method)) m++;
+    if (!methods[m]) return -1;                               /* (OPTIONS, TRACE and the rest: not from here) */
     static struct web_page xp;
-    web_poll = poll_events;
-    int r = post ? web_send(url, body ? body : "", &xp, 0) : web_resource(url, T->url, &xp, "*/*", 4L << 20);
+    static char extra[5000];
+    char why[120] = "", me[300], at[1100];
+    web_origin_text(&page, me, sizeof me);
+    snprintf(at, sizeof at, "%s", url);
+    if (!body) body = "";
+    int r = -1, ok = 1, ask = 0, noauth = 0, with = (how & JS_FETCH_COOKIES) != 0, blind = headers && (how & JS_FETCH_BLIND);
+    web_referrer = T->refer;
+    web_poll = js_stop;
+    fetching++;
+    int doing = work(W_NET);
+    if (!headers) {                                           /* a <script src> or a module: as pictures are fetched */
+        web_from = T->url; web_extra = "";
+        r = web_resource(url, T->url, &xp, "*/*", 4L << 20);
+    } else for (int hop = 0; ; hop++) {
+        xp.status = 0;
+        if (!web_same_origin(&u, &page)) ask = 1;
+        int post = m >= 1 && m <= 4;                          /* (it may have a body) */
+        if (ask && ((how & JS_FETCH_HOME) || (blind && m && m != 5))) { ok = 0; snprintf(why, sizeof why, "it's another site"); break; }
+        struct own w = { extra, 0, sizeof extra, "" };
+        own_headers(headers, !ask, post, blind && ask, noauth, &w);
+        web_from = T->url; web_origin = strcmp(me, "null") ? T->url : me; web_no_cookies = ask && !with; web_stay = 1;
+        if (ask && !blind && (w.need[0] || post) && !site_allows(at, methods[m], w.need, with, me, why, sizeof why)) { ok = 0; xp.status = 0; break; }
+        web_stay = 1; web_extra = extra; web_method = m > 1 ? methods[m] : 0;
+        r = post ? web_send(at, body, &xp, 0) : web_resource(at, T->url, &xp, "*/*", 4L << 20);
+        if (!xp.status) break;
+        if (ask && !blind && !may_read(&xp, me, with)) { snprintf(why, sizeof why, "%d, and it doesn't let this site read the answer", xp.status); ok = 0; break; }
+        char loc[1100], next[1100];
+        struct web_url to;
+        int st = xp.status;
+        if (!(st == 301 || st == 302 || st == 303 || st == 307 || st == 308) || !web_header(&xp, "Location", loc, sizeof loc)) break;
+        if (hop == 5 || !web_resolve(at, loc, next, sizeof next) || !web_parse_url(next, &to)) { ok = 0; snprintf(why, sizeof why, "it was sent on and on, or nowhere"); break; }
+        if ((st == 303 && m && m != 5) || (st < 303 && m == 1)) { m = 0; body = ""; }
+        if (!web_same_origin(&u, &to)) {                      /* on to another site: not with our keys, and a second time not with our name */
+            noauth = 1;
+            if (!web_same_origin(&u, &page)) snprintf(me, sizeof me, "null");
+        }
+        u = to;
+        snprintf(at, sizeof at, "%s", next);
+    }
     web_poll = 0;
-    if (r && !xp.status) return -1;
+    fetching--;
+    work(doing);
+    web_extra = web_from = web_method = web_origin = 0; web_no_cookies = web_stay = 0;
+    if (ok && blind && ask && xp.status) { *status = 0; type[0] = 0; *len = 0; *text = 0; return 2; }
+    if (!ok || xp.status < 200 || xp.status >= 400) asked_in_vain(url, ok ? xp.status : 0, why);
+    if (!ok || !xp.status) return -1;
+    (void)r;
     *status = xp.status;
     snprintf(type, (size_t)typemax, "%s", xp.type);
     *len = xp.body ? xp.body_len : 0;
@@ -2987,7 +3842,7 @@ static void js_console(int level, const char *m) {
 /* (Ed10 V5) Asked while a script runs: was Esc pressed? (Anything else
    waits, the newest mouse move or the first other thing.) */
 static int js_stop(void) {
-    if (as_tab) return escape_waiting();
+    if (as_tab) return meanwhile();
     struct event e;
     while (!stashed || stash.type == EVENT_MOUSE_MOVE) {
         if (!wait_event(&e, 0)) return 0;
@@ -2997,24 +3852,86 @@ static int js_stop(void) {
     }
     return 0;
 }
-static int js_rect(struct dom_node *n, int r[4]) {
-    int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
+/* (Ed10 V9) A script measures what it just changed (or, layout 0, asks an element's style): worked out anew
+   first. A page has 8 s for this, and gets a tenth of the time that passes back. Past that, answers may be
+   old ones, but never for longer than three times what a new one costs: a script that waits for a size to
+   change (CNN's menu, hiding entries until the rest fit) must see it change, or it never ends. */
+#define FRESH_MS 8000
+static long fresh_ms, fresh_at, fresh_gen = -1, laid_ms;
+static int js_fresh(int layout) {
+    if (!T->dom || !T->css) return 0;
+    long a = uptime_ms();
+    if (fresh_gen != T->gen) { fresh_gen = T->gen; fresh_ms = 0; fresh_at = a; }
+    int whole = css_touched_all(T->dom, T->css, view_w() / zoom(), view_h() / zoom());
+    long cost = (whole ? whole_ms : 0) + (layout ? laid_ms : 0), back = (a - fresh_at) / 10;
+    if (fresh_ms - back + cost > FRESH_MS && a - fresh_at < cost * 3) return 0;
+    fresh_ms = fresh_ms > back ? fresh_ms - back : 0;
+    styles_now(T);
+    long b = uptime_ms();
+    if (whole) whole_ms = b - a;
+    if (!layout && wholes > 5) relayout(T);                     /* (what they point to is kept until then) */
+    if (layout) {
+        T->restyle_due = 0;
+        relayout(T);
+        if (css_containers_moved(T->dom, T->css)) { css_compute_moved(T->dom, T->css, view_w() / zoom(), view_h() / zoom()); relayout(T); }
+        laid_ms = uptime_ms() - b;
+    }
+    fresh_at = uptime_ms();
+    fresh_ms += fresh_at - a;
+    T->restyle_due = 1;                                         /* (new stylesheets are still to come) */
+    return 1;
+}
+/* (Ed10 V9) Where everything drawn in each element is, for all of them at once: a script that sorts a page's
+   parts by their places asks thousands of times, and each time all that's drawn was looked at. */
+static void rects(struct dom_node *doc) {
+    static const struct dom_drawn none = { 1 << 30, 1 << 30, -1, -1, 0, 0, 0 };
+    struct dom_node *last = doc;
+    for (struct dom_node *n = doc; n; n = dom_next(n, doc)) { n->drawn = none; last = n; }
     for (int i = 0; i < T->lay.n; i++) {
         struct layout_item *it = &T->lay.items[i];
-        struct dom_node *k = it->node;
-        while (k && k != n) k = k->parent;
-        if (!k) continue;
-        if (it->x < x0) x0 = it->x;
-        if (it->y < y0) y0 = it->y;
-        if (it->x + it->w > x1) x1 = it->x + it->w;
-        if (it->y + it->h > y1) y1 = it->y + it->h;
+        struct dom_node *n = it->node, *own = n;
+        if (!n) continue;
+        if (n->generated) own = n->parent; else if (n->parent && n->parent->generated) own = n->parent->parent;     /* (its ::before, and the words in that) */
+        if (!own) continue;
+        struct dom_drawn *d = &own->drawn;
+        if (n == own && (it->flags & LF_CORNER)) { d->cx = it->x; d->cy = it->y; d->corner = 1; }
+        if (it->x < d->x0) d->x0 = it->x;
+        if (it->y < d->y0) d->y0 = it->y;
+        if (it->x + it->w > d->x1) d->x1 = it->x + it->w;
+        if (it->y + it->h > d->y1) d->y1 = it->y + it->h;
     }
-    if (x1 < 0) { r[0] = r[1] = r[2] = r[3] = 0; return 0; }
-    r[0] = x0; r[1] = y0; r[2] = x1 - x0; r[3] = y1 - y0;
+    for (struct dom_node *n = last; n && n != doc; ) {           /* backwards, so what's in an element has been counted before it is */
+        struct dom_node *up = n->parent, *k = n->prev;
+        if (n->drawn.x1 >= 0 || n->drawn.y1 >= 0) {
+            struct dom_drawn *d = &up->drawn, *c = &n->drawn;
+            if (c->x0 < d->x0) d->x0 = c->x0;
+            if (c->y0 < d->y0) d->y0 = c->y0;
+            if (c->x1 > d->x1) d->x1 = c->x1;
+            if (c->y1 > d->y1) d->y1 = c->y1;
+        }
+        if (!k) { n = up; continue; }
+        while (k->last) k = k->last;
+        n = k;
+    }
+    rects_ok = 1;
+}
+static int js_rect(struct dom_node *n, int r[8]) {
+    if (!is_inside(n, T->dom)) { for (int i = 0; i < 8; i++) r[i] = 0; return 0; }   /* (taken out of the page: no size) */
+    if (!rects_ok) rects(T->dom);
+    int x0 = n->drawn.x0, y0 = n->drawn.y0, x1 = n->drawn.x1, y1 = n->drawn.y1, cx = n->drawn.cx, cy = n->drawn.cy, corner = n->drawn.corner;
+    if (!corner && x1 == 0 && x0 == 0 && y1 == 0 && y0 == 0) x1 = -1;       /* (a new element, not laid out yet) */
+    int in_w = 0, in_h = 0;                                     /* its padding and border */
+    if (n->box_w && n->style) { const struct css_style *st = n->style; in_w = (st->padding[1] + st->padding[3] + st->border[1] + st->border[3]) * zoom(); in_h = (st->padding[0] + st->padding[2] + st->border[0] + st->border[2]) * zoom(); }
+    r[6] = n->box_w > in_w ? n->box_w - in_w : 0; r[7] = n->box_w && n->box_h > in_h ? n->box_h - in_h : 0;
+    if (x1 < 0) { r[0] = r[1] = r[4] = r[5] = 0; r[2] = n->box_w; r[3] = n->box_h; return n->box_w > 0; }   /* (nothing drawn: its size, at least) */
+    r[0] = corner ? cx : x0; r[1] = corner ? cy : y0; r[4] = x1 - x0; r[5] = y1 - y0;
+    r[2] = n->box_w ? n->box_w : r[4]; r[3] = n->box_w ? n->box_h : r[5];
+    if (!n->box_w) { r[6] = r[4]; r[7] = r[5]; }
     return 1;
 }
 static void js_scroll(int y) { T->scroll = y; keep_in_range(); }
 static int js_scroll_y(void) { return (int)T->scroll; }
+static void js_reading(int on) { static int was, deep; if (on) { if (!deep++) was = work(W_READ); } else if (!--deep) work(was); }   /* (a module reads those it imports) */
 static void js_viewport(int *w, int *h) { *w = view_w() / zoom(); *h = view_h() / zoom(); }
 static void js_cookie_get(char *out, int max) {
     struct web_url u;
@@ -3055,7 +3972,7 @@ static long paste_at = -100000;             /* when Ctrl+V was last passed to a 
 static void lend_to(struct tab *t) {
     if (!t->chan) return;
     tab_lend(t->chan, 0, 0, TOP_Y, pic.width, pic.height - TOP_Y);
-    send_msg(t->chan, M_SIZE, pic.width, pic.height - TOP_Y, 0, 0, 0);
+    send_msg(t->chan, M_SIZE, pic.width, pic.height - TOP_Y, (int)uptime_ms(), 0, 0);
     send_msg(t->chan, M_SHOW, 1, 0, 0, 0, 0);
 }
 static void hide(struct tab *t) {
@@ -3073,7 +3990,7 @@ static void send_settings(struct tab *t) {
 }
 static void stop_process(struct tab *t) {
     if (t->chan) tab_stop(t->chan);        /* (its ending is then nobody's: no tab has that number) */
-    t->chan = 0; t->loading = 0; t->sleeping = 0;
+    t->chan = 0; t->loading = 0; t->sleeping = 0; t->nkeys = t->key_turn = 0;
 }
 /* A new process for t, kept to `site`. 1 = started. */
 static int start_process(struct tab *t, const char *site) {
@@ -3102,7 +4019,7 @@ static int start_process(struct tab *t, const char *site) {
     t->ping_at = 0; t->stopped_by_you = 0;
     send_settings(t);
     if (t == T) lend_to(t);
-    else { send_msg(t->chan, M_SIZE, pic.width, pic.height - TOP_Y, 0, 0, 0); send_msg(t->chan, M_SHOW, 0, 0, 0, 0, 0); }
+    else { send_msg(t->chan, M_SIZE, pic.width, pic.height - TOP_Y, (int)uptime_ms(), 0, 0); send_msg(t->chan, M_SHOW, 0, 0, 0, 0, 0); }
     return 1;
 }
 
@@ -3274,6 +4191,11 @@ static int view_only(const char *url) {
     for (unsigned i = 0; i < sizeof pages / sizeof *pages; i++) if (!strcmp(url, pages[i])) return 1;
     return 0;
 }
+static void address_key(int k) {
+    int r = text_box_key(&address, k);
+    if (r == 1) { char t[1100]; snprintf(t, sizeof t, "%s", address.text); go_typed(t); }
+    else if (r == -1) leave_address();
+}
 static void tab_said(struct tab *t, struct msg *m) {
     const char *d = MSG_DATA(m);
     int on = t == T;
@@ -3302,8 +4224,12 @@ static void tab_said(struct tab *t, struct msg *m) {
     case T_BACK:    if (on) back(); break;
     case T_FORWARD: if (on) forward(); break;
     case T_ADDRKEY:
-        if (!on) break;
-        focus = F_ADDRESS; text_box_set(&address, ""); text_box_key(&address, m->a);
+        if (m->c != t->key_turn) break;
+        t->key_turn++;
+        if (!on || focus == F_ADDRESS || m->a < 1 || m->a > t->nkeys || t->nkeys - m->a >= KEYS_KEPT) break;
+        /* This key and those after it, as the Browser itself passed them on: a tab can't choose what's written here. */
+        focus = F_ADDRESS; text_box_set(&address, "");
+        for (int i = m->a; i <= t->nkeys && focus == F_ADDRESS && T == t; i++) address_key(t->keys[(i - 1) % KEYS_KEPT]);
         draw_all();
         break;
     case T_OFFER: {
@@ -3413,7 +4339,8 @@ static void forward_event(struct event *e) {
     }
     struct event f = *e;
     f.y -= TOP_Y;
-    send_msg(T->chan, M_EVENT, 0, 0, 0, &f, (long)sizeof f);
+    if (EVENT_KIND(e) == EVENT_KEY) { f.x = key_mods(); f.y = 0; T->keys[T->nkeys++ % KEYS_KEPT] = e->key; }        /* (Ed10 V9) */
+    send_msg(T->chan, M_EVENT, T->nkeys, (int)uptime_ms(), T->key_turn, &f, (long)sizeof f);   /* (b: when, so it's known how long it waited) */
 }
 static void parent_key(struct event *e) {
     int k = e->key;
@@ -3426,13 +4353,7 @@ static void parent_key(struct event *e) {
     case KEY_CTRL('f'): leave_address(); if (T->chan) send_msg(T->chan, M_FIND, 0, 0, 0, 0, 0); return;
     case KEY_CTRL('s'): leave_address(); save_page(); return;
     }
-    if (focus == F_ADDRESS) {
-        int r = text_box_key(&address, k);
-        if (r == 1) { char t[1100]; snprintf(t, sizeof t, "%s", address.text); go_typed(t); }
-        else if (r == -1) leave_address();
-        draw_all();
-        return;
-    }
+    if (focus == F_ADDRESS) { address_key(k); draw_all(); return; }
     if (menu_open && k == KEY_ESCAPE) { menu_open = 0; lend_to(T); send_msg(T->chan, M_REDRAW, 0, 0, 0, 0, 0); draw_all(); return; }
     if (k == KEY_CTRL('v')) paste_at = uptime_ms();
     forward_event(e);
@@ -3518,9 +4439,20 @@ static void tab_resize(int w, int h) {
     if (w != pic.width || h != pic.height) {
         unsigned *px = malloc((long)w * h * 4);
         if (!px) return;
+        int wider = w != pic.width, was_w = view_w() / zoom(), was_h = view_h() / zoom();
         free(pic.pixels);
         pic.pixels = px; pic.width = w; pic.height = h;
-        if (T->awake) restyle(T);
+        if (!T->awake) return;
+        drawn_lay = lays - 1;                                /* (nothing is drawn in the new picture yet: all of it, then) */
+        draw_all();                                          /* (Ed10 V9: as it is, at once; the rest takes a moment) */
+        if (T->js) { resize_due = 1; size_ready = 0; }
+        if (wider && !T->internal) {                         /* (Ed10 V9) @media rules for the new width: read once you've stopped (catch_up); until then, the old ones in the new width */
+            styled_w = was_w; styled_h = was_h;              /* (what scripts changed, no more: all of it comes in a moment) */
+            relayout(T);
+            styled_w = styled_h = 0;
+            T->sheets_due = T->restyle_due = 1;
+            resized_at = uptime_ms();
+        } else restyle(T);
     }
 }
 /* What the Browser says (not what you did: that's an M_EVENT). */
@@ -3536,10 +4468,19 @@ static void tab_control(struct msg *m) {
             memcpy(set.home, home, sizeof home);
             memcpy(&layoutlog, d + sizeof set, sizeof(int));
             web_hide_ads = set.ads;
+            if (was_big != set.big && T->awake && !T->internal) { T->sheets_due = 1; if (T->js) resize_due = 1; }   /* (Ed10 V9: the page's window is half as wide, or twice) */
             if ((was_big != set.big || was_dark != set.dark) && T->awake) { restyle(T); draw_all(); }
         }
         break;
-    case M_SIZE: tab_resize(m->a, m->b); draw_all(); break;
+    case M_SIZE: {
+        int new_size = m->a != pic.width || m->b != pic.height;
+        long now = uptime_ms();
+        if (new_size) { size_heard = now; size_at = now - (long)(unsigned)((unsigned)now - (unsigned)m->c); size_shown = size_styled = size_told = size_done = 0; memcpy(size_work, work_all, sizeof size_work); }
+        tab_resize(m->a, m->b);
+        draw_all();
+        if (new_size) size_shown = uptime_ms();
+        break;
+    }
     case M_SHOW: shown = m->a; if (shown) draw_all(); break;
     case M_OPEN: {
         if (!my_site[0]) { struct web_url u; if (web_parse_url(d, &u)) web_site_of(u.host, my_site, sizeof my_site); }
@@ -3587,7 +4528,8 @@ static int tab_event(struct event *e, long wait) {
         tab_pump();
         struct msg *m = q_take();
         if (m) {
-            if (m->type == M_EVENT && m->len >= (long)sizeof *e) { memcpy(e, MSG_DATA(m), sizeof *e); free(m); return 1; }
+            m = newest_move(m);
+            if (m->type == M_EVENT && m->len >= (long)sizeof *e) { memcpy(e, MSG_DATA(m), sizeof *e); if (e->type == EVENT_WHEEL) wheel_took(m); key_number = m->a; key_turn = m->c; free(m); return 1; }
             if (m->type != M_REPLY) tab_control(m);               /* (a late reply: dropped) */
             free(m);
             return 0;
@@ -3598,8 +4540,20 @@ static int tab_event(struct event *e, long wait) {
         wait_event(&k, left);                                       /* (a message wakes it) */
     }
 }
-static int is_wheel(struct msg *m) { return m->type == M_EVENT && m->len >= (long)sizeof(struct event) && ((struct event *)MSG_DATA(m))->type == EVENT_WHEEL; }
-
+/* (Ed10 V9) Its scripts hear that the window's size changed (once you've stopped, and the @media rules for the new
+   width are in: catch_up), and that it was laid out. 1 = one of them sent the page elsewhere. */
+static int tell_measured(void) {
+    if (!T->awake || !T->js) return 0;
+    int sized = resize_due && size_ready;
+    if (!sized && (!measure_due || resize_due || T->sheets_due)) return 0;
+    int was = work(W_SCRIPT);
+    if (sized) { size_told = uptime_ms(); resize_due = 0; js_resized(T->js); }
+    measure_due = 0;
+    js_measured(T->js);
+    work(was);
+    if (sized) { size_done = uptime_ms(); report_due = 1; }
+    return after_scripts_when(0);
+}
 static int tab_main(int argc, char **argv) {
     as_tab = 1;
     page_y = 0;
@@ -3610,31 +4564,51 @@ static int tab_main(int argc, char **argv) {
     web_cookie_in = tab_cookie_in;
     web_may_follow = tab_follow_ok;
     js_hooks.fetch = js_fetch; js_hooks.alert = js_alert; js_hooks.confirm = js_confirm; js_hooks.prompt = js_prompt;
-    js_hooks.console = js_console; js_hooks.stop = js_stop; js_hooks.rect = js_rect; js_hooks.scroll = js_scroll; js_hooks.scroll_y = js_scroll_y;
+    js_hooks.console = js_console; js_hooks.stop = js_stop; js_hooks.rect = js_rect; js_hooks.fresh = js_fresh; js_hooks.scroll = js_scroll; js_hooks.scroll_y = js_scroll_y;
+    js_hooks.focus = focus_here; js_hooks.submit = prepare_form; js_hooks.reading = js_reading;
+    css_breathe = js_read_breathe = web_breathe = breathe;   /* (Ed10 V9) */
     js_hooks.viewport = js_viewport; js_hooks.cookie_get = js_cookie_get; js_hooks.cookie_set = js_cookie_set;
     struct tab *one = make_tab("");
     if (!one || add_tab(one, 0) < 0) return 1;
     cur = 0;
     for (;;) {
         struct event e;
-        if (shown && T->awake && js_scripts_pending(T->js) && !input_waiting()) { run_one_script(); continue; }
+        if (paint_missed && shown && T->awake && pic.pixels) { paint_missed = 0; draw_page(); show_part(0, page_y, pic.width, view_h()); }   /* (Ed10 V9: icons scrolled to while it was busy) */
+        if (shown && T->awake && js_scripts_pending(T->js) && !input_waiting()) {
+            if (resize_due && size_ready && tell_measured()) continue;     /* (a new size needn't wait for all of them) */
+            run_one_script();
+            continue;
+        }
+        /* (Ed10 V9) What waits for a quiet moment comes without one after a while: on a busy page there may be none. */
+        if (shown && T->awake && T->dom && pic.pixels && !js_scripts_pending(T->js)) {
+            tab_pump();
+            long now = uptime_ms(), late = T->restyle_cost * 8 > 1500 ? T->restyle_cost * 8 : 1500;
+            if (!press_next() && (resized_at ? now - resized_at >= 250 : (T->restyle_due || T->relayout_due) && now - T->restyled_at >= late) && catch_up()) draw_all();
+            if (!press_next() && resize_due && size_ready && tell_measured()) continue;
+        }
         long wait = !shown || !pic.pixels ? 1000 : decoding() ? 10 : T->images && set.pictures ? 0 : 1000;
         long due = shown && T->awake ? js_next_timer(T->js) : -1;
         if (due >= 0 && due < wait) wait = due;
-        if ((T->restyle_due || T->relayout_due) && wait > 100) wait = 100;
+        if ((T->restyle_due || T->relayout_due || resize_due) && wait > 100) wait = 100;
+        if (!input_waiting()) web_close_idle(5000);
+        if (report_due && shown && T->awake && !input_waiting() && !js_scripts_pending(T->js) && uptime_ms() - report_at > 5000 && !strcmp(rep.url, T->url)) send_report();
         int got = tab_event(&e, wait);
         if (!shown || !pic.pixels) continue;
-        if (T->awake && T->js && js_next_timer(T->js) == 0) {     /* the page's timers */
+        pointing = got && e.type == EVENT_MOUSE_DOWN;
+        if (T->awake && T->js && js_next_timer(T->js) == 0 && !(got && (e.type == EVENT_MOUSE_DOWN || e.type == EVENT_KEY))) {     /* the page's timers (after a click or a key, if there's one) */
+            int was = work(W_SCRIPT);
             js_run_timers(T->js);
+            work(was);
             if (after_scripts_when(0)) continue;
         }
+        if (!got && !js_scripts_pending(T->js) && tell_measured()) continue;
         if (!got && catch_up()) { draw_all(); continue; }
         if (!got) {
-            if ((T->images && set.pictures) || decoding()) { if (load_one_picture()) { draw_page(); show_part(0, page_y, pic.width, view_h()); } }
+            if ((T->images && set.pictures) || decoding()) { if (load_one_picture()) { if (pic_events) { pic_events = 0; if (after_scripts_when(0)) continue; } draw_page(); show_part(0, page_y, pic.width, view_h()); } }
             continue;
         }
         switch (e.type) {
-        case EVENT_MOUSE_DOWN: press(e.x, e.y, (e.key & EVENT_CTRL) != 0); break;
+        case EVENT_MOUSE_DOWN: press(e.x, e.y, (e.key & EVENT_CTRL) != 0); pointing = 0; break;
         case EVENT_MOUSE_MOVE: {
             struct dom_node *h = thing_at(e.x, e.y);
             if (h == hover) continue;
@@ -3646,21 +4620,11 @@ static int tab_main(int argc, char **argv) {
         }
         case EVENT_MOUSE_UP: continue;
         case EVENT_WHEEL: {    /* (Ed10 V7) steps waiting become one; the drawn page is moved */
-            long was = T->scroll, steps = (long)e.key;
-            struct msg *more;
             tab_pump();
-            while (q_first && is_wheel(q_first->m) && (more = q_take())) { steps += ((struct event *)MSG_DATA(more))->key; free(more); }
-            T->scroll += steps * 54 * zoom();
-            keep_in_range();
-            T->images = set.pictures;
-            long t0 = uptime_ms();
-            draw_scrolled(was);
-            long took = uptime_ms() - t0;
-            scroll_draws++; scroll_page_ms += took; if (took > scroll_worst) scroll_worst = took;
-            send_msg(0, T_SCROLLSTAT, (int)scroll_draws, (int)scroll_page_ms, (int)scroll_worst, 0, 0);
+            scroll_steps((long)e.key + wheel_waiting());
             continue;
         }
-        case EVENT_KEY: key(e.key); T->images = set.pictures && T->awake; break;
+        case EVENT_KEY: keys_mods = e.x; key(e.key); T->images = set.pictures && T->awake; break;
         default: continue;
         }
         draw_all();
