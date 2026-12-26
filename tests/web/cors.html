@@ -1,0 +1,57 @@
+<!doctype html><title>asking other sites</title>
+<style>.ok { color: #080 } .bad { color: #c00 } #out div { margin: 2px 0 }</style>
+<h1>Asking other sites</h1>
+<p>(Ed10 V9) What a page's scripts may ask of another site: a header of their own only once that site has said yes, and an answer only if it says this page may read it. Needs <code>python3 -I tests/web/tools/cors.py</code>. Each line below must be green; the title counts the wrong ones.</p>
+<div id="out"></div>
+<script>
+var S = location.protocol + '//' + location.hostname + ':8082', me = location.origin, bad = 0, done = 0;
+function say(name, ok, more) {
+    done++; if (!ok) bad++;
+    var d = document.createElement('div'); d.className = ok ? 'ok' : 'bad';
+    d.textContent = (ok ? 'right: ' : 'WRONG: ') + name + (more ? ' (' + more + ')' : '');
+    document.getElementById('out').appendChild(d);
+    document.title = bad + ' wrong of ' + done;
+}
+function no(name) { return [function (r) { say(name, false, 'got ' + r.status); }, function (e) { say(name, e instanceof TypeError, e.message); }]; }
+function yes(name, test) { return [function (r) { return r.json().then(function (j) { say(name, test(j, r), JSON.stringify(j).slice(0, 110)); }); }, function (e) { say(name, false, String(e)); }]; }
+var key = { headers: { 'X-Key': 'k1' } }, list = [
+    ['a site open to all', '/open', {}, yes, function (j) { return j.origin === me && !j.cookie; }],
+    ['one that names this site', '/mine', { headers: { Accept: 'application/json' } }, yes, function (j) { return j.accept === 'application/json'; }],
+    ['one that says nothing: not readable', '/closed', {}, no],
+    ['a header of the script\'s, asked first', '/key', key, yes, function (j) { return j.key === 'k1'; }],
+    ['and again, not asked twice', '/key', key, yes, function (j) { return j.key === 'k1'; }],
+    ['a header it doesn\'t allow: not sent', '/nokey', key, no],
+    ['a question sent elsewhere counts as no', '/away', key, no],
+    ['PUT, allowed', '/put', { method: 'PUT', body: 'new' }, yes, function (j) { return j.how === 'PUT' && j.body === 'new'; }],
+    ['DELETE, not allowed', '/put', { method: 'DELETE' }, no],
+    ['POST of JSON', '/post', { method: 'POST', body: '{"a":1}', headers: { 'Content-Type': 'application/json' } }, yes, function (j) { return j.how === 'POST' && j.body === '{"a":1}'; }],
+    ['with cookies, agreed', '/cookies', { headers: { 'X-Key': 'k2' }, credentials: 'include' }, yes, function (j) { return j.key === 'k2' && /here=1/.test(j.cookie || ''); }],
+    ['with cookies, but open to all: not readable', '/open', { credentials: 'include' }, no],
+    ['only from home: refused', '/open', { mode: 'same-origin' }, no]
+];
+document.cookie = 'here=1';
+var before = 0;
+fetch(S + '/asked').then(function (r) { return r.text(); }).then(function (t) { before = +t; next(0); });
+function next(i) {
+    if (i === list.length) {
+        fetch(S + '/closed', { mode: 'no-cors' }).then(function (r) { say('mode no-cors: an answer, but nothing in it', r.type === 'opaque' && r.status === 0); return r.text(); }).then(function (t) { say('really nothing', t === ''); return fetch(S + '/asked'); })
+            .then(function (r) { return r.text(); }).then(function (t) { say('/key was asked first once', t - before === 1, (t - before) + ' times'); var x = new XMLHttpRequest(); x.open('GET', S + '/key'); x.setRequestHeader('X-Key', 'k3'); var times = 0; x.onload = function () { times++; }; x.onloadend = function () { say('XMLHttpRequest too, its onload called once', times === 1 && JSON.parse(x.responseText).key === 'k3', times + ' times'); order(); }; x.send(); });
+        return;
+    }
+    var l = list[i], h = l[3](l[0], l[4]);
+    fetch(S + l[1], l[2]).then(h[0], h[1]).then(function () { next(i + 1); });
+}
+function order() {                                    // timers due at once go in the order they were set
+    var got = ''; for (var i = 0; i < 9; i++) (function (i) { setTimeout(function () { got += i; if (i === 8) say('timers in order', got === '012345678', got); sorting(); }, 0); })(i);
+}
+var n = 0;
+function sorting() {                                  // sorting a long list by where things are
+    if (++n < 9) return;
+    var box = document.createElement('div'), h = ''; for (var i = 0; i < 1500; i++) h += '<p style="margin:0">row ' + i + ' <b>b</b> <i>i</i></p>';
+    box.innerHTML = h; document.body.appendChild(box);
+    var rows = [].slice.call(box.children, 0, 300).reverse(), t = performance.now(), asked = 0;
+    rows.sort(function (a, b) { asked += 2; return a.getBoundingClientRect().top - b.getBoundingClientRect().top; });
+    var ms = performance.now() - t;
+    say('300 rows sorted by their places', rows[0] === box.children[0] && rows[299] === box.children[299] && ms < 3000, asked + ' measurements in ' + Math.round(ms) + ' ms');
+}
+</script>

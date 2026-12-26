@@ -1,0 +1,43 @@
+<!doctype html><title>vars</title>
+<style>
+@property --known { syntax: "*"; inherits: false; initial-value: 70px }
+body { margin: 8px; font-size: 16px; background: #fff }
+:root { --none: initial; --made-of: var(--nothing) }
+.b { background: #cde; margin: 2px 0; height: 18px }
+.cols { display: grid; width: 1000px; grid-template-columns: minmax(0,1fr)max(340px,calc(33.33% - 16px)); column-gap: 24px }
+</style>
+<style id=long></style>
+<p>(Ed10 V9) Custom properties, and values written close together. Each line below must say ok; the title counts the wrong ones.</p>
+<div class=b id=a style="width: var(--p100)"></div>
+<div class=b id=b style="width: var(--p899)"></div>
+<div class=b id=c style="width: var(--a-name-that-is-much-longer-than-sixty-three-characters-as-some-sites-have-them)"></div>
+<div class=b id=d style="width: var(--known)"></div>
+<div class=b id=e style="width: 90px; width: var(--none, 60px)"></div>
+<div class=b id=f style="width: 90px; width: var(--made-of, 50px)"></div>
+<div class=b id=g style="width: 400px; padding-left: 90px; padding-left: var(--nothing) 5px"></div>
+<div class=cols><div class=b id=h>the main column</div><div class=b id=i>the rail</div></div>
+<div style="width:300px"><div class=b id=j style="width: min(100%, 640px)"></div><div class=b id=k style="width: max(50%, 200px)"></div><div class=b id=l style="width: clamp(100px, 50%, 120px)"></div><div class=b id=m style="max-width: min(calc(100% - 32px), 1008px); padding: 0 16px"></div><div class=b id=n style="max-width: 100px; min-width: fit-content"><div style="width: 180px">x</div></div></div>
+<pre id=out></pre>
+<script>
+var css = ':root{', bad = 0, out = document.getElementById('out');
+for (var n = 0; n < 900; n++) css += '--p' + n + ':' + n + 'px;';
+document.getElementById('long').textContent = css + '--a-name-that-is-much-longer-than-sixty-three-characters-as-some-sites-have-them:77px}';
+function R(i) { return document.getElementById(i).getBoundingClientRect(); }
+function t(name, is, want) { var good = Math.abs(is - want) < 2; if (!good) bad++; out.textContent += (good ? 'ok     ' : 'WRONG  ') + name + (good ? '' : ' (' + is + ', not ' + want + ')') + '\n'; document.title = bad + ' wrong'; }
+setTimeout(function () {
+    t('a rule with 900 properties: its 101st', R('a').width, 100);
+    t('and its 900th', R('b').width, 899);
+    t('a name of 79 letters', R('c').width, 77);
+    t('@property: its initial value', R('d').width, 70);
+    t('"initial": the fallback', R('e').width, 60);
+    t('one made of one that isn\'t set: the fallback', R('f').width, 50);
+    t('not set, no fallback: as if nothing had been said', R('g').width, 400);
+    t('minmax()max(): two columns, the first', R('h').width, 636);
+    t('and the second', R('i').width, 340);
+    t('min(100%, 640px) in a box of 300', R('j').width, 300);
+    t('max(50%, 200px) in it', R('k').width, 200);
+    t('clamp(100px, 50%, 120px) in it', R('l').width, 120);
+    t('max-width: min(calc(100% - 32px), 1008px), with padding beside that', R('m').width, 300);
+    t('min-width: fit-content is more than max-width', R('n').width, 180);
+}, 100);
+</script>

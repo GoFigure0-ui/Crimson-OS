@@ -309,6 +309,7 @@ int  getkey(void)              { return (int)syscall3(SYS_GETKEY, 0, 0, 0); }
 int  key_waiting(void)         { return (int)syscall3(SYS_KEY_WAITING, 0, 0, 0); }
 void sleep_ms(long ms)         { syscall3(SYS_SLEEP, ms, 0, 0); }
 long uptime_ms(void)           { return syscall3(SYS_UPTIME, 0, 0, 0); }
+long asked_ms(void)            { return syscall3(SYS_UPTIME, 1, 0, 0); }
 void exit(int code)            { syscall3(SYS_EXIT, code, 0, 0); for (;;) {} }
 
 void print_num(long n) {

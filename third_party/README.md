@@ -54,8 +54,12 @@ Each piece here keeps its own licence, listed below.
 - Only the engine was copied: `quickjs.c`, `libregexp.c`, `libunicode.c`,
   `cutils.c`, `dtoa.c` and their headers (not the command-line tools or
   `quickjs-libc`, its own operating-system layer).
-- One change: in `quickjs.c`, `CONFIG_ATOMICS` is left off when building
-  for Crimson OS (`__CRIMSON__`), since its programs have no threads.
+- Four changes, all in `quickjs.c`: `CONFIG_ATOMICS` is left off when
+  building for Crimson OS (`__CRIMSON__`), since its programs have no
+  threads; an array is sorted with a merge sort (`js_array_merge`), which
+  makes fewer comparisons; an interrupt handler that returns 2 stops a script with an
+  error the script can catch (`interrupt_kind`); and `js_read_breathe` is
+  called now and then while a script is read, so the page can be scrolled.
 - Used by the Browser for pages' JavaScript (`apps/web/js.c`). The maths
   it needs is Crimson OS's own (`apps/libc/libm.c`).
 

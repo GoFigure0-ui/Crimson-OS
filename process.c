@@ -90,6 +90,7 @@ struct process {
     uint32_t w_opened, w_listed, w_refused;
     bool     trusted;                /* "Let it continue": the watchdog leaves it alone */
     uint8_t  level;                   /* (Ed8 V7) an unsigned installed program's sandbox: L_NONE.. */
+    uint32_t asked;                  /* ticks spent waiting for "allow the internet?" */
     uint32_t conns, w_conns;         /* (Ed8 V3) connections made: all, and in the watchdog's window */
     char     last[72];               /* the last thing it did */
     /* (Ed9 V1) A Windows program: winrun runs, under the .exe's name, with
@@ -2089,7 +2090,7 @@ static bool tab_may(uint64_t call) {
         case SYS_NET_CONNECT: case SYS_NET_SEND: case SYS_NET_RECV: case SYS_NET_CLOSE: case SYS_RANDOM:
         case SYS_VMEM_ALLOC: case SYS_VMEM_PROTECT: case SYS_VMEM_FREE: case SYS_VMEM_QUERY:
         case SYS_THREAD_CREATE: case SYS_THREAD_EXIT: case SYS_THREAD_WAIT: case SYS_THREAD_SELF:
-        case SYS_WAIT_ADDR: case SYS_WAKE_ADDR: case SYS_KEY_MODS: case SYS_CRASH_NOTE:
+        case SYS_WAIT_ADDR: case SYS_WAKE_ADDR: case SYS_CRASH_NOTE:
         case SYS_CHAN_SEND: case SYS_CHAN_RECV: case SYS_TAB_SHOW:
             return true;
         default:
@@ -2223,8 +2224,10 @@ static uint64_t sys_net_connect(struct process *p, struct registers *r) {
         for (const char *t = "use the internet (first: "; *t; t++) first[m++] = *t;
         for (const char *t = what + 11; *t && m < sizeof first - 2; t++) first[m++] = *t;
         first[m++] = ')'; first[m] = '\0';
-        if (!security_ask(p->name, PERM_NETWORK, first,
-                          "A program on the internet could send away what it can read.")) { refuse(p); return (uint64_t)-36; }
+        uint32_t t0 = timer_ticks();
+        bool ok = security_ask(p->name, PERM_NETWORK, first, "A program on the internet could send away what it can read.");
+        p->asked += timer_ticks() - t0;
+        if (!ok) { refuse(p); return (uint64_t)-36; }
         p->granted |= PERM_NETWORK;
         if (parent) {
             mutex_lock(&chan_lock);
@@ -2625,7 +2628,7 @@ void syscall_handler(struct registers *r) {
             r->rax = 0;
             return;
         }
-        case SYS_UPTIME: r->rax = (uint64_t)timer_ticks() * (1000 / TIMER_HZ); return;
+        case SYS_UPTIME: r->rax = (uint64_t)(r->rdi == 1 ? p->asked : timer_ticks()) * (1000 / TIMER_HZ); return;
         case SYS_CLEAR:  console_clear(); r->rax = 0; return;
         case SYS_COLOR:  /* 0 = back to the colour it started with */
             console_set_color(r->rdi == 0 ? p->colour : (uint8_t)(r->rdi & 0xFF));

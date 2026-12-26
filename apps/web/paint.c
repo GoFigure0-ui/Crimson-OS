@@ -68,6 +68,22 @@ static unsigned blend(unsigned under, unsigned over) {
     return r << 16 | g << 8 | b;
 }
 
+/* (Ed10 V9) A see-through background: c's top byte is how see-through (255: nothing to draw). */
+static void shade(int x, int y, int w, int h, unsigned c) {
+    if (c >> 24 == 255) return;
+    int x0 = x < V->x ? V->x : x, y0 = y < V->y ? V->y : y;
+    int x1 = x + w > V->x + V->w ? V->x + V->w : x + w, y1 = y + h > V->y + V->h ? V->y + V->h : y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > T->width) x1 = T->width;
+    if (y1 > T->height) y1 = T->height;
+    unsigned over = (255 - (c >> 24)) << 24 | (c & 0xFFFFFF);
+    for (int yy = y0; yy < y1; yy++) {
+        unsigned *row = T->pixels + (long)yy * T->width;
+        for (int xx = x0; xx < x1; xx++) row[xx] = blend(row[xx], over);
+    }
+}
+
 /* A picture, scaled to w x h (an average of the pixels it covers, when shrinking a lot).
    fit 1 (cover): cropped to fill the box without stretching; 2 (contain): fits inside it. */
 static void picture_part(const struct web_image *im, int sx0, int sy0, int sw, int sh, int x, int y, int w, int h);
@@ -243,25 +259,87 @@ static void control(const struct layout_item *it, int x, int y) {
     if (room < 1) room = 1;
     int from = len > room - 1 && focused ? len - room + 1 : 0;
     int shown = len - from > room ? room : len - from;
-    text(x + 4, y + (h > 30 ? 2 : (h - 18) / 2), buf + from, shown, hint ? 0x888888 : fg, 1, 0);
+    unsigned tc = fg;
+    if (hint) {                                                      /* ::placeholder: its colour, mixed with what's under it */
+        const struct css_style *ps = n->style;
+        tc = ps && ps->ph_set && !dark ? blend(bg, (unsigned)(255 - ps->ph_see) << 24 | (ps->ph_color & 0xFFFFFF)) : 0x888888;
+        if (ps && ps->ph_set && ps->ph_see == 255) shown = 0;
+    }
+    text(x + 4, y + (h > 30 ? 2 : (h - 18) / 2), buf + from, shown, tc, 1, 0);
     if (focused) fill(x + 4 + shown * 8, y + 3, 2, h - 6 > 16 ? 16 : h - 6, dark ? 0xFF5577 : 0x000000);
 }
 
+/* (Ed10 V9) Would an <svg> look different from when it was last drawn? (its colours, or what a script did to it) */
+static unsigned mix(unsigned h, unsigned v) { return (h ^ v) * 16777619u; }
+static int svg_moved(struct dom_node *svg) {
+    if (svg->svg_run == css_runs()) return 0;
+    svg->svg_run = css_runs();
+    unsigned h = 2166136261u;
+    for (struct dom_node *n = svg; n; n = dom_next(n, svg)) {
+        if (n->type != DOM_ELEMENT) continue;
+        for (int i = 0; i < n->nattrs; i++) for (const char *c = n->attrs[i].value; c && *c; c++) h = mix(h, (unsigned char)*c);
+        const struct css_style *st = n->style;
+        if (!st) continue;
+        h = mix(mix(mix(h, st->color), st->fill), st->stroke);
+        h = mix(mix(h, st->stop), (unsigned)st->stroke_w);
+        h = mix(h, (unsigned)st->fill_k << 24 | (unsigned)st->stroke_k << 16 | (unsigned)st->stop_k << 8 | st->opacity);
+        h = mix(h, st->display == D_NONE); if (n == svg) h = mix(h, st->turn);
+    }
+    for (struct dom_node *a = svg->parent; a && a->type == DOM_ELEMENT; a = a->parent)      /* (fill is passed down) */
+        if (a->style && a->style->fill_k) { h = mix(mix(h, a->style->fill), a->style->fill_k); break; }
+    if (h == svg->svg_key) return 0;
+    svg->svg_key = h;
+    if (svg->image_state == 3) svg->image_state = 0;
+    return 1;
+}
+
+int paint_missed;
+/* (Ed10 V9) An icon turned by quarters (a square one: others only by halves), or mirrored: see css.h. */
+static void turn_picture(struct web_image *im, int how) {
+    int w = im->width, h = im->height, q = how & 3;
+    if ((q & 1) && w != h) q = 0;
+    if (!q && !(how & 4)) return;
+    unsigned *out = malloc((size_t)w * (size_t)h * sizeof *out);
+    if (!out) return;
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        int a = q == 0 ? x : q == 1 ? y : q == 2 ? w - 1 - x : w - 1 - y;     /* where (x, y) was before it was turned */
+        int b = q == 0 ? y : q == 1 ? h - 1 - x : q == 2 ? h - 1 - y : x;
+        if (how & 4) a = w - 1 - a;
+        out[(long)y * w + x] = ((unsigned *)im->pixels)[(long)b * w + a];
+    }
+    free(im->pixels);
+    im->pixels = out;
+}
 void paint_page(struct paint_target *t, const struct layout *L, const struct paint_view *v) {
     T = t; V = v;
     fill(v->x, v->y, v->w, v->h, L->background);
     int m = 0;
     /* (Ed9 V3.3) Two passes: the page, then what's fixed to the window on top. */
-    for (int pass = 0; pass < 2; pass++)
+    for (int pass = 0; pass < 4; pass++) { m = 0;
     for (int i = 0; i < L->n; i++) {
         const struct layout_item *it = &L->items[i];
         int fixed = (it->flags & LF_FIXED) != 0;
-        if (fixed != pass) continue;
+        int root = !fixed && (it->kind == LI_RECT || it->kind == LI_BGIMAGE) && it->node && (!strcmp(it->node->tag, "body") || !strcmp(it->node->tag, "html"));
+        if ((root ? 0 : fixed ? ((it->flags & LF_BEHIND) ? 1 : 3) : 2) != pass || it->gone || it->unseen || it->kind == LI_CLIP) continue;
         int sc = fixed ? 0 : v->scroll;
+        V = v;
         if (it->y > sc + v->h || it->y + it->h < sc) { while (m < v->nmarks && v->marks[m].item < i) m++; continue; }
         int x = v->x + it->x, y = v->y + it->y - sc;
+        struct paint_view cut;
+        if (it->clip) {                                          /* (Ed10 V9) only what shows through the box that cuts it off */
+            const struct layout_cut *k = &L->clips[it->clip - 1];
+            long x0 = (long)v->x + k->x0, x1 = (long)v->x + k->x1, y0 = (long)v->y + k->y0 - sc, y1 = (long)v->y + k->y1 - sc;
+            if (x0 < v->x) x0 = v->x;
+            if (y0 < v->y) y0 = v->y;
+            if (x1 > v->x + v->w) x1 = v->x + v->w;
+            if (y1 > v->y + v->h) y1 = v->y + v->h;
+            if (x1 <= x0 || y1 <= y0) continue;
+            cut = *v;
+            cut.x = (int)x0; cut.y = (int)y0; cut.w = (int)(x1 - x0); cut.h = (int)(y1 - y0);
+            V = &cut;
+        }
         switch (it->kind) {
-        case LI_RECT: fill(x, y, it->w, it->h, it->color); break;
+        case LI_RECT: if (it->color >> 24) shade(x, y, it->w, it->h, it->color); else fill(x, y, it->w, it->h, it->color); break;
         case LI_TEXT: case LI_MARKER: {
             int cwid = 8 * (it->scale ? it->scale : 1);
             while (m < v->nmarks && v->marks[m].item < i) m++;
@@ -278,21 +356,26 @@ void paint_page(struct paint_target *t, const struct layout *L, const struct pai
             break;
         }
         case LI_IMAGE: {
-            struct dom_node *n = it->node;
-            if (!strcmp(n->tag, "svg") && it->w > 0 && it->h > 0 &&
-                (!n->image || n->image->width != it->w || n->image->height != it->h) && n->image_state != 3) {
-                /* (Ed9 V3.3) An <svg> in the page: drawn at its size here (once; again if that changes). */
-                struct dom_node *root = n;
-                while (root->parent) root = root->parent;
+            struct dom_node *n = it->node, *root = n;
+            if (v->still && !strcmp(n->tag, "svg")) {
+                paint_missed = 1;
+                if (n->image) picture(n->image, x, y, it->w, it->h, n->style ? n->style->object_fit : 0);
+                break;
+            }
+            while (root->parent) root = root->parent;             /* (Ed10 V9: one a script has out of the page now isn't drawn anew: what it's made of may be gone) */
+            if (!strcmp(n->tag, "svg") && it->w > 0 && it->h > 0 && root->type == DOM_DOCUMENT &&
+                (svg_moved(n) || !n->image || n->image->width != it->w || n->image->height != it->h) && n->image_state != 3) {
+                /* (Ed9 V3.3) An <svg> in the page: drawn at its size here (once; again if that or its colours change). */
                 if (n->image) { image_free(n->image); n->image = 0; }
                 n->image = svg_render(n, root, it->w, it->h, n->style ? n->style->color : 0);
+                if (n->image && n->style && n->style->turn) turn_picture(n->image, n->style->turn);
                 n->image_state = n->image ? 2 : 3;
             }
             if (n->image) picture(n->image, x, y, it->w, it->h, n->style ? n->style->object_fit : 0);
             else {
                 fill(x, y, it->w, it->h, v->dark ? 0x1A1A1A : 0xEEEEEE);
                 frame(x, y, it->w, it->h, v->dark ? 0x444444 : 0xBBBBBB);
-                const char *alt = dom_attr(n, "alt");
+                const char *alt = !strcmp(n->tag, "video") ? "Video (the Browser can't play it yet)" : dom_attr(n, "alt");
                 if (alt && *alt && it->w > 24 && it->h >= 18) {
                     unsigned char b[120];
                     int len = 0;
@@ -317,5 +400,6 @@ void paint_page(struct paint_target *t, const struct layout *L, const struct pai
             } else background(it->node->image, it->node->style, x, y, it->w, it->h);
             break;
         }
-    }
+    } }
+    V = v;
 }

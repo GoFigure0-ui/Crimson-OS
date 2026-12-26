@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Grid places</title>
+<style>
+body { margin: 10px; font: 16px monospace; }
+h1 { margin: 0 0 4px; font-size: 16px; }
+.case p { margin: 3px 0 2px; padding: 2px 6px; color: #fff; background: #777; }
+.case p.ok { background: #080; } .case p.bad { background: #b00; }
+.box { width: 400px; background: #ddd; }
+.box i { display: block; background: #68c; }
+.g { display: grid; } .g i { min-height: 20px; }
+.c4 { grid-template-columns: repeat(4, 1fr); } .c2 { grid-template-columns: 100px 300px; } .c24 { grid-template-columns: repeat(24, 1fr); gap: 0; }
+
+</style></head>
+<body>
+<h1>Grid places (Ed10 V9): every line should be green</h1>
+<div class="case" data-want="200,0,100,20"><p>1. grid-column: 3 (one column in)</p><div class="box g c4"><i style="grid-column: 3"></i></div></div>
+<div class="case" data-want="0,0,200,20;200,0,200,20"><p>2. 24 columns, 1/span 12 and 13/span 12 (BBC's)</p><div class="box g c24"><i style="grid-column: 1/span 12"></i><i style="grid-column: 13/span 12"></i></div></div>
+<div class="case" data-want="0,20,100,20;0,0,100,20;100,0,300,20"><p>3. grid-row: 2, then two that fill in</p><div class="box g c2"><i style="grid-row: 2"></i><i></i><i></i></div></div>
+<div class="case" data-want="0,0,100,40;100,0,300,20;100,20,300,20"><p>4. grid-row: span 2 beside two</p><div class="box g c2"><i style="grid-row: span 2"></i><i></i><i></i></div></div>
+<div class="case" data-want="0,0,100,70;100,0,300,20;100,20,300,50"><p>5. a tall one over two rows: the last grows</p><div class="box g c2"><i style="grid-row: 1 / 3; height: 70px"></i><i></i><i></i></div></div>
+<div class="case" data-want="100,0,300,20"><p>6. grid-column: 2 / -1</p><div class="box g c4"><i style="grid-column: 2 / -1"></i></div></div>
+<div class="case" data-want="300,0,100,20"><p>7. grid-column: -2 / -1</p><div class="box g c4"><i style="grid-column: -2 / -1"></i></div></div>
+<div class="case" data-want="100,20,300,20;0,0,400,20;0,20,100,20"><p>8. named areas</p><div class="box g c2" style="grid-template-areas: 'top top' 'side main'"><i style="grid-area: main"></i><i style="grid-area: top"></i><i style="grid-area: side"></i></div></div>
+<div class="case" data-want="100,20,200,20;0,0,100,20"><p>9. grid-area: 2 / 2 / 3 / 4</p><div class="box g c4"><i style="grid-area: 2 / 2 / 3 / 4"></i><i></i></div></div>
+<div class="case" data-want="0,0,100,20;0,0,100,20"><p>10. two in the same place lie on each other</p><div class="box g c2"><i style="grid-area: 1 / 1"></i><i style="grid-area: 1 / 1"></i></div></div>
+<div class="case" data-want="0,0,200,20;200,0,200,20"><p>11. grid-auto-flow: column</p><div class="box g" style="grid-auto-flow: column"><i></i><i></i></div></div>
+<div class="case" data-want="0,20,100,20;100,0,300,60"><p>12. align-items: center beside a taller one</p><div class="box g c2" style="align-items: center"><i></i><i style="height: 60px"></i></div></div>
+<div class="case" data-want="0,0,100,20;110,0,100,20;0,30,210,20"><p>13. gaps, and a span over them</p><div class="box g" style="grid-template-columns: 100px 100px; gap: 10px"><i></i><i></i><i style="grid-column: span 2"></i></div></div>
+<div class="case" data-want="200,0,200,20;0,0,200,20"><p>14. an area with no columns given</p><div class="box g" style="grid-template-areas: 'a b'"><i style="grid-area: b"></i><i style="grid-area: a"></i></div></div>
+<script src="place.js"></script>
+</body></html>

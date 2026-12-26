@@ -1,0 +1,43 @@
+<!doctype html><title>mended</title>
+<style>
+body { margin: 8px; font-size: 16px }
+.f { display: flex } .bar { background: #ddd } .bar a { padding: 6px 2% }
+.two { display: flex; flex-wrap: wrap; width: 800px } .two div { box-sizing: border-box; flex: 0 0 50%; padding: 0 2% }
+i { padding: 0 2% } .abs { position: absolute; left: 900px; top: 0; padding: 0 1% }
+.tri { width: 60px; height: 30px; background: #080; clip-path: polygon(0 0, 100% 0, 0 100%) }
+.old { background: #080; background: oklch(40% .1 200); color: #fff; width: 200px }
+.menu { opacity: 0; visibility: hidden; position: absolute; top: 0; left: 0; transition: opacity .2s }
+</style>
+<p>(Ed10 V9) What a review of the code found. Each line below must say ok; the title counts the wrong ones.</p>
+<div class="f bar" id=bar><a id=a1>About us</a><a>Products</a></div>
+<div class=two><div id=t1>left</div><div id=t2>right</div></div>
+<div><i id=i1>Home</i><i id=i2>About</i></div>
+<div style="position:relative"><div class=abs id=abs>Two words</div></div>
+<div class=f id=page>Page <!-- -->1<!-- --> of <!-- -->9<b id=pb>x</b></div>
+<div class=f><a class=f id=load>Loading…<b>x</b></a></div>
+<div class=tri id=tri></div><div class=old>white on green</div>
+<h1 id=h style="text-align:center">Hi</h1>
+<div style="position:relative;height:30px"><a id=under href="#seen">click me: goes to #seen</a><div class=menu><a href="#hidden"><img src=red.png width=300 height=30></a></div></div>
+<p><a id=lk href="#" onclick="document.getElementById('q').focus()">Tab here, then Enter: goes to the box, no crash</a>
+<input id=q> <button disabled>Send</button> <a href="#after">after the box</a></p>
+<img id=pic src="red.png?late"><span id=box></span>
+<pre id=out></pre>
+<script>
+var bad = 0, out = document.getElementById('out'), $ = function (i) { return document.getElementById(i); };
+function R(i) { return $(i).getBoundingClientRect(); }
+function t(name, good, was) { if (!good) bad++; out.textContent += (good ? 'ok     ' : 'WRONG  ') + name + (good ? '' : ' (' + was + ')') + '\n'; document.title = bad + ' wrong'; }
+t('% padding: a menu bar is one line', R('bar').height < 40, R('bar').height);
+t('% padding: two halves side by side', R('t1').top === R('t2').top, R('t2').top);
+t('% padding: links in a line keep apart', R('i2').left - R('i1').left > 60, R('i2').left);
+t('% padding: an absolute box is one line', R('abs').height < 30 && R('abs').left > 880, R('abs').left + ', ' + R('abs').height);
+t('comments in text keep it in one piece', R('pb').left - R('page').left > 80 && R('pb').left - R('page').left < 100, R('pb').left);
+t('an ellipsis fits on its line', R('load').height < 30, R('load').height);
+t('a centred heading: its own box', R('h').left < 10 && R('h').right <= innerWidth, R('h').left + ' to ' + R('h').right);
+t('a triangle has a size', R('tri').height === 30, R('tri').height);
+var gone = document.createElement('div'); gone.style.height = '40px'; document.body.appendChild(gone);
+var before = gone.offsetHeight; gone.remove();
+t('taken out of the page: no size', before === 40 && gone.offsetHeight === 0, before + ', ' + gone.offsetHeight);
+var pic = $('pic'), told = 0;
+function loaded() { if (told++) return; t('a picture has its size in its load event', pic.offsetHeight === pic.naturalHeight && pic.naturalHeight > 0, pic.offsetHeight + ' of ' + pic.naturalHeight); }
+if (pic.complete && pic.naturalHeight) loaded(); else pic.onload = loaded;
+</script>

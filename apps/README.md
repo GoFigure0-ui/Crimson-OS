@@ -1288,3 +1288,41 @@ A page that crashes the Browser's page engine now takes down only its own tab, a
 **For testing:** `tests/web/moving.html` (13 boxes), and `tests/tools/qemu.py`, the tool that drives Crimson OS in QEMU.
 
 **Checked** (in QEMU): example.com opens; all 13 boxes are green; nine older test pages are identical, pixel for pixel, to V8's.
+
+## The Browser edition, V9: pages that come out wrong (Edition 10 V9)
+
+V9 is about pages that opened but looked wrong or stood still. CNN's front page was the measure: tried in the VM ten times, each time followed by fixes for what it showed. The whole story, round by round, is in `plans/browser-v9-plan.md`.
+
+**Boxes where they belong** (`apps/web/layout.c`, `css.c`):
+- `box-sizing`, boxes as wide as their content, `inline-flex`, `margin: auto` and `max-width` in rows, `display: contents`, `aspect-ratio`, `line-height`, negative margins, `-webkit-line-clamp`.
+- Grids: named areas, start and end lines, spans, columns sized as CSS says. A word is no longer cut into one letter a line.
+- Layers (`z-index`), `overflow: hidden`, `transform: translate()`, see-through colours. Icons can be turned by quarters and mirrored.
+- `::before` and `::after`, `@container`, `@property`, `min()`, `max()`, `clamp()` and `round()`; `inherit`, `unset` and `initial` for text (links written as `a { color: inherit }` were blue).
+- A rule may have any number of settings (only the first 128 counted: large sites keep hundreds of variables in one).
+
+**Scripts** (`js.c`, `prelude.js`, `third_party/quickjs`):
+- Requests to other sites follow the web's rules (CORS): the other site is asked first, and a script sees only what that site allows. `PUT`, `DELETE`, `PATCH` and `HEAD` too.
+- Keys and typing reach a page's scripts; `resize` events, `matchMedia`, `ResizeObserver` and `element.animate()` work. (An animation takes its time and ends; nothing moves yet.)
+- A script that runs too long gets an error it can catch, so one stuck part of a page doesn't take the others with it.
+- Sorting makes far fewer comparisons (899 instead of 7,096 for 900 dates already in order).
+
+**A busy page still answers** (`apps/browser.c`):
+- The page scrolls while its scripts run or are read, its styles are worked out and it's laid out. On a copy of CNN's page with 7.7 MB of scripts, the slowest turn of the wheel waited 1,460 ms before, about 50 ms now.
+- When a script changes something, only what that can reach is styled again; new stylesheets are read without reading the others again.
+- A new window size doesn't wait for the page's scripts, unless you clicked or typed just before it (see below). Clicks don't wait behind the mouse's earlier movements.
+
+**Arriving** (`net.c`, `e1000.c`): 256 KB can be on its way at once (it was 32). On a line with 70 ms of delay, an 8 MB page (1.2 MB packed) takes 1.1 s instead of 6.6.
+
+**`about:page` says what's wrong:** boxes that look wrong, with the rules that made them so; what scripts asked for and didn't get, and their last errors; when the page couldn't answer you, and what kept it.
+
+**Checked:**
+- New test pages in `tests/web` (`cors.html` needs `tests/web/tools/cors.py` running).
+- Styling only what changed against styling everything: more than two million random changes to random pages, no difference.
+- The saved CNN page against a real browser: 96% of its boxes have the same width (65% before).
+- BBC News, DuckDuckGo and GitHub.
+
+**Not done:**
+- Pages inside pages (iframes): V10. Until then, the dark sheet behind a pop-up whose box is an iframe is left out.
+- Rows of cards that scroll sideways are wrapped into several rows; videos show their poster only.
+- While a script runs, only the wheel, Esc and a new window size are heard; clicks, keys and the scroll bar wait. And what comes after a waiting click or key waits with it, the wheel and a new size too: in the last test on CNN, one turn of the wheel waited 48 s and a new window size 32 s.
+- In Large text, scripts are told sizes twice as big as the window's units.

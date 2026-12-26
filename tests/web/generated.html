@@ -1,0 +1,51 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Before and after</title>
+<style>
+body { margin: 10px; font: 16px monospace; }
+h1 { margin: 0 0 6px; font-size: 16px; }
+p { margin: 0 0 4px; }
+.t { display: inline-block; width: 330px; }
+.sq { position: relative; display: inline-block; width: 40px; height: 18px; background: #d00; }
+.g::after { content: ""; position: absolute; inset: 0; background: #080; }
+.b1::before { content: "["; } .b1::after { content: "]"; }
+.b2:before { content: "old " attr(data-x) " \201Cway\201D"; }
+.b3::before { content: "x"; content: none; }
+.b4 em { display: none; } .b4::after { content: "ok"; }
+.b5::before { content: "\e900"; }
+.b5::after { content: "no box above"; }
+.b6 { display: flex; width: 200px; justify-content: space-between; background: #ddd; } .b6::before { content: "L"; } .b6::after { content: "R"; }
+.b7::before { content: "WRONG"; } #b7.b7::before { content: "id wins"; }
+.b8::before { --w: "var"; content: var(--w); font-weight: bold; }
+.cf::after { content: ""; display: table; clear: both; } .cf { background: #080; width: 40px; } .cf i { float: left; width: 40px; height: 18px; }
+.k { container-type: inline-size; } .k i { display: block; height: 18px; background: #d00; width: 40px; }
+@container (min-width: 300px) { .wide i { background: #080; } .narrow i { background: #d00 !important; } }
+@container (max-width: 299px) { .narrow i { background: #080; } }
+@container side (width < 200px) { .named i { background: #080; } }
+@container other (width > 0px) { .named i { background: #d00 !important; } }
+.k.nm { container: side / inline-size; }
+@container (min-width: 100px) { @container (max-width: 500px) { .nest i { background: #080; } } }
+@container (min-width: 100px) { .gen i::before { content: "ok"; } }
+.gen i { background: none !important; font-style: normal; }
+</style></head>
+<body>
+<h1>Before and after, and @container (Ed10 V9): the right side says what the left says; squares are green</h1>
+<p><span class="t">1. [text]</span><span class="b1">text</span></p>
+<p><span class="t">2. old three &ldquo;way&rdquo; here</span><span class="b2" data-x="three"> here</span></p>
+<p><span class="t">3. (only this) this</span><span class="b3">this</span></p>
+<p><span class="t">4. ok (in an element with nothing shown)</span><span class="b4"><em>no</em></span></p>
+<p><span class="t">5. no box above (an icon font's letter)</span><span class="b5"></span></p>
+<p><span class="t">6. L and R at the ends of a grey bar</span></p><div class="b6"></div>
+<p><span class="t">7. id wins</span><span class="b7" id="b7"></span></p>
+<p><span class="t">8. var, in bold</span><span class="b8"></span></p>
+<p><span class="t">9. a cover over a red square</span><span class="sq g"></span></p>
+<p><span class="t">10. scripts don't see them: </span><span id="r10">?</span></p>
+<p><span class="t">11. a click on one is its element's</span><span class="sq g" id="c11"></span> <span id="r11">click it</span></p>
+<p>12. clearfix: a green square, then this line under it</p><div class="cf"><i></i></div><p>(under it)</p>
+<p>13. a 400 and a 200 pixel container, a named one, one in another, and one with ::before</p>
+<div style="display: flex; gap: 10px"><div class="k wide" style="width: 400px"><i></i></div><div class="k narrow" style="width: 200px"><i></i></div><div class="k nm named" style="width: 150px"><i></i></div><div class="k nest" style="width: 120px"><i></i></div><div class="k gen" style="width: 120px"><i></i></div></div>
+<script>
+var e = document.querySelector(".b1");
+document.getElementById("r10").textContent = e.childNodes.length === 1 && e.textContent === "text" && e.innerHTML === "text" && !document.querySelector(".b1::before") ? "right" : "WRONG";
+document.getElementById("c11").addEventListener("click", function (ev) { document.getElementById("r11").textContent = ev.target === this ? "right" : "WRONG"; });
+</script>
+</body></html>

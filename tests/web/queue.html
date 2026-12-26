@@ -1,0 +1,15 @@
+<!doctype html><html><head><title>a busy page</title>
+<style>.ok { color: #080 } .bad { color: #c00 } p { margin: 4px 0 } #b { display: inline-block; padding: 8px 20px; background: #cde } @media (min-width: 1100px) { #w { color: #080 } #w::after { content: " (wide)" } }</style></head><body>
+<h1>A page that's always busy</h1>
+<p>(Ed10 V9) Its timers work for 0.4 s at a time, without a rest. Move the mouse about, click the button, turn the wheel, make the window bigger: each must be answered in a second or two, however much the mouse moved.</p>
+<p><b id=b>click me</b> <span id=w>this turns green in a wide window</span></p>
+<div id=out></div><div id=rows></div>
+<script>
+var h = '', n = 0, clicks = 0; for (var i = 1; i <= 300; i++) h += '<p>line ' + i + '</p>';
+document.getElementById('rows').innerHTML = h;
+var t0 = performance.now();
+function say(t) { var p = document.createElement('p'); p.textContent = ((performance.now() - t0) / 1000).toFixed(1) + ' s: ' + t; document.getElementById('out').appendChild(p); }
+document.getElementById('b').addEventListener('click', function () { say('click ' + ++clicks); });
+addEventListener('resize', function () { say('the window is ' + innerWidth + ' wide'); });
+setInterval(function () { var t = performance.now(); while (performance.now() - t < 400) {} document.title = 'busy ' + ++n; document.getElementById('b').style.setProperty('--n', n); }, 10);
+</script></body></html>

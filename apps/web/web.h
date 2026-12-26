@@ -26,7 +26,12 @@ struct web_page {
     int   stopped;          /* 1 = web_poll() said stop */
     long  ms;               /* how long it took */
     long  connect_ms, wait_ms;   /* (Ed10 V7) of ms: connecting (and the TLS handshake), then waiting for the first byte */
+    long  ask_ms;           /* waiting for the user to allow the internet (not in ms) */
+    long  moves_ms; int moves;   /* of ms: being sent on to other addresses first, and how often */
+    long  receive_ms, unpack_ms;
+    int   cut;              /* 1 = they stopped before the end they had promised */
     char *unpacked;         /* (Ed10 V7) a gzip/deflate body, unpacked (body points here then) */
+    char  referrer[100];    /* (Ed10 V9) Referrer-Policy (web_send) */
     int   moved;            /* (Ed10 V8) web_may_follow() said no: url is where it moved to */
 };
 #define WEB_PAGE_MAX (4L << 20)
@@ -39,6 +44,7 @@ int web_get(const char *address, struct web_page *pg, void (*note)(const char *)
 int web_send(const char *address, const char *post, struct web_page *pg, void (*note)(const char *));
 /* (Ed8 V6) Called often while waiting for a page; return 1 to stop loading. */
 extern int (*web_poll)(void);
+extern void (*web_breathe)(void);      /* (Ed10 V9) called between the steps of making a connection, which can take a second (0 = nothing) */
 /* (Ed10 V8) Asked before web_send() follows a move to `url`; 0 = don't:
    it returns -1 with pg->moved set and pg->url the new address (a Browser
    tab, kept to one site, hands a move to another site to the Browser). */
@@ -54,6 +60,22 @@ int  web_in_site(const char *host, const char *site);
    cookies (only to the same site). accept: e.g. "image/png,image/jpeg,image/gif".
    0 = got it (status 2xx); max = the most bytes kept. */
 int  web_resource(const char *address, const char *page_url, struct web_page *pg, const char *accept, long max);
+/* (Ed10 V9) For the next request: more header lines ("Name: value\r\n" each), and the page a web_send() is
+   for; set them back to 0 after. Requests say which page they're for (Referer), as far as its policy
+   (web_referrer) lets them: 0 = the usual, or nothing, only to its own site, only the site's name. */
+extern const char *web_extra, *web_from;
+/* Also for the next request, and set back after: another method (0 = GET, or POST with a form); the page a
+   script's request is for: its site is named to other sites (Origin; "null": as that); 1 = no cookies, either
+   way; 1 = an answer that sends us elsewhere is the answer (who asks decides whether to go there). */
+extern const char *web_method, *web_origin;
+extern int web_no_cookies, web_stay;
+void web_origin_text(const struct web_url *u, char *out, int max);
+int  web_header(const struct web_page *pg, const char *name, char *out, int max);
+enum { WEB_REFER_NONE = 1, WEB_REFER_SAME, WEB_REFER_ORIGIN };
+extern int web_referrer;
+int  web_referrer_policy(const char *v);
+int  web_same_origin(const struct web_url *a, const struct web_url *b);
+int  web_close_idle(long ms);                /* closes one kept connection not used for ms. 1 = it closed one */
 void web_close_all(void);
 
 /* (Ed8 V8) Cookies: web.c asks for the Cookie: header to send (fill hdr with

@@ -1,0 +1,43 @@
+<!doctype html><title>nudges</title>
+<style>
+body { margin: 8px; font-size: 16px; background: #fff } * { box-sizing: border-box }
+.b { background: #cde; height: 18px } .w { width: 600px; background: #eee; margin: 4px 0 } ul { list-style: none; margin: 0; padding: 0 }
+</style>
+<p>(Ed10 V9) What a whole saved page (CNN's) showed. Each line below must say ok; the title counts the wrong ones.</p>
+<div class=w style="height:30px"><div class=b id=a style="position:relative;top:10px;left:20px;width:100px">nudged</div></div>
+<div class=w><div class=b id=b style="width:round(down,355.7px,1px)">355</div></div>
+<div class=w id=c0 style="display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(25%,1fr))"><div class=b id=c1>1</div><div class=b>2</div><div class=b id=c3>3</div><div class=b id=c4>4</div></div>
+<div class=w style="display:flex;gap:12px"><div class=b id=d style="flex:1 1 0%"><div style="width:130px">picture</div></div><div class=b id=e style="width:100%">the rest of it</div></div>
+<div class=w style="display:flex;gap:12px"><div class=b style="flex:1 1 0px;min-width:100px" id=f><div style="display:none;width:900px">advert</div>one</div><div class=b style="flex:1 1 0px" id=g>two</div></div>
+<div class=w style="display:none" id=h0></div>
+<div class=w><div id=h style="display:none;display:-webkit-box">a clamped text</div></div>
+<div class=w style="height:40px;position:relative"><div id=i style="position:absolute;top:0;bottom:0;right:0;aspect-ratio:2/1;background:#fc9">2:1</div></div>
+<div class=w><div class=b id=j style="width:33.33%">a third</div></div>
+<div class=w style="height:40px;line-height:40px"><span id=k>middle</span></div>
+<div class=w style="height:60px"><div id=l style="height:50%;background:#cde">half</div></div>
+<div class=w><div id=m style="height:0"><b id=m2>over</b></div><div id=n>&nbsp; &nbsp; &nbsp; &nbsp; what follows</div></div>
+<div class=w style="position:relative;height:30px"><div style="position:absolute;height:0;width:200px"><b id=o>a label</b></div></div>
+<div class=w style="width:320px"><video id=p width=320 height=180></video></div>
+<div class=w style="width:120px"><div id=q style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">First responders rescue a driver from the river</div></div>
+<pre id=out></pre>
+<script>
+var bad = 0, out = document.getElementById('out');
+function R(i) { return document.getElementById(i).getBoundingClientRect(); }
+function t(name, is, want, by) { var good = Math.abs(is - want) <= (by || 1.5); if (!good) bad++; out.textContent += (good ? 'ok     ' : 'WRONG  ') + name + (good ? '' : ' (' + is + ', not ' + want + ')') + '\n'; document.title = bad + ' wrong'; }
+t('position: relative with top and left', R('a').left, 28);
+t('round(down, 355.7px, 1px)', R('b').width, 355);
+t('repeat(auto-fit, minmax(25%, 1fr)): three in a row', R('c3').top, R('c1').top);
+t('and the fourth under them', R('c4').left, R('c1').left);
+t('flex: 1 beside width: 100%: no narrower than its picture', R('d').width, 130);
+t('and the rest for the other', R('e').width, 458);
+t('min-width given: a hidden advert in it doesn\'t count', R('f').width, R('g').width);
+t('display: -webkit-box: shown', R('h').height > 10 ? 1 : 0, 1);
+t('as wide as its height and shape say', R('i').width, 80);
+t('33.33%', R('j').width, 200);
+t('line-height 40px: in the middle', R('k').top + R('k').height / 2 - document.getElementById('k').parentNode.getBoundingClientRect().top, 20, 2);
+t('height: 50% of 60', R('l').height, 30);
+t('height: 0: what follows starts where it does', R('n').top, R('m').top);
+t('a label in a box of no height: shown', R('o').width > 20 ? 1 : 0, 1);
+t('<video>: its box', R('p').width, 320);
+t('-webkit-line-clamp: two lines, no more', R('q').height, 2 * R('n').height, 3);
+</script>

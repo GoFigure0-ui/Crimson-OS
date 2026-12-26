@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html><head><title>Menus that fit</title>
+<style>
+body { font-family: sans-serif; margin: 16px; }
+.bar { display: flex; align-items: center; border: 1px solid #888; padding: 6px; }
+.nav { display: flex; visibility: hidden; }
+.item { padding: 0 12px; white-space: nowrap; }
+.end { margin-left: auto; white-space: nowrap; background: #cde; padding: 0 8px; }
+.result { margin: 6px 0; } .ok { color: #080; } .bad { color: #c00; font-weight: bold; }
+.row { display: flex; } .cell { padding: 2px 6px; }
+.group:has(.on) .mark { color: #080; } .on + .next { font-weight: bold; } .list > :last-child { color: #080; }
+.big .cell:nth-child(3n) { color: #777; }
+@media (min-width: 1000px) { .wide { color: #080; } }
+</style></head><body>
+<h1>Menus that fit</h1>
+<p>The menu hides entries until the rest fit, measuring after each one, on a page of thousands of boxes (CNN's does). It must show, with "More" at its end, and fill the line again when the window is made bigger. Below, each line should be green.</p>
+<div class="bar"><div class="nav" id="nav"></div><div class="end">Sign in</div></div>
+<div id="out"></div>
+<div class="group" id="group"><span class="mark" id="mark">:has()</span> <span id="sw">switch</span> <span class="next" id="next">next</span></div>
+<div class="list" id="list"><div>one</div><div>two</div></div>
+<div id="tall" style="width: 50%">watched</div>
+<div id="pad" style="width: 200px; padding: 10px; border: 1px solid #888">as wide as it is</div>
+<div class="big" id="big"></div>
+<script>
+function $(i) { return document.getElementById(i); }
+var lines = {};
+function say(name, ok, more) {
+    var d = lines[name];
+    if (!d) { d = lines[name] = document.createElement('div'); d.className = 'result'; $('out').appendChild(d); }
+    d.className = 'result ' + (ok ? 'ok' : 'bad');
+    d.textContent = (ok ? 'right: ' : 'WRONG: ') + name + (more ? ' (' + more + ')' : '');
+}
+// thousands of boxes, so working everything out again is slow
+var h = '';
+for (var i = 0; i < 700; i++) h += '<div class="row"><span class="cell">a' + i + '</span><span class="cell">b</span><b class="cell">c</b><span class="cell">d</span></div>';
+$('big').innerHTML = h;
+var names = 'US World Politics Business Health Entertainment Underscored Weather Style Travel Sports Science Climate Ukraine Israel Games About'.split(' ');
+names.concat('More').forEach(function (n) { var d = document.createElement('div'); d.className = 'item'; d.textContent = n; $('nav').appendChild(d); });
+var fits = 0;
+function fit(why) {
+    var nav = $('nav'), bar = nav.parentNode, t = performance.now(), steps = 0;
+    for (var i = 0; i < nav.childElementCount; i++) nav.children[i].style.display = 'block';
+    var last = nav.childElementCount - 2, room = bar.offsetWidth - bar.lastElementChild.offsetWidth - 40;
+    while (nav.offsetWidth > room && last >= 0) { nav.children[last--].style.display = 'none'; steps++; }
+    nav.style.visibility = 'visible';
+    var end = nav.getBoundingClientRect().right, left = bar.lastElementChild.getBoundingClientRect().left;
+    fits++;
+    say('the menu fits', end <= left && last >= 2, (last + 1) + ' of ' + names.length + ' entries in a window of ' + innerWidth + ', ' + steps + ' hidden in ' + Math.round(performance.now() - t) + ' ms');
+}
+</script>
+<script>fit();</script>
+<script>
+addEventListener('resize', function () { fit(); say('told about the new window', true, innerWidth + ' pixels'); });
+var mq = matchMedia('(min-width: 1000px)');
+mq.addEventListener('change', function (e) { say('the media query changed', e.matches === (innerWidth >= 1000) && mq.matches === e.matches, String(e.matches)); });
+var heard = 0;
+new ResizeObserver(function (l) { heard++; var w = Math.round(l[0].contentRect.width); say('a ResizeObserver hears its size', Math.abs(w - (innerWidth - 32) / 2) < 3, w + ' pixels, time ' + heard); }).observe($('tall'));
+var rounds = 0;
+new ResizeObserver(function (l) { rounds++; $('pad').style.width = l[0].contentRect.width + 'px'; setTimeout(function () { say('a box set to its own size stays', rounds < 3 && $('pad').offsetWidth === 222, $('pad').offsetWidth + ' pixels, ' + rounds + ' rounds'); }, 1500); }).observe($('pad'));
+var mq2 = matchMedia('(min-width: 1000px)'); mq2.onchange = function () { say('and its onchange', true); };
+// what a change reaches: checked by asking for sizes, which works the styles out anew
+function shown(el) { return el.getBoundingClientRect().width; }
+var w0 = shown($('next'));
+$('sw').className = 'on';
+say(':has() and + follow a class', getComputedStyle($('mark')).display === 'inline' && shown($('next')) >= w0);
+$('list').appendChild(document.createElement('p')).textContent = 'three';
+say('a new last child', $('list').lastElementChild.offsetHeight > 0);
+$('sw').style.display = 'none'; var a = shown($('sw')); $('sw').style.display = ''; var b = shown($('sw'));
+say('hidden and shown again', a === 0 && b > 0, a + ', ' + b);
+// a script that keeps a body as wide as it was, as pop-ups do
+document.body.style.overflow = 'hidden'; document.body.style.width = document.body.offsetWidth + 'px';
+</script>
+</body></html>
