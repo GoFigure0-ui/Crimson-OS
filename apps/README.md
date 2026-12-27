@@ -1355,3 +1355,7 @@ V9 is about pages that opened but looked wrong or stood still. CNN's front page 
 - Two million random paths against a plain list of names: 0 wrong (263,981 before, 1,306 of them into closed places). The break-ins tried in Crimson OS are refused.
 - `tests/ai/run.sh check`: 247 checks. The Browser's 31 sets of test pages are as in V9, and `tabtest` passes all 18.
 - In QEMU with 512 MB, 1 GB and 4 GB, also from the GRUB CD, and by the user in UTM. Not on a real PC.
+
+## The right name (Edition 10 V10.1)
+
+The boot screen and `about` said "Edition 9" all through Edition 10. Both now take it from one place, `version.h`, **to be changed for each release**. `about` also gives the version (V10.1), mentions the built-in AI, and no longer calls Windows programs "just begun". Nothing else changed since V10.

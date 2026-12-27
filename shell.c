@@ -35,6 +35,7 @@
 #include "process.h"
 #include "programs.h"
 #include "soundcmds.h"
+#include "version.h"
 #include <stdbool.h>
 
 /* ---------- Small parsing helpers ---------- */
@@ -341,7 +342,7 @@ void shell_power_off(void) { cmd_shutdown("now"); }
 
 static void cmd_about(const char *args) {
     (void)args;
-    kprint("Crimson OS Edition 9: a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
+    kprint("Crimson OS Edition " OS_EDITION " " OS_VERSION ": a hobby kernel. 64-bit x86 (x86-64), runs programs in user mode.\n");
     if (security_safe_mode()) { console_set_color(0x0C); kprint("Running in SAFE MODE.\n"); console_set_color(0x0F); }
     kprint("Booted by ");
     kprint(memmap_loader_name());
@@ -367,9 +368,12 @@ static void cmd_about(const char *args) {
     kprint("          checked for the Crimson OS signature, and you choose how far to\n");
     kprint("          trust any that aren't signed. HTTPS uses Mbed TLS\n");
     kprint("          (Apache-2.0); see third_party/.\n");
-    kprint("          Windows programs (Edition 9, just begun): simple 64-bit\n");
-    kprint("          terminal .exe files run, with Crimson's own Windows\n");
+    kprint("          Windows programs (Edition 9): simple 64-bit .exe files run, in\n");
+    kprint("          a terminal or with windows, using Crimson's own Windows\n");
     kprint("          functions (winrun); try 'winhello'.\n");
+    kprint("          A built-in AI (Edition 10): 'do' turns plain English into one\n");
+    kprint("          action and asks before it changes anything; 'ai' answers\n");
+    kprint("          questions, often wrongly. SmolLM2 by Hugging Face (Apache-2.0).\n");
     if (gfx_active()) {
         kprint("Screen:   "); kprint_dec(gfx_width()); kputc('x'); kprint_dec(gfx_height());
         kprint(", "); kprint_dec(gfx_bpp()); kprint("-bit colour, ");

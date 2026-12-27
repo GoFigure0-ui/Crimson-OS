@@ -10,6 +10,7 @@
 #include "console.h"
 #include "timer.h"
 #include "wm.h"
+#include "version.h"
 
 #define C_BG    0x000000
 #define C_FG    0xC2C3C7
@@ -65,7 +66,7 @@ static void draw_logo(int top, int prev_top, uint32_t rgb) {
     }
 }
 
-static const char *const tagline = "EDITION 9";
+static const char *const tagline = "EDITION " OS_EDITION;
 #define TAG_SPACING 4
 
 static int tagline_x(void) {
