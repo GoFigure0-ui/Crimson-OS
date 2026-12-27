@@ -883,7 +883,9 @@ static void fs_cwd_unlocked(char *out, size_t max) {
         depth++;
         d = parent;
     }
-    size_t n = 0;
+    size_t n = 0, all = 2;                         /* (Ed10 V10) too long to fit counts as too deep: "/..." at the start says so */
+    for (int i = 0; i < depth; i++) all += 1 + strlen(names[i]);
+    if (all > max) truncated = true;
     if (truncated && max > 4) { memcpy(out, "/...", 4); n = 4; }
     if (depth == 0 && !truncated && max > 1) out[n++] = '/';
     for (int i = depth - 1; i >= 0; i--) {

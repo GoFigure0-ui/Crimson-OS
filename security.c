@@ -46,7 +46,10 @@ bool security_absolute(const char *path, char *out, size_t max) {
         size_t len = (size_t)(p - s);
         if (len == 1 && s[0] == '.') continue;
         if (len == 2 && s[0] == '.' && s[1] == '.') {
-            if (o > 1) { o--; while (o > 1 && out[o - 1] != '/') o--; }
+            /* (Ed10 V10) The '/' before it goes too: left there, two ".." in a row took one part away, not two,
+               and "docs/old/../old/../../private" counted as a place inside /docs. */
+            while (o > 1 && out[o - 1] != '/') o--;
+            if (o > 1) o--;
             continue;
         }
         if (o > 1) { if (o + 1 >= max) return false; out[o++] = '/'; }
