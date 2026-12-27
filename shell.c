@@ -228,8 +228,21 @@ static void run_line(const char *line);
    it changed, says it's finished, and the thread ends. */
 struct bg_job { char line[LINE_MAX]; };
 
+/* The threads running 'bg' commands. They share the window's keyboard with
+   the prompt, so what they run mustn't read keys (the AI's questions). */
+static volatile int bg_ids[THREAD_MAX];
+bool shell_in_background(void) {
+    int id = thread_id();
+    for (int i = 0; i < THREAD_MAX; i++) if (bg_ids[i] == id) return true;
+    return false;
+}
+
 static void bg_thread(void *arg) {
     struct bg_job *job = arg;
+    uint64_t f = irq_save();
+    for (int i = 0; i < THREAD_MAX; i++)            /* a free place, or one of a job that was stopped */
+        if (!bg_ids[i] || !thread_alive(bg_ids[i])) { bg_ids[i] = thread_id(); break; }
+    irq_restore(f);
     run_line(job->line);
     if (fs_has_changes()) fs_sync();
     kprint("[");
@@ -243,7 +256,8 @@ static void bg_thread(void *arg) {
 static void cmd_bg(const char *args) {
     if (!*args) { kprint("usage: bg <command>   e.g. 'bg fstest', then keep typing\n"); return; }
     /* The editor needs the keyboard and the screen to itself. */
-    if (strncmp(args, "edit", 4) == 0 || strncmp(args, "bg", 2) == 0 || strncmp(args, "rerun", 5) == 0) {
+    if (strncmp(args, "edit", 4) == 0 || strncmp(args, "bg", 2) == 0 || strncmp(args, "rerun", 5) == 0 ||
+        strncmp(args, "do ", 3) == 0 || strncmp(args, "tool ", 5) == 0) {      /* these may ask you something */
         kprint("That one can't run in the background.\n");
         return;
     }

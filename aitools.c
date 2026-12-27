@@ -68,14 +68,19 @@ static enum ai_verdict no(struct ai_call *o, const char *a, const char *b, const
 static enum ai_verdict left_out(struct ai_call *o) {
     return no(o, o->tool->name, " needs: ", o->tool->needs);
 }
+/* Adds a word to the log's line; "..." at the end if it didn't fit. */
+static void log_word(struct ai_call *o, const char *s) {
+    size_t max = sizeof o->c.log;
+    if (put(o->c.log, max, " ") && put(o->c.log, max, s)) return;
+    memcpy(o->c.log + max - 4, "...", 4);
+}
 /* For the log: the tool, and `n` places as full paths. */
 static void log_places(struct ai_call *o, const char *args, int n) {
     char a[FS_PATH_MAX], full[FS_PATH_MAX];
     o->c.log[0] = '\0';
     put(o->c.log, sizeof o->c.log, o->tool->name);
     while (n-- > 0 && (args = ai_word(args, a, sizeof a))) {
-        put(o->c.log, sizeof o->c.log, " ");
-        put(o->c.log, sizeof o->c.log, security_absolute(a, full, sizeof full) ? full : a);
+        log_word(o, security_absolute(a, full, sizeof full) ? full : a);
     }
 }
 
@@ -143,7 +148,7 @@ static enum ai_verdict check_script(struct ai_call *o, const char *args) {
     struct fs_stat st;
     const char *rest = ai_word(args, name, sizeof name);
     if (!rest || !*rest) return left_out(o);
-    put(o->c.log, sizeof o->c.log, " "); put(o->c.log, sizeof o->c.log, name);
+    log_word(o, name);
     /* A script from somewhere else (or a preset) may not make scripts through here. */
     if (thread_unattended()) { o->c.closed = true; return no(o, "write_script only works when you're the one asking (not from a script or a program).", "", ""); }
     for (const char *p = name; *p; p++) {
@@ -200,7 +205,7 @@ static enum ai_verdict check_open(struct ai_call *o, const char *args) {
         if (same(lower, want)) { found = true; put(o->program, sizeof o->program, name); }
     }
     if (!found) return no(o, "There's no program called ", want, " ('apps' lists them).");
-    put(o->c.log, sizeof o->c.log, " "); put(o->c.log, sizeof o->c.log, o->program);
+    log_word(o, o->program);
     if (!windowed) return no(o, o->program, " has no window: it works in a terminal. Type its name there.", "");
     bool own = apps_builtin(o->program);
     if (*rest) {
@@ -210,7 +215,7 @@ static enum ai_verdict check_open(struct ai_call *o, const char *args) {
             return no(o, "The AI can't give ", o->program, " a file to open.");
         if (!ai_word(rest, a, sizeof a) || *ai_word(rest, a, sizeof a)) return no(o, "It gave more than one file (names can't have spaces).", "", "");
         if (!ai_place(&o->c, a, o->path, false) || !ai_there(&o->c, a, folder, &st)) return AI_REFUSED;
-        put(o->c.log, sizeof o->c.log, " "); put(o->c.log, sizeof o->c.log, o->path);
+        log_word(o, o->path);
     }
     if (own) return AI_RUN;
     ai_say(&o->c, "This opens "); ai_say(&o->c, o->program); ai_say(&o->c, ", a program you installed.");
@@ -257,7 +262,7 @@ static enum ai_verdict check_shell(struct ai_call *o, const char *args) {
         };
         for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
             if (!same(words[i][0], t) || !same(words[i][1], a) || *rest) continue;
-            put(o->c.log, sizeof o->c.log, " "); put(o->c.log, sizeof o->c.log, a);
+            log_word(o, a);
             return by_command(o, words[i][2], "");
         }
         return left_out(o);
@@ -268,7 +273,13 @@ static enum ai_verdict check_shell(struct ai_call *o, const char *args) {
         return by_command(o, t, args);
     }
     if (same(t, "run_script")) {                              /* the words for it aren't logged */
-        put(o->c.log, sizeof o->c.log, " "); put(o->c.log, sizeof o->c.log, a);
+        bool path = false;                                    /* a plain name is in /scripts, as in aicheck.c */
+        for (const char *p = a; *p; p++) if (*p == '/') path = true;
+        if (path) log_places(o, args, 1);
+        else {
+            full[0] = '\0';
+            log_word(o, put(full, sizeof full, SCRIPTS_FOLDER "/") && put(full, sizeof full, a) ? full : a);
+        }
         return by_command(o, "run", args);
     }
     log_places(o, args, 1);

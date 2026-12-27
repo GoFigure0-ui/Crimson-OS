@@ -20,36 +20,44 @@ Apache-2.0 licence) inside Crimson OS. The model isn't stored in git (it's
    cc -O2 -o model-src/mkmodel tools/mkmodel.c -lm && model-src/mkmodel model-src/out model-src/model.safetensors model-src/smollm2-135m.myai
    ```
 
-3. Pre-read the AI's instructions (`aiprompt.c`) into `ai.kv`. Redo this
-   whenever `aiprompt.c` changes; until you do, Crimson OS notices that the file
-   is out of date and reads the instructions itself, which is slow
-   (`do` takes about 3 minutes instead of 10 seconds).
+3. Get the model for `do`: train it (see "Training it on the tools" below) and
+   put it at `model-src/crimson-do.myai`. It's the same model, trained on
+   Crimson's tools. Git ignores it, so **keep a copy**: training again gives a
+   slightly different one.
+
+4. Pre-read both models' instructions (`aiprompt.c`) into `ai.kv`. Redo this
+   whenever `aiprompt.c` or a model changes; until you do, Crimson OS notices
+   and reads the instructions itself, which takes some seconds longer.
 
    ```bash
-   cc -O2 -o model-src/mkprompts tools/mkprompts.c aiprompt.c llm.c && model-src/mkprompts model-src/smollm2-135m.myai model-src/ai.kv
+   cc -O2 -o model-src/mkprompts tools/mkprompts.c aiprompt.c llm.c && model-src/mkprompts model-src/smollm2-135m.myai model-src/crimson-do.myai model-src/ai.kv
    ```
 
-4. `make` puts both files on the CD as `/boot/ai.myai` and `/boot/ai.kv`.
-   Without them, the ISO is the usual 8 MB and `ai` says there's no model.
+5. `make` puts them on the CD as `/boot/ai.myai` (`ai`), `/boot/ai-do.myai`
+   (`do`) and `/boot/ai.kv`. Without a model, its command says so. The PC needs
+   about 1 GB of memory for both; with 512 MB only `do` has its model.
 
 ## Trying things on the Mac
 
 - `tools/llmtest.c` asks the model a question:
   `model-src/llmtest model-src/smollm2-135m.myai "What is the capital of France?"`
-- `mkprompts --do` shows which command `do` would choose:
-  `model-src/mkprompts model-src/smollm2-135m.myai --do "show me notes.txt" "delete old.txt"`
+- `tests/ai/run.sh tools` shows what `do` makes of a list of requests (`-v` for
+  every answer).
 
 ## Testing `do`
 
 - `tests/ai/run.sh check` tries the checks between the AI and the shell
   (`aicheck.c`) and the tools (`aitools.c`, `aifind.c`, `aitoolrun.c`) with a
   pretend disk. It takes a few seconds.
-- `tests/ai/run.sh score` asks the model the 300 requests in
-  `tests/ai/requests.txt` and says how many it got right (`score -v` shows
-  every answer). About a minute. **Never train on those requests.**
+- `tests/ai/run.sh tools` asks `do`'s model the 300 requests in
+  `tests/ai/requests.txt` and says how many it got right.
+  `tests/ai/run.sh tools "" tests/ai/fresh.txt` does the 150 others.
+  **Never train on any of them.**
+- `tests/ai/run.sh score` measures the old `do`, from before the trained model.
 
-A new command in `aiprompt.c` also needs a check in `aicheck.c`: without one
-it's always refused, unless it takes no words.
+A shell command that a tool turns into is listed in `aiprompt.c` and needs a
+check in `aicheck.c`: without one it's always refused, unless it takes no
+words.
 
 ## The tools
 
@@ -96,4 +104,5 @@ Look at the held-out patterns (`... run1.myai model-src/train/dev.tsv`) while
 improving the examples, and at the 300 requests and `tests/ai/fresh.txt` only to score a finished run:
 fixing examples because of what those get wrong would make the score lie.
 
-The trained model isn't in Crimson OS yet: `do` still uses the untrained one.
+To use a new model in Crimson OS, copy it to `model-src/crimson-do.myai` and do
+step 4 above again.

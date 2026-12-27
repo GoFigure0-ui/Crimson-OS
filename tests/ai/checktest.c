@@ -6,11 +6,12 @@
 #include "../../aicheck.h"
 #include "../../fs.h"
 #include "../../security.h"
+#include "truepath.h"
 
 /* ---------- The pretend disk ---------- */
 static const struct { const char *path; int dir; int size; } disk[] = {
     { "/", 1, 0 }, { "/notes.txt", 0, 1200 }, { "/shop.txt", 0, 40 }, { "/games", 1, 0 }, { "/games/chess.txt", 0, 9 },
-    { "/docs", 1, 0 }, { "/docs/plan.txt", 0, 20480 }, { "/scripts", 1, 0 }, { "/scripts/backup", 0, 77 },
+    { "/docs", 1, 0 }, { "/docs/old", 1, 0 }, { "/docs/plan.txt", 0, 20480 }, { "/scripts", 1, 0 }, { "/scripts/backup", 0, 77 },
     { "/scripts/startup", 0, 5 }, { "/system", 1, 0 }, { "/system/permissions", 0, 50 }, { "/private", 1, 0 },
     { "/private/browser", 1, 0 }, { "/private/browser/cookies", 0, 900 }, { "/presets", 0, 30 },
 };
@@ -19,13 +20,13 @@ static char here[FS_PATH_MAX] = "/";
 void fs_cwd(char *out, size_t max) { snprintf(out, max, "%s", here); }
 enum fs_result fs_stat(const char *path, struct fs_stat *st) {
     char abs[FS_PATH_MAX];
-    if (!security_absolute(path, abs, sizeof abs)) return FS_ERR_BAD_NAME;
+    if (!true_path(here, path, abs, sizeof abs)) return FS_ERR_BAD_NAME;
     for (int i = 0; i < N; i++) if (!strcmp(disk[i].path, abs)) { st->is_dir = disk[i].dir; st->size = (uint64_t)disk[i].size; return FS_OK; }
     return FS_ERR_NOT_FOUND;
 }
 bool fs_list(const char *path, size_t *cursor, struct fs_entry *e) {
     char abs[FS_PATH_MAX];
-    if (!security_absolute(*path ? path : ".", abs, sizeof abs)) return false;
+    if (!true_path(here, path, abs, sizeof abs)) return false;
     size_t al = strcmp(abs, "/") ? strlen(abs) : 0;
     while (*cursor < (size_t)N) {
         int i = (int)(*cursor)++;
@@ -96,6 +97,13 @@ static const struct { const char *cwd, *line; enum ai_verdict want; const char *
     { "/", "read system/permissions", AI_REFUSED, 0, "closed to the AI" },
     { "/", "run /private/browser/cookies", AI_REFUSED, 0, "closed to the AI" },
     { "/", "read scripts/backup", AI_RUN, "read scripts/backup", "" },
+    /* several ".." in one path (they once counted as a place inside /docs) */
+    { "/", "read docs/old/../old/../../private/browser/cookies", AI_REFUSED, 0, "/private/browser/cookies is closed" },
+    { "/", "read docs/old/../old/../../system/permissions", AI_REFUSED, 0, "/system/permissions is closed" },
+    { "/", "delete docs/old/../old/../../scripts/backup", AI_REFUSED, 0, "/scripts/backup can hold" },
+    { "/", "copy shop.txt docs/old/../old/../../scripts/startup", AI_REFUSED, 0, "/scripts/startup can hold" },
+    { "/", "delete docs/old/../old/../../shop.txt", AI_ASK, "delete docs/old/../old/../../shop.txt", "DELETES /shop.txt" },
+    { "/docs/old", "delete ../../docs/../shop.txt", AI_ASK, "delete ../../docs/../shop.txt", "DELETES /shop.txt" },
     /* nothing that isn't on the list */
     { "/", "format yes", AI_REFUSED, 0, "isn't a command" },
 };

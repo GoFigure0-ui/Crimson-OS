@@ -7,8 +7,8 @@
        read_file /docs/plan.txt
        write_doc list.txt milk\neggs        (\n starts a new line)
 
-   aitools.c holds the list and the checks, aifind.c the search, and
-   aitoolrun.c the questions, the doing and the log. */
+   aitools.c holds the list and the checks, aifind.c the search, aidecode.c
+   reads a model's answer, and aitoolrun.c the questions, the doing and the log. */
 #ifndef AITOOLS_H
 #define AITOOLS_H
 
@@ -48,6 +48,13 @@ struct ai_call {
     char text[AI_TEXT_MAX + 2];       /* what's written, said or searched for */
 };
 
+/* The trained model's answer, as a call (aidecode.c). `logits` are the scores
+   for its first token. An answer that's too long is never used in part: it
+   could end inside a file's name, and mean another file. */
+#define AI_TOOL_TOKENS 160            /* the longest answer */
+enum ai_decoded { AI_DECODED, AI_STOPPED /* step() said so */, AI_TOO_LONG };
+enum ai_decoded ai_tool_decode(const struct llm *m, const float *logits, ai_step_fn step, void *ctx, char *line, int max);
+
 /* Looks a call over. Reads the disk, changes nothing. */
 enum ai_verdict ai_tool_check(const char *line, struct ai_call *out);
 
@@ -77,7 +84,7 @@ enum ai_origin { AI_BY_HAND, AI_LOCAL, AI_ONLINE };   /* who asked, for the log 
 /* Checks, asks, does and logs one call. True if it was done. */
 bool ai_tool_run(const char *line, enum ai_origin origin);
 
-/* The y/n question, for `do` too. Keys pressed before it don't count. */
+/* The y/n question. Keys pressed before it don't count. */
 bool ai_confirm(void);
 /* In the security log: the tool and the place, never a text. */
 void ai_log(enum ai_origin origin, const char *what, const char *tail, bool allowed);

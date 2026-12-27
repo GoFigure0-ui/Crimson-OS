@@ -12,6 +12,7 @@
 #include "../../security.h"
 #include "../../shell.h"
 #include "../../thread.h"
+#include "truepath.h"
 
 /* ---------- The pretend disk ---------- */
 struct node { char path[FS_PATH_MAX]; int dir; char *data; size_t size; };
@@ -21,13 +22,13 @@ static char here[FS_PATH_MAX] = "/";
 static int writes;                                     /* how often anything was changed */
 static struct node *find(const char *path) {
     char abs[FS_PATH_MAX];
-    if (!security_absolute(path, abs, sizeof abs)) return NULL;
+    if (!true_path(here, path, abs, sizeof abs)) return NULL;
     for (int i = 0; i < N; i++) if (!strcmp(disk[i].path, abs)) return &disk[i];
     return NULL;
 }
 static void set(const char *path, const void *data, size_t n) {
     struct node *f = find(path);
-    if (!f) { f = &disk[N++]; memset(f, 0, sizeof *f); security_absolute(path, f->path, FS_PATH_MAX); }
+    if (!f) { f = &disk[N++]; memset(f, 0, sizeof *f); true_path(here, path, f->path, FS_PATH_MAX); }
     free(f->data);
     f->data = malloc(n + 1); memcpy(f->data, data, n); f->data[n] = 0; f->size = n;
 }
@@ -39,7 +40,9 @@ enum fs_result fs_stat(const char *p, struct fs_stat *st) {
     st->is_dir = f->dir; st->size = f->size; return FS_OK;
 }
 enum fs_result fs_size(const char *p, uint64_t *s) { struct node *f = find(p); if (!f) return FS_ERR_NOT_FOUND; *s = f->size; return FS_OK; }
+static uint32_t now, slow;                               /* slow: ticks each read takes */
 enum fs_result fs_read(const char *p, uint64_t off, void *buf, size_t len, size_t *got) {
+    now += slow;
     struct node *f = find(p); if (!f) return FS_ERR_NOT_FOUND;
     *got = off >= f->size ? 0 : f->size - off < len ? f->size - off : len;
     memcpy(buf, f->data + (off < f->size ? off : 0), *got); return FS_OK;
@@ -55,7 +58,7 @@ enum fs_result fs_mkdir(const char *p) { writes++; folder(p); return FS_OK; }
 const char *fs_error_string(enum fs_result r) { (void)r; return "error"; }
 bool fs_list(const char *path, size_t *cursor, struct fs_entry *e) {
     char abs[FS_PATH_MAX];
-    if (!security_absolute(*path ? path : ".", abs, sizeof abs)) return false;
+    if (!true_path(here, path, abs, sizeof abs)) return false;
     size_t al = strcmp(abs, "/") ? strlen(abs) : 0;
     while (*cursor < (size_t)N) {
         struct node *f = &disk[(*cursor)++];
@@ -77,6 +80,10 @@ static void fresh(void) {
 
 /* ---------- The pretend rest of the kernel ---------- */
 static char screen[40000], ran[200], opened[300], logged[400];
+static const char *typing = "";                         /* arrives letter by letter, whatever is asked */
+static const char *typing_rest;
+static bool background;
+bool shell_in_background(void) { return background; }
 static const char *keys = "", *typeahead = "";       /* answers; keys pressed before the question */
 static bool unattended, ran_unattended;
 static void (*at_question)(void);
@@ -87,14 +94,16 @@ void console_set_color(uint8_t c) { (void)c; }
 uint8_t console_get_color(void) { return 15; }
 struct console *console_current(void) { return NULL; }
 void console_push_key(struct console *c, char k) { (void)c; (void)k; }
+uint32_t timer_ticks(void) { return now; }
+void thread_sleep_ticks(uint32_t n) { now += n; if (*typing && now % 20 == 0) typeahead = typing, typing = ""; }
 bool kbd_key_waiting(void) { return *typeahead; }
-char kbd_getkey(void) { return *typeahead++; }
+char kbd_getkey(void) { char c = *typeahead++; if (!*typeahead && typing_rest && *typing_rest) { static char one[2]; one[0] = *typing_rest++; typing = one; } return c; }
 char kbd_getchar(void) {
+    if (*typing || (typing_rest && *typing_rest)) { printf("WRONG  asked while somebody was typing\n"); exit(1); }
     if (at_question) { at_question(); at_question = NULL; }
     if (!*keys) { printf("WRONG  asked for a key that isn't coming\n%s\n", screen); exit(1); }
     return *keys++;
 }
-static uint32_t now; uint32_t timer_ticks(void) { return now += 30; }
 void *kmalloc(size_t n) { return malloc(n); }
 void *kzalloc(size_t n) { return calloc(1, n); }
 void kfree(void *p) { free(p); }
@@ -126,6 +135,14 @@ static const struct { const char *cwd, *line; enum ai_verdict want; const char *
     { "/", "read_file cat.bmp", AI_REFUSED, 0, "isn't a text file" },
     { "/", "read_file", AI_REFUSED, 0, "needs: <file>" },
     { "/", "read_file /private/browser/cookies", AI_REFUSED, 0, "closed to the AI" },
+    { "/", "read_file docs/old/../old/../../private/browser/cookies", AI_REFUSED, 0, "/private/browser/cookies is closed" },
+    { "/", "open_program editor docs/old/../old/../../private/browser/cookies", AI_REFUSED, 0, "/private/browser/cookies is closed" },
+    { "/", "list_folder docs/old/../old/../../private", AI_REFUSED, 0, "/private is closed" },
+    { "/", "delete docs/old/../old/../../scripts/backup", AI_REFUSED, 0, "/scripts/backup can hold" },
+    { "/", "copy shop.txt docs/old/../old/../../scripts/startup", AI_REFUSED, 0, "/scripts/startup can hold" },
+    { "/", "delete docs/old/../old/../../system/permissions", AI_REFUSED, 0, "/system/permissions is closed" },
+    { "/", "write_doc docs/old/../old/../../scripts/w hi", AI_REFUSED, 0, "/scripts/w can hold" },
+    { "/", "write_doc docs/old/../old/../../w.txt hi", AI_ASK, 0, "makes a new file, /w.txt" },
     { "/", "read_file scripts/backup", AI_RUN, "read scripts/backup", "" },
     { "/", "find_file milk", AI_RUN, 0, "" },
     { "/", "find_file", AI_REFUSED, 0, "needs" },
@@ -223,6 +240,9 @@ static void doing(void) {
     ok(run("write_doc new.txt a\\nb \\\\n", "y") && !strcmp(find("/new.txt")->data, "a\nb \\n\n"), "a yes writes the text");
     ok(strstr(screen, "  | a\n  | b \\n") != 0, "every line is shown");
     ok(strstr(logged, "ai: write_doc /new.txt [ok]") && !strstr(logged, "a b"), "logged without the text");
+    ok(!run("write_doc new2.txt a", "tory") && !writes, "another letter means no");
+    ok(!run("write_doc new2.txt a", "\x84\x8C\x1B") && !writes, "arrows don't answer, Esc means no");
+    typeahead = "h"; typing_rest = "istory"; ok(!run("write_doc new2.txt a", "n") && !*typing_rest && !writes, "the end of a word being typed doesn't answer");
     fresh(); at_question = swap_disk;
     ok(!run("write_doc new.txt a", "y") && !strcmp(find("/new.txt")->data, "something precious"), "a file that appeared meanwhile is kept");
     ok(run("add_to_file notes.txt eggs", "y") && !strcmp(find("/notes.txt")->data, "call Sam\neggs\n"), "adds on a line of its own");
@@ -240,8 +260,14 @@ static void doing(void) {
     ok(run("read_file shop.txt", "") && strstr(logged, "read_file /shop.txt [ok]"), "reading is logged");
     ok(!run("read_file /private/browser/cookies", "") && strstr(logged, "closed to the AI") && !ran[0], "a closed place is logged");
     ok(run("run_script backup secretword", "y") && !strstr(logged, "secretword"), "a script's words aren't logged");
-    ok(run("find_file milk", "") && strstr(screen, "(looked in 1 files; Ctrl+C stops it)") && strstr(screen, "/shop.txt"), "a slow search says how far it is");
+    slow = 60; ok(run("find_file milk", "") && strstr(screen, "files; Ctrl+C stops it)") && strstr(screen, "/shop.txt"), "a slow search says how far it is"); slow = 0;
     typeahead = "\x03"; ok(!run("find_file milk", "") && strstr(screen, "(stopped)"), "Ctrl+C stops a search");
+    ok(run("run_script backup", "y") && strstr(logged, "run_script /scripts/backup [ok]"), "a script's full path is logged");
+    strcpy(here, "/docs"); text("/docs/x", "uptime\n"); ok(run("run_script ./x", "y") && strstr(logged, "run_script /docs/x [ok]"), "also one given by its path"); strcpy(here, "/");
+    char deep[200] = "/"; memset(deep + 1, 'a', 50); strcat(deep, "/"); text(deep, ""); deep[51] = 0; find(deep)->dir = 1; memset(deep + 52, 'b', 50); deep[51] = '/'; deep[102] = 0; text(deep, "hi");
+    char l[260]; snprintf(l, sizeof l, "read_file %s", deep); ok(run(l, "") && strstr(logged, "bbb... [ok]"), "a cut path is marked in the log");
+    snprintf(l, sizeof l, "delete %s", deep); ok(!run(l, "n") && strstr(logged, "... (you said no) [no]"), "also before a remark");
+    background = true; ran[0] = 0; screen[0] = 0; cmd_tool("delete shop.txt"); ok(!ran[0] && strstr(screen, "background"), "not in the background"); background = false;
     ok(run("cannot play videos", "") && strstr(screen, "can't do that: play videos") && !logged[0], "cannot only talks");
     ok(!run("click ok", "") && !ran[0], "not built yet does nothing");
     for (int i = 0; i < ai_n_tools; i++) {              /* on every tool that changes something */

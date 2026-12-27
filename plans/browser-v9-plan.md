@@ -497,5 +497,5 @@ window's new size was heard after 31.6 s.
 
 ## Not in V9
 
-Iframes (V10: each in a process of its own, on V8's tabs), pages showing
+Iframes (planned for V10, which became the AI's; a later version: each in a process of its own, on V8's tabs), pages showing
 while they arrive, partial layout, several pictures at once, real fonts.

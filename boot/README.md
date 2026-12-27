@@ -36,11 +36,15 @@ doesn't do UEFI-only machines, or USB sticks.
      | File on the CD   | Name Crimson OS knows it by | Needed?                    |
      |------------------|-----------------------|----------------------------|
      | `/boot/apps.bin` | `apps`                | yes                        |
+     | `/boot/ai-do.myai` | `ai-do`             | no                         |
      | `/boot/ai.myai`  | `ai-model`            | no                         |
-     | `/boot/ai.kv`    | `ai-kv`               | no, and only with the model |
+     | `/boot/ai.kv`    | `ai-kv`               | no                         |
 
-     If an optional file doesn't fit in memory, it's left out and Crimson OS
-     runs without the AI. (GRUB stopped with "out of memory" instead.)
+     An optional file is left out if it doesn't fit, or if less than 256 MB
+     would be left for Crimson OS and its programs. With 512 MB, `do` has its
+     model but `ai` doesn't; with 1 GB both do. The kernel keeps at most 5
+     files safe (`MEMMAP_BOOT_RANGES` in `memmap.h`).
+     (GRUB stops with "out of memory" instead.)
    - picks a **graphics screen** through the graphics card's BIOS (VBE):
      the size the kernel asks for in its Multiboot header (1280 x 720,
      32 bits per pixel), else the same list `grub.cfg` tries, else the
@@ -88,7 +92,7 @@ program starts.
 
 ```
 make            # myos.iso, booted by Crimson OS's loader
-make run        # start it in QEMU (512 MB, so the AI fits)
+make run        # start it in QEMU (1 GB, so the AI fits)
 make iso-grub   # myos-grub.iso, booted by GRUB
 make run-grub
 ```

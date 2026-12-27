@@ -12,7 +12,7 @@
 
 #include "llm.h"
 
-enum { AI_PROMPT_ASK, AI_PROMPT_DO, AI_PROMPTS };
+enum { AI_PROMPT_ASK, AI_PROMPT_TOOL, AI_PROMPTS };   /* `ai` (the old model), `do` (the trained one) */
 
 /* Appends "<|im_start|>role\ntext<|im_end|>\n" to tok[0..n) and returns the
    new length (text NULL: just "<|im_start|>role\n", for the model to go on). */
@@ -21,7 +21,7 @@ int ai_turn(const struct llm *m, int *tok, int n, int max, const char *role, con
 /* Writes prompt `which`'s fixed start into tok; returns its length. */
 int ai_prompt_prefix(const struct llm *m, int which, int *tok, int max);
 
-/* The commands "do" may use. */
+/* The shell commands the tools turn into (aitools.c), checked by aicheck.c. */
 struct ai_command {
     const char *name;
     int takes_args;         /* how many things it needs: 0, 1 (a file) or 2 (file and text, old and new) */
@@ -31,23 +31,21 @@ struct ai_command {
 extern const struct ai_command ai_commands[];
 extern const int ai_n_commands;
 
-/* Works out the command for a "do" request, once the prompt has been fed
-   in and `logits` are the scores for the answer's first token. step(t)
-   adds token t to the conversation and returns the next scores (NULL if
-   the user cancelled). Writes the command line to `line` (at most max-1
-   characters) and returns which command it is, or NULL if cancelled. */
+/* step(t) adds token t to the conversation and returns the scores for the
+   next one (NULL if the user cancelled). */
 typedef const float *(*ai_step_fn)(int token, void *ctx);
-const struct ai_command *ai_do_decode(const struct llm *m, const float *logits,
-                                      ai_step_fn step, void *ctx, char *line, int max);
 
 /* ---------- ai.kv: the pre-computed prompt starts ---------- */
+/* Tells the two models apart (their files have the same size). */
+uint32_t ai_model_mark(const struct llm *m);
+
 #define AI_KV_MAGIC   0x564B594Du      /* "MYKV" */
-#define AI_KV_VERSION 1
+#define AI_KV_VERSION 2
 struct ai_kv_header {
     uint32_t magic, version;
-    uint32_t model_size;               /* the model file it was made with */
     uint32_t layers, kv_dim, count;
-    struct { uint32_t n_tokens, off_tokens, off_kv; } prompt[AI_PROMPTS];
+    struct { uint32_t model, n_tokens, off_tokens, off_kv; } prompt[AI_PROMPTS];
+    /* model: ai_model_mark() of the model it was made with. */
     /* off_tokens: n_tokens uint32. off_kv: keys then values, each
        [layers][n_tokens][kv_dim] floats. Offsets from the file's start. */
 };

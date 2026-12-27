@@ -11,6 +11,9 @@ void shell_run(void);
 /* Runs one command line, as if typed at the prompt (for the AI's "do"). */
 void shell_execute(const char *line);
 
+/* Is this thread running a 'bg' command (or something that one runs)? */
+bool shell_in_background(void);
+
 /* Save everything, then restart / switch off (for the desktop's menu). */
 void shell_reboot(void);
 void shell_reboot_safe(void);     /* (Ed7 V10) restart into safe mode */

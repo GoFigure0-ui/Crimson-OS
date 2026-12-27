@@ -1322,7 +1322,36 @@ V9 is about pages that opened but looked wrong or stood still. CNN's front page 
 - BBC News, DuckDuckGo and GitHub.
 
 **Not done:**
-- Pages inside pages (iframes): V10. Until then, the dark sheet behind a pop-up whose box is an iframe is left out.
+- Pages inside pages (iframes): a later version. Until then, the dark sheet behind a pop-up whose box is an iframe is left out.
 - Rows of cards that scroll sideways are wrapped into several rows; videos show their poster only.
 - While a script runs, only the wheel, Esc and a new window size are heard; clicks, keys and the scroll bar wait. And what comes after a waiting click or key waits with it, the wheel and a new size too: in the last test on CNN, one turn of the wheel waited 48 s and a new window size 32 s.
 - In Large text, scripts are told sizes twice as big as the window's units.
+
+## The built-in AI uses tools (Edition 10 V10)
+
+`do <request>` turns plain English into one action. It now has a model of its own, trained on Crimson OS's tools, instead of guessing shell commands. The plan and the measurements are in `plans/ai-plan.md`; how the models are made is in `tools/README-ai.md`.
+
+**16 tools** (`aitools.c`, `aifind.c`, `aitoolrun.c`): finding, reading, writing, copying, renaming and deleting files, making folders and scripts, running a script, facts about the computer, opening programs, switching off, answering in words, and saying that something can't be done. `tool` lists them; `tool <name> ...` uses one by hand.
+
+**You decide** (`aicheck.c`):
+- What only looks runs straight away. Anything that changes something shows the real place and the whole text first, then asks "Do it? (y/n)". Only `y` means yes. The question waits until you've stopped typing, and after your `y` it's checked once more.
+- `/system` and `/private` are closed to the AI, and it can't change `/scripts` or `/presets` (except to make a new script, which you see first).
+- What it did is in the security log, without the texts.
+- `do` and `tool` don't run in the background, where the question would share your keyboard.
+
+**How good it is** (300 requests kept out of the training; before, and now):
+- The right tool or command: 105, now 282. Everything right: 82, now 278.
+- Offered a wrong change: 99 times, now 4. So do read the question before you press `y`.
+- Another 150 requests: 143 with the right tool, 139 all right.
+- All of these requests were written by an AI. Known mistake: "cancel the shutdown" offers to switch off.
+
+**`ai <question>` is as it was:** the same general model, which often gets things wrong.
+
+**Two models on the CD:** it's 296 MB (it was 175). Both need about 1 GB of memory; with 512 MB only `do` has its model, and `ai` says why it can't answer. With four heavy Browser tabs open on 1 GB, 304 MB were still free. The first `do` takes 7 to 9 seconds in QEMU.
+
+**Security: paths with `..`** (`security.c`, `myfs.c`). `security_absolute` works out where a path leads, and every check on files rests on it. With two `..` in a row it took one folder away, not two, so `docs/old/../old/../../private/x` counted as a place inside `/docs`. The AI's tools could read or change closed places that way; programs' limits use the same check. It's older than this edition, so **use V10 rather than an older version**. Tabs in the Browser have no access to files, so web pages couldn't use it. Also, a folder whose path is too long to show is now refused; it was cut short, and a question could name another file than the one it deleted.
+
+**Checked:**
+- Two million random paths against a plain list of names: 0 wrong (263,981 before, 1,306 of them into closed places). The break-ins tried in Crimson OS are refused.
+- `tests/ai/run.sh check`: 247 checks. The Browser's 31 sets of test pages are as in V9, and `tabtest` passes all 18.
+- In QEMU with 512 MB, 1 GB and 4 GB, also from the GRUB CD, and by the user in UTM. Not on a real PC.

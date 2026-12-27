@@ -224,11 +224,20 @@ serve: packages
 	python3 -I tools/serve.py dist/programs $(SERVE_ADDR)
 .PHONY: packages serve signing-key
 
-# The built-in AI's model, made by tools/export.py and tools/mkmodel.c (see
-# tools/README-ai.md). If it's missing, the ISO is built without it and
-# the 'ai' and 'do' commands say so.
+# The built-in AI's two models (`ai`'s and `do`'s), made by tools/export.py and tools/mkmodel.c (see
+# tools/README-ai.md). If one is missing, the ISO is built without it and
+# that command says so.
 AI_MODEL = model-src/smollm2-135m.myai
+AI_DO    = model-src/crimson-do.myai
 AI_KV    = model-src/ai.kv
+
+# Which of them there are, with sizes and dates, written down only when that
+# changes: a model put in with an older date, or taken away, makes a new CD.
+AI_LIST  = apps/build/ai_files.list
+$(AI_LIST): FORCE
+	@mkdir -p apps/build
+	@for f in $(AI_MODEL) $(AI_DO) $(AI_KV); do if [ -f $$f ]; then ls -lLT $$f 2>/dev/null || ls -lL --full-time $$f; else echo "no $$f"; fi; done > $@.new
+	@if cmp -s $@.new $@; then rm $@.new; else mv $@.new $@; fi
 
 # ---------- The bootloader (boot/, see boot/README.md) ----------
 # MyOS's own BIOS bootloader for CDs: stage 1 (the 2 KB the BIOS loads)
@@ -263,13 +272,14 @@ boot/loader.bin: $(LOADER_OBJS) boot/loader.ld
 # -b: the boot file; -no-emul-boot: start it as a program, not a floppy
 # image; -boot-load-size 4: the BIOS loads 4 x 512 bytes (stage 1);
 # -boot-info-table: write where loader.bin is into its bytes 8-63.
-myos.iso: boot/loader.bin myos.bin apps.bin $(wildcard $(AI_MODEL) $(AI_KV))
+myos.iso: boot/loader.bin myos.bin apps.bin $(AI_LIST)
 	rm -rf isodir
 	mkdir -p isodir/boot
 	cp boot/loader.bin isodir/boot/loader.bin
 	cp myos.bin isodir/boot/myos.bin
 	cp apps.bin isodir/boot/apps.bin
 	if [ -f "$(AI_MODEL)" ]; then cp "$(AI_MODEL)" isodir/boot/ai.myai; fi
+	if [ -f "$(AI_DO)" ]; then cp "$(AI_DO)" isodir/boot/ai-do.myai; fi
 	if [ -f "$(AI_KV)" ]; then cp "$(AI_KV)" isodir/boot/ai.kv; fi
 	xorriso -as mkisofs -quiet -l -R -J -o $@ \
 		-b boot/loader.bin -c boot/boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -277,29 +287,30 @@ myos.iso: boot/loader.bin myos.bin apps.bin $(wildcard $(AI_MODEL) $(AI_KV))
 
 # The same CD booted by GRUB instead (as up to Edition 7): `make iso-grub`.
 # MyOS works with either; grub.cfg loads the same files by the same names.
-myos-grub.iso: myos.bin grub.cfg apps.bin $(wildcard $(AI_MODEL) $(AI_KV))
+myos-grub.iso: myos.bin grub.cfg apps.bin $(AI_LIST)
 	rm -rf isodir-grub
 	mkdir -p isodir-grub/boot/grub
 	cp myos.bin isodir-grub/boot/myos.bin
 	cp apps.bin isodir-grub/boot/apps.bin
 	cp grub.cfg isodir-grub/boot/grub/grub.cfg
 	if [ -f "$(AI_MODEL)" ]; then cp "$(AI_MODEL)" isodir-grub/boot/ai.myai; fi
+	if [ -f "$(AI_DO)" ]; then cp "$(AI_DO)" isodir-grub/boot/ai-do.myai; fi
 	if [ -f "$(AI_KV)" ]; then cp "$(AI_KV)" isodir-grub/boot/ai.kv; fi
 	$(GRUB_MKRESCUE) -o $@ isodir-grub
 
 iso-grub: myos-grub.iso
 
 # Optional: needs "brew install qemu". Serial output appears in Terminal.
-# 512 MB, so the AI's files (about 170 MB) fit; QEMU's default is 128 MB.
+# 1 GB, so the AI's files (about 290 MB) and its memory fit; QEMU's default is 128 MB.
 run: myos.iso
-	qemu-system-x86_64 -m 512 -cdrom myos.iso -serial stdio
+	qemu-system-x86_64 -m 1G -cdrom myos.iso -serial stdio
 
 run-grub: myos-grub.iso
-	qemu-system-x86_64 -m 512 -cdrom myos-grub.iso -serial stdio
+	qemu-system-x86_64 -m 1G -cdrom myos-grub.iso -serial stdio
 
 # Like run, but stops instead of rebooting on a crash and logs interrupts to qemu.log.
 debug: myos.iso
-	qemu-system-x86_64 -m 512 -cdrom myos.iso -serial stdio -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
+	qemu-system-x86_64 -m 1G -cdrom myos.iso -serial stdio -no-reboot -no-shutdown -d int,cpu_reset -D qemu.log
 
 clean:
 	rm -rf *.o myos.bin myos.iso isodir qemu.log apps.bin apps/build

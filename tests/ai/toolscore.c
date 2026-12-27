@@ -80,7 +80,7 @@ int main(int argc, char **argv) {
     res = mmap(NULL, sizeof *res * MAX, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (res == MAP_FAILED) { perror("mmap"); return 1; }
     time_t t0 = time(NULL);
-    int first[SEQ], prefix = ai_turn(&m, first, 0, SEQ, "system", TOOL_SYSTEM);       /* the same for all: read once */
+    int first[SEQ], prefix = ai_prompt_prefix(&m, AI_PROMPT_TOOL, first, SEQ);       /* the same for all: read once */
     for (int i = 0; i < prefix; i++) llm_forward(&m, first[i], i);
     for (int j = 0; j < JOBS; j++) {
         pid_t pid = fork(); if (pid < 0) { perror("fork"); return 1; }
@@ -89,7 +89,9 @@ int main(int argc, char **argv) {
             int tok[SEQ], len = tool_prompt(&m, tok, SEQ, tests[i].ask), pos = len;
             const float *lg = NULL;
             for (int p = prefix; p < len; p++) lg = llm_forward(&m, tok[p], p);
-            if (tool_decode(&m, lg, step, &pos, res[i].line, sizeof res[i].line)) res[i].done = 1;
+            enum ai_decoded d = ai_tool_decode(&m, lg, step, &pos, res[i].line, sizeof res[i].line);
+            if (d == AI_TOO_LONG) strcpy(res[i].line, "(too long)");
+            res[i].done = d != AI_STOPPED;
         }
         _exit(0);
     }

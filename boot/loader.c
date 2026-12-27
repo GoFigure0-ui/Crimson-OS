@@ -478,7 +478,7 @@ static uint32_t load_kernel(const struct iso_file *f, const struct mb_mmap_entry
 }
 
 /* ---------- 5. Modules ----------
-   The files Crimson OS finds by name (memmap_module_find): the same three that
+   The files Crimson OS finds by name (memmap_module_find): the same ones that
    grub.cfg loads. Each goes on the next 4 KB boundary after the kernel (or
    the module before), in usable RAM below 4 GiB. Where a file doesn't fit,
    a required one stops the boot; an optional one is left out with a note,
@@ -493,8 +493,9 @@ struct module_file {
 
 static const struct module_file module_files[] = {
     { "/boot/apps.bin", "apps",     true,  NULL },        /* the programs */
-    { "/boot/ai.myai",  "ai-model", false, NULL },        /* the AI's model */
-    { "/boot/ai.kv",    "ai-kv",    false, "ai-model" },  /* its pre-read instructions */
+    { "/boot/ai-do.myai", "ai-do",  false, NULL },        /* the AI's model for `do`: first, in case only one fits */
+    { "/boot/ai.myai",  "ai-model", false, NULL },        /* ...and for `ai` */
+    { "/boot/ai.kv",    "ai-kv",    false, NULL },        /* their pre-read instructions (2 MB) */
 };
 #define MODULE_FILES (sizeof module_files / sizeof module_files[0])
 
@@ -520,6 +521,24 @@ static uint32_t find_room(const struct mb_mmap_entry *map, uint32_t n, uint32_t 
         if (a + size <= e && (best == 0 || a < best)) best = a;
     }
     return (uint32_t)best;
+}
+
+/* An optional file has to leave this much memory for Crimson OS and its
+   programs, or it's left out: a PC that starts without the AI is better
+   than one that's full once it has started. */
+#define KEEP_FREE (256u << 20)
+
+/* How much usable RAM below 4 GiB there is from `from` on. */
+static uint32_t room_after(const struct mb_mmap_entry *map, uint32_t n, uint32_t from) {
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (map[i].type != 1) continue;
+        uint64_t s = map[i].addr, e = map[i].addr + map[i].len;
+        if (e > 0x100000000ull) e = 0x100000000ull;
+        if (s < from) s = from;
+        if (e > s) sum += e - s;
+    }
+    return sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)sum;
 }
 
 /* Copies a file from the CD to `dest`, showing how far it's got. Updates
@@ -570,6 +589,7 @@ static uint32_t load_modules(const struct mb_mmap_entry *map, uint32_t map_n, ui
             continue;                                   /* e.g. a CD without the AI */
         }
         uint32_t at = find_room(map, map_n, cursor, f.size);
+        if (at && !m->required && room_after(map, map_n, at + f.size) < KEEP_FREE) at = 0;
         if (at == 0) {
             if (m->required) { print(m->path); fail(" doesn't fit in memory"); }
             print("  ");

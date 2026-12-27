@@ -1,7 +1,7 @@
-/* score.c — how well does the AI understand "do" requests? Runs the 300
+/* score.c — how well did "do" understand requests before the trained model? Runs the 300
    in requests.txt through the same code as Crimson OS (ai_do_decode) and
    compares each answer with the right one ("right today").
-   Usage: score <model> <ai.kv> <requests> [-v]     (tests/ai/run.sh score)
+   Usage: score <model> <requests> [-v]     (tests/ai/run.sh score)
 
    It scores the model alone. What aicheck.c then stops (a file that isn't
    there, a closed place) isn't counted, since there's no disk here.
@@ -17,7 +17,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "../../aiprompt.h"
+#include "olddo.h"
 
 #define SEQ 1024
 #define JOBS 4
@@ -76,9 +76,9 @@ static int judge(const struct test *t, const char *got, int *may) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: score model ai.kv requests [-v]\n"); return 1; }
-    int verbose = argc > 4 && !strcmp(argv[4], "-v");
-    size_t size, kvsize;
+    if (argc < 3) { fprintf(stderr, "usage: score model requests [-v]\n"); return 1; }
+    int verbose = argc > 3 && !strcmp(argv[3], "-v");
+    size_t size;
     void *file = load(argv[1], &size);
     size_t need = llm_mem_needed(file, size, SEQ);
     void *mem = need ? aligned_alloc(64, (need + 63) & ~63UL) : NULL;
@@ -88,8 +88,8 @@ int main(int argc, char **argv) {
 
     int n = 0, number = 0;
     char l[600];
-    FILE *f = fopen(argv[3], "r");
-    if (!f) { perror(argv[3]); return 1; }
+    FILE *f = fopen(argv[2], "r");
+    if (!f) { perror(argv[2]); return 1; }
     while (fgets(l, sizeof l, f)) {
         number++;
         l[strcspn(l, "\n")] = 0;
@@ -114,23 +114,8 @@ int main(int argc, char **argv) {
     }
     fclose(f);
 
-    /* The instructions: from ai.kv if it fits them (as in Crimson OS), else read now. */
-    int prefix = ai_prompt_prefix(&m, AI_PROMPT_DO, tok, SEQ), same = 0;
-    const char *kv = load(argv[2], &kvsize);
-    const struct ai_kv_header *h = (const void *)kv;
-    if (kvsize > sizeof *h && h->magic == AI_KV_MAGIC && h->version == AI_KV_VERSION && h->model_size == size &&
-        (int)h->prompt[AI_PROMPT_DO].n_tokens == prefix) {
-        size_t row = (size_t)prefix * m.kv_dim * 4;
-        if (h->prompt[AI_PROMPT_DO].off_kv + 2 * row * m.layers <= kvsize &&
-            !memcmp(kv + h->prompt[AI_PROMPT_DO].off_tokens, tok, (size_t)prefix * 4)) {
-            const char *p = kv + h->prompt[AI_PROMPT_DO].off_kv;
-            for (int i = 0; i < m.layers; i++) memcpy(m.key_cache + (size_t)i * SEQ * m.kv_dim, p + i * row, row);
-            p += m.layers * row;
-            for (int i = 0; i < m.layers; i++) memcpy(m.value_cache + (size_t)i * SEQ * m.kv_dim, p + i * row, row);
-            same = 1;
-        }
-    }
-    if (!same) { fprintf(stderr, "(ai.kv is out of date: reading the instructions)\n"); for (int i = 0; i < prefix; i++) llm_forward(&m, tok[i], i); }
+    int prefix = old_do_prefix(&m, tok, SEQ);
+    for (int i = 0; i < prefix; i++) llm_forward(&m, tok[i], i);
 
     time_t t0 = time(NULL);
     res = mmap(NULL, sizeof *res * MAX, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
@@ -140,7 +125,7 @@ int main(int argc, char **argv) {
         if (pid < 0) { perror("fork"); return 1; }
         if (pid) continue;
         for (int i = j; i < n; i += JOBS) {
-            int len = ai_prompt_prefix(&m, AI_PROMPT_DO, tok, SEQ);
+            int len = old_do_prefix(&m, tok, SEQ);
             len = ai_turn(&m, tok, len, SEQ, "user", tests[i].ask);
             len = ai_turn(&m, tok, len, SEQ, "assistant", NULL);
             const float *lg = NULL;

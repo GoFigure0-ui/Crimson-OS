@@ -252,7 +252,7 @@ Each is useful alone, and ends with something to try in the VM.
 2. **The tool list** (done 2026-12-24, see below) in the kernel, with checks, questions and log.
    `find_file` learns to search contents.
    *Done when:* every tool works when called by hand, with no model.
-3. **Train the model** on the tools (trained, not in Crimson OS yet; see "Step 3, so far").
+3. **Train the model** on the tools (done 2026-12-25, see "Step 3, as done").
    *Done when:* it meets the targets below. If it can't, stop and rethink
    before building further.
 4. **The Assistant**: the system call, the window, short documents and
@@ -276,7 +276,7 @@ Proposed, on the 300 requests it has never seen:
 
 Test inside Crimson too, not only on the Mac.
 
-## Step 1, as done (2026-12-24, not released)
+## Step 1, as done (2026-12-24, released in Ed10 V10)
 
 - `aicheck.c` looks over every command before you're asked: the file has to
   be there (similar names are offered), the question shows the real path and
@@ -310,7 +310,7 @@ Test inside Crimson too, not only on the Mac.
 - The 300 requests were written by Claude, so they may not sound like you.
   Adding some of your own would make the score more honest.
 
-## Step 2, as done (2026-12-24, not released)
+## Step 2, as done (2026-12-24, released in Ed10 V10)
 
 - `aitools.c` has the list and the checks, `aifind.c` the search, and
   `aitoolrun.c` the questions, the doing and the log. A call is one line:
@@ -318,8 +318,7 @@ Test inside Crimson too, not only on the Mac.
 - **By hand:** `tool` lists them, `tool <name> ...` uses one, with the AI's
   limits. 16 work. `web_answer`, `point_at`, `click` and `type_text` are on
   the list and say they aren't built yet (steps 5 to 7).
-- `do` still uses its old commands, because the model only knows those.
-  It shares the question and the log. Step 3 moves it to the tools.
+- `do` moved to the tools in step 3.
 - After your `y`, the call is checked once more: if the disk changed since
   the question, nothing is done.
 - Every tool use is logged, looking included, with the place but never the
@@ -348,7 +347,7 @@ isn't there, so everything is read; a real PC hasn't been measured):
 
 It says how far it is every second, and Ctrl+C or Esc stops it.
 
-## Step 3, so far (2026-12-25)
+## Step 3, as done (2026-12-25, released in Ed10 V10)
 
 Two models trained on the Mac from examples made by patterns
 (`tools/ai-train/`, about 13 minutes each). **Model 1 is the one to keep.**
@@ -378,9 +377,30 @@ Scored with `llm.c` and the 8-bit file, as Crimson OS would run it:
 - `examples.py` now makes model 2's examples. Model 1's patterns were the same
   without the ones added for `mv`, "call x y from now on" and the like.
 
-Still to do: put it in Crimson OS (its instructions in `aiprompt.c`, a new
-`ai.kv`, `do` calling `ai_tool_run`) and test it there. `ai <question>` needs
-a decision: training on tools changed how the model answers questions.
+In Crimson OS (tried in QEMU, not on a real PC):
+
+- **Two models.** `do` has the trained one and goes through the tools. `ai`
+  keeps the general one, because training on tools made the model poor at
+  answering questions. The CD grows to 296 MB.
+- **Memory:** 1 GB for both; 682 MB was then free with both in use. With 512 MB
+  only `do` gets its model: the loader leaves out a file that would leave
+  less than 256 MB.
+- **Speed in QEMU:** the first `do` takes about 7 s to read a short request.
+  Its instructions are 19 tokens instead of 512, so `ai.kv` is 2 MB, not 25.
+- The old `do` lives on in `tests/ai/olddo.h`, to measure against.
+
+After a review by the Browser's session (2026-12-26):
+
+- The question waits until the keyboard has been quiet for half a second, and
+  any letter but y means no. Before, the y of "history" could say yes.
+- `do` and `tool` don't run in the background, not even inside a script;
+  `bg ai` leaves the keys to the prompt (so only `kill` can stop it).
+- An answer that comes out too long is dropped, never used in part.
+- The log has a script's full path, and marks a path it had to cut.
+- The tests' pretend disk works out `..` by itself. It had agreed with a
+  mistake in `security_absolute` that let `docs/old/../old/../../private/...`
+  through (mended in `security.c`).
+- `tests/ai/run.sh check` is now 80, 155 and 12 checks.
 
 ## What it won't be good at
 

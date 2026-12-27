@@ -63,5 +63,19 @@ Each piece here keeps its own licence, listed below.
 - Used by the Browser for pages' JavaScript (`apps/web/js.c`). The maths
   it needs is Crimson OS's own (`apps/libc/libm.c`).
 
+## The AI models: SmolLM2-135M-Instruct
+
+- From: https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct
+  (`model.safetensors`, downloaded 8 December 2026), by Hugging Face.
+- SHA-256 of that file, as downloaded:
+  `5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c`
+- Licence: **Apache-2.0**, as the model's page states (see `smollm2/LICENSE`).
+- Not in git (145 MB each), but on the CD, both **changed by Crimson OS**:
+  - `/boot/ai.myai`, for `ai`: converted to 8-bit numbers in Crimson OS's own
+    format (`tools/export.py`, `tools/mkmodel.c`).
+  - `/boot/ai-do.myai`, for `do`: first trained further on Crimson OS's own
+    examples (`tools/ai-train/`), then converted the same way.
+- `/boot/ai.kv` is worked out from both models (`tools/mkprompts.c`).
+
 To update any of them: download the new version, check its published
 checksum, replace the files here, and update this page.

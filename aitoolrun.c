@@ -27,6 +27,7 @@ void ai_log(enum ai_origin origin, const char *what, const char *tail, bool allo
     char l[88];
     size_t n = 0, tl = strlen(tail);
     while (what[n] && n < sizeof l - 1 - tl) { l[n] = what[n]; n++; }
+    if (what[n]) for (int i = 1; i <= 3; i++) l[n - i] = '.';      /* cut short */
     memcpy(l + n, tail, tl + 1);
     security_log(who[origin], l, allowed);
 }
@@ -44,13 +45,20 @@ static bool stop_keys(void) {
     return stop;
 }
 
+/* The question may come up while you're still typing something else, and a
+   word like "history" ends in a y. So the keyboard has to be quiet for half a
+   second before the question is asked, and any other letter means no. */
 bool ai_confirm(void) {
+    uint32_t quiet = timer_ticks() + TIMER_HZ / 2;
+    while ((int32_t)(timer_ticks() - quiet) < 0) {
+        if (!kbd_key_waiting()) { thread_sleep_ticks(2); continue; }
+        if (stop_keys()) { kprint("\n(stopped)\n"); return false; }
+        quiet = timer_ticks() + TIMER_HZ / 2;
+    }
     kprint("\nDo it? (y/n) ");
-    /* Keys pressed before the question don't answer it. */
-    if (stop_keys()) { kprint("stopped.\n"); return false; }
     char k;
-    do k = kbd_getchar(); while (k != 'y' && k != 'Y' && k != 'n' && k != 'N' &&
-                                 k != KEY_CTRL('c') && k != '\n' && k != KEY_ESC && k != KEY_CLOSE);
+    do k = kbd_getchar(); while (k != KEY_CTRL('c') && k != '\n' && k != KEY_ESC && k != KEY_CLOSE &&
+                                 !(k >= ' ' && k <= '~'));        /* (arrows, a resized window) */
     bool yes = k == 'y' || k == 'Y';
     kprint(yes ? "yes\n" : "no\n");
     if (k == KEY_CLOSE) console_push_key(console_current(), KEY_CLOSE);
@@ -217,7 +225,11 @@ out:
 
 /* ---------- tool ---------- */
 void cmd_tool(const char *args) {
-    if (*args) { ai_tool_run(args, AI_BY_HAND); return; }
+    if (*args) {
+        if (shell_in_background()) { kprint("tool can't run in the background: it may have to ask you something.\n"); return; }
+        ai_tool_run(args, AI_BY_HAND);
+        return;
+    }
     kprint("The tools an AI may use. Try one by hand: tool <name> ...\n"
            "(* asks you first; in a text, \\n starts a new line)\n");
     for (int i = 0; i < ai_n_tools; i++) {
