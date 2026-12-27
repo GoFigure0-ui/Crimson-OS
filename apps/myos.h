@@ -26,6 +26,31 @@ int  sound_finish(int voice);                        /* waits until it has playe
 int  sound_close(int voice);                         /* stops it now */
 long sound_waiting(int voice);                       /* ms still to play */
 void beep(int hz, int ms);                           /* a tone; returns when it has played */
+int  sound_pause(int voice, int on);                 /* (Ed11 V1) 1: silent at once, and keeps its place; 0: goes on */
+int  sound_forget(int voice);                        /* what's waiting isn't played (to jump elsewhere in a song) */
+
+/* (Ed11 V1) A program that plays music says what it's playing, a few times
+   a second: the taskbar and the Sound app show it. The answer is what the
+   user asked for with their buttons since the last time, or 0. */
+enum { PLAYER_PLAYING = 1, PLAYER_PAUSED };          /* playing: one of these, or 0 = stopped */
+enum { PLAYER_TOGGLE = 1, PLAYER_NEXT, PLAYER_BACK, PLAYER_PAUSE };
+int  player_report(const char *title, int playing, long at_ms, long long_ms);
+
+/* (Ed11 V1) The sound settings, how loud each of the equalizer's bands is,
+   and what's playing. Any program that isn't sandboxed may look; only the
+   Sound app (mixer) may change them. */
+#define SOUND_BANDS 7                                /* 63, 160, 400 Hz, 1, 2.5, 6.3 and 16 kHz */
+struct sound_state {
+    int  card, volume, left, right, linked;          /* 0-100; linked: left and right move together */
+    int  band[SOUND_BANDS];                          /* dB, -12 to 12 */
+    int  level[SOUND_BANDS];                         /* 0 to 32767, or more */
+    int  playing;
+    long at_ms, long_ms;
+    char title[80];
+};
+enum { SOUND_VOLUME, SOUND_LEFT, SOUND_RIGHT, SOUND_LINKED, SOUND_BAND, SOUND_KEEP = 100, SOUND_ASK = 200 };   /* SOUND_BAND + 0..6; KEEP: also after a restart; ASK: PLAYER_TOGGLE... */
+int  sound_get(struct sound_state *s);
+int  sound_set(int what, int value);
 
 /* (Ed9 V7) Reserved memory, as Windows' VirtualAlloc has it: reserve a
    range of addresses (64 KiB-aligned), then commit pages in it, which only

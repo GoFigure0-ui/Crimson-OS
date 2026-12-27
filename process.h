@@ -30,6 +30,8 @@ const char *process_windows_check(const void *file, uint32_t size);
 
 /* Starts a program without a terminal waiting for it (the sidebar). */
 bool apps_spawn(const char *name, const char *args);
+#define SOUND_APP "mixer"                    /* (Ed11 V1) the one program that may change the sound settings */
+int  apps_window_of(const char *name);       /* the window of a running program from the CD, or -1 */
 /* The programs on the CD, for the sidebar: name, and whether it opens a
    window of its own (an "app") or works in a terminal. */
 int  apps_count(void);

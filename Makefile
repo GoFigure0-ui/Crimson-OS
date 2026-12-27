@@ -53,7 +53,7 @@ myos.bin: $(OBJS) linker.ld
 APP_CFLAGS  = -std=gnu99 -ffreestanding -O2 -Wall -Wextra -fpie -fstack-protector-strong
 APP_SOURCES = $(filter-out apps/libmyos.c apps/libui.c,$(wildcard apps/*.c))
 APP_BINS    = $(APP_SOURCES:apps/%.c=apps/build/%)
-WINDOW_APPS = browser,calendar,editor,files,paint                 # these open a window: "apps" in the sidebar (comma-separated)
+WINDOW_APPS = browser,calendar,editor,files,mixer,paint                 # these open a window: "apps" in the sidebar (comma-separated)
 
 apps/build/%: apps/%.c apps/libmyos.c apps/libui.c apps/myos.h apps/crt0.s apps/app.ld
 	mkdir -p $(dir $@)
@@ -180,6 +180,10 @@ apps.bin: $(CD_BINS) tools/mkapps.py apps/build/cd_bins.list
 apps/build/signed_apps.h: $(CD_BINS) tools/mksigned.py apps/build/cd_bins.list
 	python3 -I tools/mksigned.py $@ $(CD_BINS)
 signing.o: apps/build/signed_apps.h
+apps/build/eq_table.h: tools/mkeq.py
+	mkdir -p apps/build
+	python3 -I tools/mkeq.py $@
+sound.o: apps/build/eq_table.h
 
 # ---------- Downloadable programs (Edition 8 V7) ----------
 # The Crimson OS key: the public half (keys/, in git) is built into the

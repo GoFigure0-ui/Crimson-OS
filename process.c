@@ -834,6 +834,13 @@ static bool start_named(const char *name, const char *args, struct process **sta
     return true;
 }
 
+/* (Ed11 V1) The window of a running program from the CD, or -1. */
+int apps_window_of(const char *name) {
+    for (int i = 0; i < MAX_PROCS; i++)
+        if (procs[i].used && !procs[i].pe && !procs[i].sandboxed && procs[i].window >= 0 && proc_alive(&procs[i]) && !strcmp(procs[i].name, name)) return procs[i].window;
+    return -1;
+}
+
 /* From the sidebar: starts it without a terminal to wait in. */
 bool apps_spawn(const char *name, const char *args) {
     struct process *p;
@@ -1012,6 +1019,7 @@ enum {
     SYS_WIN_NEW, SYS_WIN_SIZE, SYS_WIN_PUT, SYS_WIN_RETITLE, SYS_WIN_CLOSE, SYS_KEY_MODS,   /* Ed9 V10 */
     SYS_CRASH_NOTE,                                  /* Ed10 V1 */
     SYS_TAB_START, SYS_CHAN_SEND, SYS_CHAN_RECV, SYS_TAB_STOP, SYS_TAB_LEND, SYS_TAB_SHOW,   /* Ed10 V8: tabs */
+    SYS_SOUND_GET, SYS_SOUND_SET, SYS_PLAYER,        /* Ed11 V1: the Sound app, and what's playing */
 };
 
 /* (Ed8 V7) What a program can learn about an installed one (myos.h). */
@@ -1067,6 +1075,17 @@ static bool get_path(const struct process *p, uint64_t va, char *out) {
         if (!out[i]) return true;
     }
     return false;                                  /* too long */
+}
+
+/* (Ed11 V1) A program's text, cut to what fits. */
+static bool get_text(const struct process *p, uint64_t va, char *out, size_t max) {
+    for (size_t i = 0; i < max - 1; i++) {
+        if (!user_range(p, va + i, 1)) return false;
+        out[i] = *(const char *)(uintptr_t)(va + i);
+        if (!out[i]) return true;
+    }
+    out[max - 1] = '\0';
+    return true;
 }
 
 /* What a program's folder listing gets (apps/myos.h has the same). */
@@ -2683,7 +2702,34 @@ void syscall_handler(struct registers *r) {
             if (r->rdx > (1u << 20) || !user_range(p, r->rsi, r->rdx)) { r->rax = BAD; return; }
             r->rax = (uint64_t)sound_write((int)r->rdi, (const void *)(uintptr_t)r->rsi, r->rdx, p->thread, 100);
             return;
-        case SYS_SOUND_CTL:                            /* (voice, 0 close / 1 finish / 2 ms waiting) */
+        case SYS_SOUND_GET: {                          /* (Ed11 V1) (struct sound_state *): what you set, how loud each band is, what's playing */
+            struct sound_state s;
+            if (p->sandboxed) { r->rax = (uint64_t)refuse(p); return; }
+            if (!user_writable(p, r->rdi, sizeof s)) { r->rax = BAD; return; }
+            sound_get(&s);
+            memcpy((void *)(uintptr_t)r->rdi, &s, sizeof s);
+            r->rax = 0;
+            return;
+        }
+        case SYS_SOUND_SET:                            /* (what, value): only the Sound app; 100 = keep it, 200 = ask the player for something */
+            if (p->sandboxed || p->pe || strcmp(p->name, SOUND_APP) != 0) {
+                security_log(p->name, "change the sound settings (refused)", false);
+                r->rax = (uint64_t)refuse(p);
+                return;
+            }
+            if (r->rdi == 100) sound_save();
+            else if (r->rdi == 200) { r->rax = sound_player_ask((int)r->rsi) ? 0 : BAD; return; }
+            else if (r->rdi > 99 || !sound_set((int)r->rdi, (int)r->rsi)) { r->rax = BAD; return; }
+            r->rax = 0;
+            return;
+        case SYS_PLAYER: {                             /* (title, playing, at ms, how long in ms) -> what your buttons asked for */
+            char title[SOUND_TITLE];
+            if (p->sandboxed) { r->rax = 0; return; }   /* (nothing is shown; it's no attack, so the watchdog needn't count it) */
+            if (r->rsi > PLAYER_PAUSED || !get_text(p, r->rdi, title, sizeof title)) { r->rax = BAD; return; }
+            r->rax = (uint64_t)sound_player_report(p->thread, title, (int)r->rsi, (long)r->rdx, (long)r->r10);
+            return;
+        }
+        case SYS_SOUND_CTL:                            /* (voice, 0 close / 1 finish / 2 ms waiting / 3 pause / 4 go on / 5 forget) */
             r->rax = (uint64_t)sound_control((int)r->rdi, (int)r->rsi, p->thread);
             return;
         case SYS_BEEP:                                 /* (Hz, ms): returns when it has played */

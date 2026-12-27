@@ -22,6 +22,7 @@ enum {
     SYS_WIN_NEW, SYS_WIN_SIZE, SYS_WIN_PUT, SYS_WIN_RETITLE, SYS_WIN_CLOSE, SYS_KEY_MODS,   /* Ed9 V10 */
     SYS_CRASH_NOTE,                                /* Ed10 V1 */
     SYS_TAB_START, SYS_CHAN_SEND, SYS_CHAN_RECV, SYS_TAB_STOP, SYS_TAB_LEND, SYS_TAB_SHOW,   /* Ed10 V8 */
+    SYS_SOUND_GET, SYS_SOUND_SET, SYS_PLAYER,      /* Ed11 V1 */
 };
 
 static long syscall5(long n, long a, long b, long c, long d, long e) {
@@ -37,6 +38,11 @@ static long syscall3(long n, long a, long b, long c) { return syscall5(n, a, b, 
 /* ---------- (Ed9 V5) Sound ---------- */
 int  sound_open(int rate, int channels, int bits) { return (int)syscall3(SYS_SOUND_OPEN, rate, channels, bits); }
 long sound_write(int voice, const void *data, long len) { return syscall3(SYS_SOUND_WRITE, voice, (long)data, len); }
+int  sound_pause(int voice, int on) { return (int)syscall3(SYS_SOUND_CTL, voice, on ? 3 : 4, 0); }
+int  sound_forget(int voice)  { return (int)syscall3(SYS_SOUND_CTL, voice, 5, 0); }
+int  sound_get(struct sound_state *s) { return (int)syscall3(SYS_SOUND_GET, (long)s, 0, 0); }
+int  sound_set(int what, int value)   { return (int)syscall3(SYS_SOUND_SET, what, value, 0); }
+int  player_report(const char *title, int playing, long at_ms, long long_ms) { return (int)syscall4(SYS_PLAYER, (long)title, playing, at_ms, long_ms); }
 int  sound_finish(int voice)  { return (int)syscall3(SYS_SOUND_CTL, voice, 1, 0); }
 int  sound_close(int voice)   { return (int)syscall3(SYS_SOUND_CTL, voice, 0, 0); }
 long sound_waiting(int voice) { return syscall3(SYS_SOUND_CTL, voice, 2, 0); }

@@ -3,7 +3,7 @@
 #ifndef VERSION_H
 #define VERSION_H
 
-#define OS_EDITION "10"
-#define OS_VERSION "V10.1"
+#define OS_EDITION "11"
+#define OS_VERSION "V1"
 
 #endif

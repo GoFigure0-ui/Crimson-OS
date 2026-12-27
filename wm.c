@@ -38,6 +38,7 @@
 #include "process.h"
 #include "monitor.h"
 #include "security.h"
+#include "sound.h"
 
 #define C_BG    0x000000
 #define C_FG    0xC2C3C7
@@ -286,6 +287,57 @@ static void task_label(const struct window *w, char *out) {
     out[n] = '\0';
 }
 
+/* ---------- The player on the taskbar (Ed11 V1) ----------
+   Left of the clock: a record, which opens the Sound app, and three buttons for whatever is playing. */
+#define PB_W   28                /* a button */
+#define PB_H   20
+#define REC    27                /* the record */
+static int  pb_x(int k) { return sw - 16 - 5 * FONT_W - 20 - (3 - k) * (PB_W + 2); }    /* k: 0 back, 1 play or pause, 2 next */
+static int  rec_x(void) { return pb_x(0) - 6 - REC; }
+static bool pb_shown(void) { return sw >= 640; }
+static int  tray_x(void) { return (pb_shown() ? rec_x() : sw - 16 - 5 * FONT_W) - (security_safe_mode() ? 11 * FONT_W : 0); }   /* where the window buttons have to end */
+static volatile bool player_changed;
+void wm_player_changed(void) { player_changed = true; if (running) { pending = true; thread_wake(&wake_obj); } }
+
+/* A triangle pointing right (or left), h high and half as wide. */
+static void draw_arrow(int x, int y, int h, bool to_left, uint32_t c) {
+    for (int i = 0; i < h; i++) {
+        int w = (i < h / 2 ? i : h - 1 - i) + 1;
+        gfx_fill(to_left ? x + h / 2 - w : x, y + i, w, 1, c);
+    }
+}
+static void draw_player(void) {
+    if (!pb_shown()) return;
+    int state = sound_player_state(), y = tb_y + (TB_H - PB_H) / 2 + 1, ay = y + 4, h = PB_H - 8;
+    uint32_t c = state ? C_RED : C_DIM;
+    for (int k = 0; k < 3; k++) gfx_frame(pb_x(k), y, PB_W, PB_H, 1, c);
+    draw_arrow(pb_x(0) + 7, ay, h, true, c); draw_arrow(pb_x(0) + 14, ay, h, true, c);
+    if (state == PLAYER_PLAYING) { gfx_fill(pb_x(1) + 9, ay, 3, h, c); gfx_fill(pb_x(1) + 16, ay, 3, h, c); }
+    else draw_arrow(pb_x(1) + 11, ay, h, false, c);
+    draw_arrow(pb_x(2) + 8, ay, h, false, c); draw_arrow(pb_x(2) + 15, ay, h, false, c);
+    int rx = rec_x(), ry = tb_y + (TB_H - REC) / 2 + 1, m = REC / 2;
+    for (int j = 0; j < REC; j++) for (int i = 0; i < REC; i++) {
+        int d = 4 * ((i - m) * (i - m) + (j - m) * (j - m));             /* (4 x the distance squared, so half pixels count) */
+        bool rim = d >= 25 * 25 && d < 27 * 27, groove = d >= 17 * 17 && d < 19 * 19 && (i < m) == (j < m), label = d >= 9 * 9 && d < 11 * 11;
+        if (rim || groove || label || d <= 4) gfx_fill(rx + i, ry + j, 1, 1, C_RED);
+    }
+}
+/* A click on it; false if it was somewhere else. */
+static void focus_window(int i);
+static bool press_player(int x, int y) {
+    if (!pb_shown() || y < tb_y) return false;
+    if (x >= rec_x() - 2 && x < rec_x() + REC + 2) {
+        static uint32_t started;
+        int id = apps_window_of(SOUND_APP);
+        if (id >= 0 && id < MAX_WINDOWS && wins[id].used) focus_window(id);
+        else if (!started || timer_ticks() - started > 2 * TIMER_HZ) { started = timer_ticks(); apps_spawn(SOUND_APP, ""); }
+        return true;
+    }
+    for (int k = 0; k < 3; k++)
+        if (x >= pb_x(k) && x < pb_x(k) + PB_W) { sound_player_ask(k == 0 ? PLAYER_BACK : k == 1 ? PLAYER_TOGGLE : PLAYER_NEXT); return true; }
+    return false;
+}
+
 /* Taskbar buttons: x and width of window i's button; false if there's no room. */
 static bool task_button(int i, int *bx, int *bw) {
     int x = 12 + MENU_W + 16;
@@ -295,7 +347,7 @@ static bool task_button(int i, int *bx, int *bw) {
         task_label(&wins[k], label);
         int w = text_len(label) * FONT_W + 16;
         if (k == i) {
-            if (x + w > sw - 80) return false;
+            if (x + w > tray_x() - 8) return false;
             *bx = x; *bw = w;
             return true;
         }
@@ -320,8 +372,9 @@ static void draw_taskbar(void) {
         if (active) gfx_fill(bx + 8, ty + FONT_H + 1, text_len(label) * FONT_W, 2, C_RED);
     }
     draw_clock();
+    draw_player();
     if (security_safe_mode())                                 /* (Ed7 V10) so it's never forgotten */
-        gfx_text(sw - 16 - 5 * FONT_W - 13 * FONT_W, tb_y + (TB_H - FONT_H) / 2, "SAFE MODE", C_BG, C_RED, 0);
+        gfx_text(tray_x() + FONT_W, tb_y + (TB_H - FONT_H) / 2, "SAFE MODE", C_BG, C_RED, 0);
 }
 
 /* The outline shown while resizing, with the new size in characters. */
@@ -1068,6 +1121,7 @@ static void sb_build(void) {
         size_t n = strlen(name);
         sb_copy(label, sizeof label, name, n);
         if (label[0] >= 'a' && label[0] <= 'z') label[0] = (char)(label[0] - 32);
+        if (!strcmp(name, SOUND_APP)) { sb_copy(label, sizeof label, "Sound", 5); n = 5; }   /* (Ed11 V1) its name is mixer: `sound` is a command */
         sb_add(R_ITEM, 0, A_SPAWN, label, n, "", name);
     }
     sb_add(R_HEAD, 1, A_NONE, "", 0, "", "");
@@ -1500,6 +1554,7 @@ static void press(int x, int y) {
             else focus_window(i);
             return;
         }
+        press_player(x, y);
         return;
     }
     for (int k = norder - 1; k >= 0; k--) {                  /* the top window under the pointer */
@@ -1654,16 +1709,16 @@ static void check_closing(void) {
             continue;
         }
         if (thread_count_on_console(w->con) == 0) {
-            bool program = w->canvas != NULL;
             remove_window(i);
-            if (program) process_reap();      /* its memory back now */
+            process_reap();                   /* its programs' memory back now, and they're not "playing" any more (Ed11 V1: a terminal's too) */
             continue;
         }
         if (!w->closing || (int32_t)(now - w->close_at) < 0) continue;
         /* Still there after 2 seconds: if it's waiting for a key (say, the
            editor asking whether to save), that's an answer pending; leave
-           it. Otherwise it's busy: stop it. */
-        if (w->canvas || (thread_alive(w->shell) && !thread_waiting_on(w->shell, console_key_queue(w->con)))) {
+           it. Otherwise it's busy: stop it. (Ed11 V1) If the shell has gone,
+           what it started in the background keeps the window: stop that. */
+        if (w->canvas || !thread_alive(w->shell) || !thread_waiting_on(w->shell, console_key_queue(w->con))) {
             thread_kill_console(w->con);
         } else {
             w->closing = false;           /* they chose to stay */
@@ -1754,6 +1809,7 @@ void wm_run(void) {
         for (int k = 0; k < norder; k++) update_window(order[k]);
         for (int i = 0; i < MAX_WINDOWS; i++)                /* titles changed by programs */
             if (wins[i].used && wins[i].retitle) { wins[i].retitle = false; compose_window(i); compose_taskbar(); }
+        if (player_changed) { player_changed = false; compose_taskbar(); }
         if (timer_ticks() - last_clock >= TIMER_HZ) {
             last_clock = timer_ticks();
             struct rtc_time t;

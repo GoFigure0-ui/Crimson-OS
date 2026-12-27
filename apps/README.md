@@ -1359,3 +1359,33 @@ V9 is about pages that opened but looked wrong or stood still. CNN's front page 
 ## The right name (Edition 10 V10.1)
 
 The boot screen and `about` said "Edition 9" all through Edition 10. Both now take it from one place, `version.h`, **to be changed for each release**. `about` also gives the version (V10.1), mentions the built-in AI, and no longer calls Windows programs "just begun". Nothing else changed since V10.
+
+## The Sound app (Edition 11 V1)
+
+Edition 11 is the Desktop edition. Its plan and the user's drawings are in `plans/desktop-plan.md` and `plans/desktop-ideas`. First comes the Sound app, for setting the sound precisely.
+
+**Opening it:** click the record beside the clock, or choose Sound in the sidebar (the program is called `mixer`, because `sound` is a command). Closing it changes nothing: the music plays on, as you set it.
+
+- **The dial** is a speaker. Take hold of the inside and move outwards for louder; at 100% the ring and the middle have changed places. Click the number to type one. The wheel and the up and down keys work too.
+- **Seven bands** (63, 160 and 400 Hz, 1, 2.5, 6.3 and 16 kHz): each slider goes from -12 to +12 dB, and a double click puts it back in the middle. The blocks beside it show how loud that band is right now.
+- **R and L** are set separately with the switch at "Absolute". A click on the switch changes it to "Together": both move by the same amount.
+- **The cassette** turns while something plays, with the song's name beside it. The buttons (also on the taskbar) go back, pause or play, and go to the next song.
+- Your settings are kept in `/system/sound`, also after a restart. `volume <0-100>` in a terminal sets the same volume.
+
+**`play`** can now play a whole folder (`play /songs`), pauses at once, and takes n and b for the next song and back. Back goes to the start of the song, or to the one before in its first three seconds. When a second song starts, the first one pauses. The songs still have to be `.wav`, and `play` still runs in a terminal: closing that stops the music, also when it was started with `bg` (such a terminal couldn't be closed before). File names can't have spaces in Crimson OS, so a `_` in one is shown as a space.
+
+**Getting songs in:** the Browser and `fetch` still keep only the first 4 MB of a file. That's about 20 seconds of a CD-quality `.wav`, or 3 minutes in mono at 22,050 Hz and 8 bits. Bigger downloads and MP3 come in the next version.
+
+**How it works** (`sound.c`): each band is a filter in whole numbers (`tools/mkeq.py` works them out while building). A new setting comes in gradually, so it doesn't click. When the bands together would be too loud, a limiter turns everything down instead of letting it crackle. The levels are only measured while a program looks at them.
+
+**Security:**
+- A program with two threads could close its sound while still writing to it; the kernel then wrote through an empty pointer. It's been there since Edition 9 V5. Now the kernel looks the sound up again after every wait. Eight can play at once (it was four).
+- Only the Sound app on the CD can change the settings. Other programs can look at them, and sandboxed ones, web pages' tabs included, can't do that either.
+
+**Checked** in QEMU, with its sound card recorded to a file and measured:
+- One band at +12 dB: 12.0 dB louder, on both sides. One side at 49%: 12.4 dB quieter, as intended. A pure tone stays pure (everything else at least 100 dB below it).
+- All seven bands at +12 dB at full volume: the limiter holds it at the limit.
+- Three threads writing while a fourth opens and closes 277 times; a damaged settings file; a restart; safe mode.
+- Two songs at once: the recording has only the second one, until the first is told to go on.
+- By ear, by the user in UTM: no crackling, also while moving the sliders fast during `tune`.
+- Not on a real PC.

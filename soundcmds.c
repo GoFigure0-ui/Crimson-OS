@@ -35,6 +35,7 @@ void cmd_volume(const char *args) {
     const char *s = args;
     if (number(&s, &v)) {
         sound_set_volume(v);
+        sound_save();                                /* (Ed11 V1) */
         kprint("Volume "); kprint_dec((uint32_t)sound_volume()); kprint("%.\n");
         if (sound_volume() > 0) sound_beep(660, 120);
         return;

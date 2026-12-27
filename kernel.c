@@ -79,6 +79,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     }
 
     fs_init();        /* the disk and its files */
+    sound_load();     /* (Ed11 V1) the volume and equalizer you left */
     {
         /* (Ed9 V3.1) Crimson OS's own folders exist from the start, so no
            program can be the one that makes them (and what's in them). */

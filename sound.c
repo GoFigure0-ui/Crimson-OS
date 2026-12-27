@@ -18,9 +18,9 @@
 
    Crimson plays everything as 48 kHz, 16-bit stereo. A kernel thread
    keeps ~100 ms of the ring filled ahead of where the card is reading,
-   mixing up to four voices (programs playing sound, each converted to
-   48 kHz when it hands its samples over) and the beep tone, at the
-   volume you set. No interrupts are needed: the thread looks at the
+   mixing up to eight voices (programs playing sound, each converted to
+   48 kHz when it hands its samples over) and the beep tone, through the
+   equalizer, at the volume you set (Ed11 V1). No interrupts are needed: the thread looks at the
    card's position (LPIB) every tick. */
 #include <stdint.h>
 #include <stddef.h>
@@ -34,6 +34,8 @@
 #include "thread.h"
 #include "console.h"
 #include "io.h"
+#include "fs.h"
+#include "wm.h"
 
 /* ---------- Controller registers ---------- */
 #define GCAP      0x00
@@ -336,10 +338,16 @@ static bool stream_start(void) {
 }
 
 /* ---------- Voices and the mixer ---------- */
-#define VOICES 4
+/* (Ed11 V1) Who may touch what: only the sound thread frees a voice. Whoever else uses one looks it up again
+   after every wait, with interrupts off (there's one processor), since its program may have closed it, or
+   ended, meanwhile. It used to be written to after it was freed. */
+#define VOICES 8
 #define VRING  RATE                       /* each voice holds up to a second, at 48 kHz */
 struct voice {
     volatile bool used, closing;
+    volatile bool drop;                   /* (Ed11 V1) forget what's waiting, up to drop_to (the sound thread does it) */
+    volatile uint32_t drop_to;
+    volatile bool paused;
     int owner;
     int rate, channels, bits;
     uint32_t step, phase;                 /* converting to 48 kHz: 16.16 */
@@ -349,9 +357,21 @@ struct voice {
     volatile uint32_t head, tail;         /* head: written up to; tail: played up to */
 };
 static struct voice voices[VOICES];
-static volatile int volume = 70;          /* 0-100 */
 static volatile uint32_t tone_freq, tone_left, tone_total, tone_phase;   /* the beep */
 static volatile uint64_t played_frames;
+
+/* (Ed11 V1) What you set: how loud, left and right, and the equalizer (dB, -12 to 12). */
+static volatile int volume = 70, left = 100, right = 100, linked = 0;    /* 0-100 */
+static volatile int band[SOUND_BANDS];
+/* What's playing, and what its buttons asked for (see sound_player_report). */
+static struct { int owner, playing, want; long at_ms, long_ms; char title[SOUND_TITLE]; } player;
+static int bumped[8];                     /* players that have to pause, because another one started */
+static void bump(int owner) { for (int i = 0; i < 8; i++) if (!bumped[i]) { bumped[i] = owner; return; } }
+static bool was_bumped(int owner) {       /* (only once) */
+    bool was = false;
+    for (int i = 0; i < 8; i++) if (bumped[i] == owner) { bumped[i] = 0; was = true; }
+    return was;
+}
 
 static const int16_t sine[64] = {
     0, 3212, 6393, 9512, 12539, 15446, 18204, 20787, 23170, 25329, 27245, 28898, 30273, 31356, 32137, 32609,
@@ -360,13 +380,58 @@ static const int16_t sine[64] = {
     -32767, -32609, -32137, -31356, -30273, -28898, -27245, -25329, -23170, -20787, -18204, -15446, -12539, -9512, -6393, -3212,
 };
 
+/* (Ed11 V1) The equalizer: a filter for each band and side, one after the other. Whole numbers with 8 bits
+   more than the samples; what's rounded off is carried on, so the deep bands stay clean. */
+#include "apps/build/eq_table.h"
+struct filter { int32_t x1, x2, y1, y2, rest; };
+static struct filter eq[SOUND_BANDS][2], meter[SOUND_BANDS];
+static int now_step[SOUND_BANDS];         /* where each band is now: it goes to what you set a dB at a time, so it doesn't click */
+static inline int32_t filter(const int32_t *c, struct filter *f, int32_t x) {
+    int64_t a = (int64_t)c[0] * x + (int64_t)c[1] * f->x1 + (int64_t)c[2] * f->x2 - (int64_t)c[3] * f->y1 - (int64_t)c[4] * f->y2 + f->rest;
+    int64_t y = a >> 28;
+    f->rest = (int32_t)(a & ((1 << 28) - 1));
+    if (y > (1 << 30)) y = 1 << 30;
+    if (y < -(1 << 30)) y = -(1 << 30);
+    f->x2 = f->x1; f->x1 = x;
+    f->y2 = f->y1; f->y1 = (int32_t)y;
+    return (int32_t)y;
+}
+
+/* How loud each band is, for the Sound app: measured before the volume, and only while someone looks. The
+   levels handed out are those of 100 ms ago, when what's mixed now is heard. */
+#define LATE 16
+static int32_t peak[SOUND_BANDS], late[LATE][SOUND_BANDS];
+static volatile unsigned late_at;
+static volatile uint32_t looked_at;
+static volatile bool looking;
+
+static int32_t gain_l, gain_r;            /* where the gains are now, 65536 = 1 */
+static int32_t limit = 65536;             /* the limiter: turned down at once when it would be too loud, back slowly */
+static int32_t gain_for(int side) { return (int32_t)((int64_t)volume * volume * side * side * 65536 / 100000000); }   /* (squared: it feels even this way) */
+
 static void mix(int16_t *out, uint32_t frames) {
-    int32_t gain = volume * volume * 65536 / 10000;          /* (volume feels even this way) */
+    if (!frames) return;
+    for (int v = 0; v < VOICES; v++) {
+        uint64_t f = irq_save();
+        if (voices[v].used && voices[v].drop) { voices[v].tail = voices[v].drop_to; voices[v].drop = false; }
+        irq_restore(f);
+    }
+    bool any = false;
+    for (int b = 0; b < SOUND_BANDS; b++) {
+        if (now_step[b] == band[b]) { any |= now_step[b] != 0; continue; }
+        if (!now_step[b]) memset(eq[b], 0, sizeof eq[b]);
+        now_step[b] += band[b] > now_step[b] ? 1 : -1;
+        any |= now_step[b] != 0;
+    }
+    if (looking && timer_ticks() - looked_at > TIMER_HZ) { looking = false; memset(meter, 0, sizeof meter); memset(peak, 0, sizeof peak); memset(late, 0, sizeof late); }
+    int32_t to_l = gain_for(left), to_r = gain_for(right), from_l = gain_l, from_r = gain_r;
+    bool glide = to_l != from_l || to_r != from_r;             /* (a new volume comes in over this piece, not at once: no click) */
+    int32_t high[SOUND_BANDS] = { 0 };
     for (uint32_t f = 0; f < frames; f++) {
         int32_t l = 0, r = 0;
         for (int v = 0; v < VOICES; v++) {
             struct voice *x = &voices[v];
-            if (!x->used || x->tail == x->head) continue;
+            if (!x->used || x->paused || x->tail == x->head) continue;
             uint32_t t = x->tail % VRING;
             l += x->frames[2 * t]; r += x->frames[2 * t + 1];
             x->tail = x->tail + 1;
@@ -381,18 +446,61 @@ static void mix(int16_t *out, uint32_t frames) {
             tone_left--;
             l += s; r += s;
         }
-        l = (int32_t)(((int64_t)l * gain) >> 16);
-        r = (int32_t)(((int64_t)r * gain) >> 16);
+        if (any) {
+            l *= 256; r *= 256;
+            for (int b = 0; b < SOUND_BANDS; b++) {
+                if (!now_step[b]) continue;
+                const int32_t *c = eq_peak[b][now_step[b] + 12];
+                l = filter(c, &eq[b][0], l);
+                r = filter(c, &eq[b][1], r);
+            }
+            l = (l + 128) >> 8; r = (r + 128) >> 8;
+        }
+        if (looking) {
+            int32_t m = (l + r) * 128;
+            for (int b = 0; b < SOUND_BANDS; b++) {
+                int32_t y = filter(eq_band[b], &meter[b], m);
+                if (y < 0) y = -y;
+                if (y > high[b]) high[b] = y;
+            }
+        }
+        if (glide) {
+            gain_l = from_l + (int32_t)((int64_t)(to_l - from_l) * (f + 1) / frames);
+            gain_r = from_r + (int32_t)((int64_t)(to_r - from_r) * (f + 1) / frames);
+        }
+        l = (int32_t)(((int64_t)l * gain_l) >> 16);
+        r = (int32_t)(((int64_t)r * gain_r) >> 16);
+        int32_t top = l < 0 ? -l : l, tr = r < 0 ? -r : r;
+        if (tr > top) top = tr;
+        if (((int64_t)top * limit) >> 16 > 32767) limit = (int32_t)((int64_t)32767 * 65536 / top);
+        if (limit < 65536) {
+            l = (int32_t)(((int64_t)l * limit) >> 16);
+            r = (int32_t)(((int64_t)r * limit) >> 16);
+            limit += (65536 - limit) / 8192 + 1;              /* (back to full in half a second or so) */
+        }
         out[2 * f] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
         out[2 * f + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
     }
+    if (looking) {
+        unsigned at = (late_at + 1) % LATE;
+        for (int b = 0; b < SOUND_BANDS; b++) {
+            peak[b] = high[b] >> 8 > peak[b] - peak[b] / 8 ? high[b] >> 8 : peak[b] - peak[b] / 8;
+            late[at][b] = peak[b];
+        }
+        late_at = at;
+    }
     played_frames += frames;
-    for (int v = 0; v < VOICES; v++)                         /* a closed voice that has finished: free */
-        if (voices[v].used && voices[v].closing && voices[v].tail == voices[v].head) {
-            kfree(voices[v].frames);
+    for (int v = 0; v < VOICES; v++) {                       /* a closed voice that has finished: free */
+        uint64_t f = irq_save();
+        int16_t *old = NULL;
+        if (voices[v].used && voices[v].closing && (voices[v].drop || voices[v].tail == voices[v].head)) {
+            old = voices[v].frames;
             voices[v].frames = NULL;
             voices[v].used = false;
         }
+        irq_restore(f);
+        if (old) kfree(old);
+    }
 }
 
 static void fill(void) {
@@ -470,29 +578,32 @@ bool sound_ready(void) { return ready; }
 const char *sound_card(void) { return ready ? card_name : "none"; }
 int  sound_outputs(void) { return outputs; }
 int  sound_volume(void) { return volume; }
-void sound_set_volume(int v) { volume = v < 0 ? 0 : v > 100 ? 100 : v; }
+static int within(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+void sound_set_volume(int v) { volume = within(v, 0, 100); }
 
 int sound_open(int rate, int channels, int bits, int owner) {
     if (!ready) return SOUND_ERR_NO_CARD;
     if (rate < 4000 || rate > 192000 || (channels != 1 && channels != 2) || (bits != 8 && bits != 16)) return SOUND_ERR_FORMAT;
-    int mine = 0;
+    int16_t *fr = kmalloc((size_t)VRING * FRAME);
+    if (!fr) return SOUND_ERR_BUSY;
+    int got = SOUND_ERR_BUSY, mine = 0;
+    uint64_t f = irq_save();
     for (int v = 0; v < VOICES; v++) if (voices[v].used && voices[v].owner == owner) mine++;
-    if (mine >= 2) return SOUND_ERR_BUSY;
-    for (int v = 0; v < VOICES; v++) {
+    for (int v = 0; v < VOICES && mine < 2 && got < 0; v++) {
         struct voice *x = &voices[v];
         if (x->used) continue;
-        int16_t *fr = kmalloc((size_t)VRING * FRAME);
-        if (!fr) return SOUND_ERR_BUSY;
         x->frames = fr;
         x->owner = owner; x->rate = rate; x->channels = channels; x->bits = bits;
         x->step = (uint32_t)((uint64_t)rate * 65536 / RATE);
         x->phase = 0; x->have_prev = false;
         x->head = x->tail = 0;
-        x->closing = false;
+        x->closing = x->drop = x->paused = false;
         x->used = true;
-        return v;
+        got = v;
     }
-    return SOUND_ERR_BUSY;
+    irq_restore(f);
+    if (got < 0) kfree(fr);
+    return got;
 }
 
 static struct voice *voice_of(int v, int owner) {
@@ -506,61 +617,208 @@ static struct voice *voice_of(int v, int owner) {
 long sound_write(int v, const void *data, size_t len, int owner, uint32_t wait_ms) {
     struct voice *x = voice_of(v, owner);
     if (!x) return SOUND_ERR_BAD;
-    size_t in_frame = (size_t)(x->channels * x->bits / 8);
     const uint8_t *s = data;
     size_t taken = 0;
     uint32_t until = timer_ticks() + (wait_ms * TIMER_HZ + 999) / 1000;
-    while (taken + in_frame <= len) {
-        /* Room for what one input frame can make (at most step/65536 + 1 frames). */
+    for (;;) {
+        uint8_t in[256];                                       /* (the program's memory is read before interrupts go off) */
+        size_t n = len - taken < sizeof in ? len - taken : sizeof in, used = 0;
+        memcpy(in, s + taken, n);
+        bool full = false;
+        uint64_t f = irq_save();
+        x = voice_of(v, owner);
+        if (!x) { irq_restore(f); return (long)taken; }         /* (closed meanwhile, by another of its threads) */
+        size_t in_frame = (size_t)(x->channels * x->bits / 8);
+        /* Room for what one input frame can make (at most 65536/step + 1 frames). */
         uint32_t need = (65536 / (x->step ? x->step : 1)) + 2;
-        if (VRING - (x->head - x->tail) < need) {
+        while (used + in_frame <= n) {
+            if (VRING - (x->head - x->tail) < need) { full = true; break; }
+            const uint8_t *c = in + used;
+            int16_t l, r;
+            if (x->bits == 16) {
+                l = (int16_t)(c[0] | c[1] << 8);
+                r = x->channels == 2 ? (int16_t)(c[2] | c[3] << 8) : l;
+            } else {
+                l = (int16_t)((c[0] - 128) << 8);
+                r = x->channels == 2 ? (int16_t)((c[1] - 128) << 8) : l;
+            }
+            used += in_frame;
+            if (!x->have_prev) { x->prev_l = l; x->prev_r = r; x->have_prev = true; continue; }
+            while (x->phase < 65536) {                         /* between the last frame and this one */
+                int32_t ol = x->prev_l + (int32_t)(((int64_t)(l - x->prev_l) * x->phase) >> 16);
+                int32_t orr = x->prev_r + (int32_t)(((int64_t)(r - x->prev_r) * x->phase) >> 16);
+                uint32_t h = x->head % VRING;
+                x->frames[2 * h] = (int16_t)ol; x->frames[2 * h + 1] = (int16_t)orr;
+                x->head = x->head + 1;
+                x->phase += x->step;
+            }
+            x->phase -= 65536;
+            x->prev_l = l; x->prev_r = r;
+        }
+        irq_restore(f);
+        taken += used;
+        if (full) {
             if ((int32_t)(timer_ticks() - until) >= 0) break;
             thread_sleep_ticks(1);
-            continue;
-        }
-        int16_t l, r;
-        if (x->bits == 16) {
-            l = (int16_t)(s[taken] | s[taken + 1] << 8);
-            r = x->channels == 2 ? (int16_t)(s[taken + 2] | s[taken + 3] << 8) : l;
-        } else {
-            l = (int16_t)((s[taken] - 128) << 8);
-            r = x->channels == 2 ? (int16_t)((s[taken + 1] - 128) << 8) : l;
-        }
-        taken += in_frame;
-        if (!x->have_prev) { x->prev_l = l; x->prev_r = r; x->have_prev = true; continue; }
-        while (x->phase < 65536) {                             /* between the last frame and this one */
-            int32_t ol = x->prev_l + (int32_t)(((int64_t)(l - x->prev_l) * x->phase) >> 16);
-            int32_t orr = x->prev_r + (int32_t)(((int64_t)(r - x->prev_r) * x->phase) >> 16);
-            uint32_t h = x->head % VRING;
-            x->frames[2 * h] = (int16_t)ol; x->frames[2 * h + 1] = (int16_t)orr;
-            x->head = x->head + 1;
-            x->phase += x->step;
-        }
-        x->phase -= 65536;
-        x->prev_l = l; x->prev_r = r;
+        } else if (!used) break;                               /* (all of it, but for a part of a frame) */
     }
     return (long)taken;
 }
 
 /* 0 = close now; 1 = wait until it has all played, then close; 2 = how
-   many ms are waiting to be played. */
+   many ms are waiting to be played; (Ed11 V1) 3 = pause, 4 = go on,
+   5 = forget what's waiting. */
 long sound_control(int v, int op, int owner) {
     struct voice *x = voice_of(v, owner);
     if (!x) return SOUND_ERR_BAD;
     if (op == 2) return (long)((x->head - x->tail) * 1000 / RATE) + LEAD * 1000 / (RATE * FRAME);
+    if (op < 0 || op > 5) return SOUND_ERR_BAD;
+    if (op != 0) {
+        uint64_t f = irq_save();
+        x = voice_of(v, owner);
+        if (x && op == 5) { x->drop_to = x->head; x->drop = true; }
+        else if (x) x->paused = op == 3;                         /* (4, and 1: it goes on) */
+        irq_restore(f);
+        if (!x) return SOUND_ERR_BAD;
+        if (op != 1) return 0;
+    }
     if (op == 1) {
         uint32_t until = timer_ticks() + 3 * TIMER_HZ;           /* (a second's worth at most, plus the card's) */
-        while (x->tail != x->head && (int32_t)(timer_ticks() - until) < 0) thread_sleep_ticks(1);
+        while ((x = voice_of(v, owner)) && x->tail != x->head && (int32_t)(timer_ticks() - until) < 0) thread_sleep_ticks(1);
         thread_sleep_ticks((LEAD * TIMER_HZ) / (RATE * FRAME) + 1);   /* what's already in the card's ring */
     }
-    if (op == 0) x->tail = x->head;                              /* (nothing more of it is played) */
-    x->closing = true;
+    uint64_t f = irq_save();
+    x = voice_of(v, owner);
+    if (x) { if (op == 0) { x->drop_to = x->head; x->drop = true; } x->closing = true; }
+    irq_restore(f);
     return 0;
 }
 
+/* ---------- What you set, and what it looks like (Ed11 V1) ---------- */
+void sound_get(struct sound_state *s) {
+    memset(s, 0, sizeof *s);
+    s->card = ready;
+    s->volume = volume; s->left = left; s->right = right; s->linked = linked;
+    looked_at = timer_ticks();
+    looking = ready;
+    unsigned at = (late_at + LATE - LEAD * TIMER_HZ / (RATE * FRAME)) % LATE;
+    for (int b = 0; b < SOUND_BANDS; b++) { s->band[b] = band[b]; s->level[b] = late[at][b]; }
+    uint64_t f = irq_save();
+    s->playing = player.playing; s->at_ms = player.at_ms; s->long_ms = player.long_ms;
+    memcpy(s->title, player.title, sizeof s->title);
+    irq_restore(f);
+}
+bool sound_set(int what, int value) {
+    if (what == SOUND_VOLUME) volume = within(value, 0, 100);
+    else if (what == SOUND_LEFT) left = within(value, 0, 100);
+    else if (what == SOUND_RIGHT) right = within(value, 0, 100);
+    else if (what == SOUND_LINKED) linked = value != 0;
+    else if (what >= SOUND_BAND && what < SOUND_BAND + SOUND_BANDS) band[what - SOUND_BAND] = within(value, -12, 12);
+    else return false;
+    return true;
+}
+
+/* Kept in /system/sound, a line each: "volume 70". Programs can't touch it, and whatever it says is brought
+   within bounds. */
+#define SOUND_FILE "/system/sound"
+static const char *const setting[] = { "volume", "left", "right", "linked", "band1", "band2", "band3", "band4", "band5", "band6", "band7" };
+#define SETTINGS (int)(sizeof setting / sizeof setting[0])
+static int get_setting(int i) { return i == 0 ? volume : i == 1 ? left : i == 2 ? right : i == 3 ? linked : band[i - SOUND_BAND]; }
+void sound_save(void) {
+    char t[256], had[256];
+    size_t n = 0, got = 0;
+    for (int i = 0; i < SETTINGS; i++) {
+        for (const char *c = setting[i]; *c; c++) t[n++] = *c;
+        int v = get_setting(i);
+        t[n++] = ' ';
+        if (v < 0) { t[n++] = '-'; v = -v; }
+        if (v >= 100) t[n++] = (char)('0' + v / 100);
+        if (v >= 10) t[n++] = (char)('0' + v / 10 % 10);
+        t[n++] = (char)('0' + v % 10);
+        t[n++] = '\n';
+    }
+    if (fs_read(SOUND_FILE, 0, had, sizeof had, &got) == FS_OK && got == n && !memcmp(had, t, n)) return;
+    if (fs_write(SOUND_FILE, t, n) == FS_OK) fs_sync();
+}
+void sound_load(void) {
+    char t[257];
+    size_t got = 0;
+    if (fs_read(SOUND_FILE, 0, t, sizeof t - 1, &got) != FS_OK) return;
+    t[got] = '\0';
+    for (const char *p = t; *p; ) {
+        const char *w = p;
+        while (*p && *p != ' ' && *p != '\n') p++;
+        size_t wl = (size_t)(p - w);
+        int v = 0;
+        bool neg = false, digit = false;
+        if (*p == ' ') {
+            p++;
+            if (*p == '-') { neg = true; p++; }
+            for (; *p >= '0' && *p <= '9'; p++) { digit = true; if (v < 1000) v = v * 10 + (*p - '0'); }
+        }
+        for (int i = 0; digit && i < SETTINGS; i++)
+            if (strlen(setting[i]) == wl && !memcmp(setting[i], w, wl)) sound_set(i, neg ? -v : v);
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+    }
+}
+
+/* ---------- What's playing (Ed11 V1) ----------
+   A program that plays music says so: its title, whether it's playing, where it is. The Sound app and the
+   taskbar show that, and their buttons leave a request here that the program takes with its next report. */
+static void changed(void) { wm_player_changed(); }
+int sound_player_report(int owner, const char *title, int playing, long at_ms, long long_ms) {
+    uint64_t f = irq_save();
+    bool new_one = player.owner != owner, other = false;
+    if (!playing && !new_one) {                                /* it has stopped */
+        memset(&player, 0, sizeof player);
+        irq_restore(f);
+        changed();
+        return 0;
+    }
+    if (new_one) {
+        bool pause = was_bumped(owner);                        /* (before anything else, or it would take over again) */
+        if (pause || !playing || (playing == PLAYER_PAUSED && player.owner)) {   /* (one that's paused doesn't take over) */
+            irq_restore(f);
+            return pause && playing == PLAYER_PLAYING ? PLAYER_PAUSE : 0;
+        }
+        if (player.owner && player.playing == PLAYER_PLAYING) bump(player.owner);   /* one at a time: the other pauses */
+        player.want = 0;
+        player.owner = owner;
+    }
+    other = new_one || player.playing != playing;
+    player.playing = playing; player.at_ms = at_ms; player.long_ms = long_ms;
+    size_t n = 0;
+    for (; title[n] && n < sizeof player.title - 1; n++) {
+        char c = title[n] >= ' ' && title[n] <= '~' ? title[n] : '?';
+        if (player.title[n] != c) player.title[n] = c;
+    }
+    player.title[n] = '\0';
+    int want = player.want;
+    player.want = 0;
+    irq_restore(f);
+    if (other) changed();
+    return want;
+}
+bool sound_player_ask(int want) {
+    if (want < PLAYER_TOGGLE || want > PLAYER_BACK) return false;
+    uint64_t f = irq_save();
+    bool there = player.owner != 0;
+    if (there) player.want = want;
+    irq_restore(f);
+    return there;
+}
+int sound_player_state(void) { return player.owner ? player.playing : 0; }
+
 void sound_release_owner(int owner) {
+    uint64_t f = irq_save();
     for (int v = 0; v < VOICES; v++)
-        if (voices[v].used && voices[v].owner == owner) { voices[v].tail = voices[v].head; voices[v].closing = true; }
+        if (voices[v].used && voices[v].owner == owner) { voices[v].drop_to = voices[v].head; voices[v].drop = true; voices[v].closing = true; }
+    bool was = player.owner == owner;
+    if (was) memset(&player, 0, sizeof player);
+    was_bumped(owner);
+    irq_restore(f);
+    if (was) changed();
 }
 
 /* A tone of freq Hz for ms milliseconds; returns when it has finished. */
