@@ -36,7 +36,10 @@ static int max_x(void) { return gfx_active() ? (int)gfx_width() - 1 : 639; }
 static int max_y(void) { return gfx_active() ? (int)gfx_height() - 1 : 399; }
 
 void mouse_register(const char *kind) {
-    if (!kinds[0]) kinds = kind;
+    static bool real;                       /* (Ed11 V2) a real mouse's name replaces the keyboard's (hotkeys.c) */
+    bool keys = kind[0] == 't' && kind[1] == 'h';
+    if (!kinds[0] || (!real && !keys)) kinds = kind;
+    if (!keys) real = true;
     if (px < 0) { px = (max_x() + 1) / 2; py = (max_y() + 1) / 2; }   /* start in the middle */
 }
 
@@ -65,8 +68,16 @@ static void update(int x, int y, uint8_t buttons, int wheel) {
     for (; wheel > 0; wheel--) for (int i = 0; i < 3; i++) kbd_push(KEY_LINE_DOWN);
 }
 
+/* (Ed11 V2) The buttons a real mouse holds and those the keyboard holds (hotkeys.c) add up:
+   moving one doesn't let go of the other's. */
+static uint8_t real_buttons, key_buttons;
 void mouse_moved(int dx, int dy, uint8_t buttons, int wheel) {
-    update(px + dx, py + dy, buttons, wheel);
+    real_buttons = buttons;
+    update(px + dx, py + dy, real_buttons | key_buttons, wheel);
+}
+void mouse_keys(int dx, int dy, uint8_t buttons) {
+    key_buttons = buttons;
+    update(px + dx, py + dy, real_buttons | key_buttons, 0);
 }
 
 void mouse_moved_to(uint32_t x, uint32_t mx, uint32_t y, uint32_t my, uint8_t buttons, int wheel) {
@@ -74,7 +85,8 @@ void mouse_moved_to(uint32_t x, uint32_t mx, uint32_t y, uint32_t my, uint8_t bu
     if (my == 0) my = 1;
     if (x > mx) x = mx;
     if (y > my) y = my;
-    update((int)((uint64_t)x * (uint32_t)max_x() / mx), (int)((uint64_t)y * (uint32_t)max_y() / my), buttons, wheel);
+    update((int)((uint64_t)x * (uint32_t)max_x() / mx), (int)((uint64_t)y * (uint32_t)max_y() / my), buttons | key_buttons, wheel);
+    real_buttons = buttons;
 }
 
 bool        mouse_present(void) { return kinds[0] != 0; }

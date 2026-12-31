@@ -17,18 +17,19 @@ been built, and no time or speed has been measured unless it says so.
 | Version | What you get | Size |
 |---|---|---|
 | V1 (done) | The Sound app: speaker dial, 7-band equalizer with level blocks, left/right; settings remembered | large |
-| V2 | The player: music that keeps playing, the taskbar buttons, the cassette, song titles, MP3 | large |
-| V3 | Several desktops, the arrow at the top edge, the panel with small pictures | large |
-| V4 | Projects while the computer is on; hidden ones sleep | large |
-| V5 | The Dynamic Desktop | large |
-| V6 | Logged projects: put away on the disk, back after a restart | large |
-| V7 | Crimson's own programs remember their place exactly | large |
+| V2 (done) | Crimson OS from a USB stick (asked for by the user after V1; it isn't part of the desktop) | small |
+| V3 | The player: music that keeps playing, the taskbar buttons, the cassette, song titles, MP3 | large |
+| V4 | Several desktops, the arrow at the top edge, the panel with small pictures | large |
+| V5 | Projects while the computer is on; hidden ones sleep | large |
+| V6 | The Dynamic Desktop | large |
+| V7 | Logged projects: put away on the disk, back after a restart | large |
+| V8 | Crimson's own programs remember their place exactly | large |
 
 Sound comes first: it stands by itself and closes a security hole. The
-Dynamic Desktop needs nothing from V3 and V4 and can come before them; after
+Dynamic Desktop needs nothing from V4 and V5 and can come before them; after
 them it can give each project its own files from the start.
 
-## 1. Sound (V1, V2)
+## 1. Sound (V1, V3)
 
 **Today:** every sound goes through one mixer in the kernel (`sound.c`), with one
 volume that goes back to 70 at each start. `play` plays WAV files in a terminal.
@@ -53,7 +54,7 @@ through a null pointer, in the kernel. Sandboxed programs may use sound too.
    colours from 0% to 100%. Click the percentage to type it. The vinyl on the
    taskbar opens it.
 
-**V2**
+**V3**
 1. `play` becomes a player without a window: it goes on when the Sound app, the
    terminal or Files is closed. The songs in the same folder are its list.
 2. Previous, play/pause and next on the taskbar and in the app. The cassette
@@ -65,18 +66,18 @@ through a null pointer, in the kernel. Sandboxed programs may use sound too.
    decoder: its licence is to be checked, and the user asked, before it is
    downloaded. Its speed under emulation is unknown: measured first.
 
-## 2. Project states (V3, V4, V6, V7)
+## 2. Project states (V4, V5, V7, V8)
 
 **Today:** one desktop, 16 windows, 32 programs, 64 threads. Hidden (minimized)
 programs already go on drawing into their own pictures, so small pictures of
 hidden desktops need nothing from the programs.
 
-**V3, several desktops.** Each window belongs to a desktop; the taskbar shows the
+**V4, several desktops.** Each window belongs to a desktop; the taskbar shows the
 current one's. A window opened by a program appears on that program's desktop,
 not on the one you're looking at. More windows, programs and threads. The
 mouse at the top edge for about 0.3 s shows the arrow; the arrow opens the panel.
 
-**V4, projects.** A project is a name and its desktops. Switching is instant,
+**V5, projects.** A project is a name and its desktops. Switching is instant,
 and the hidden project is put to sleep as soon as that's safe (the user's
 idea, 2026-12-26: projects are there to save the computer's power too):
 
@@ -92,35 +93,35 @@ idea, 2026-12-26: projects are there to save the computer's power too):
    it's still exact. How fast that is depends on the disk: to be measured.
 4. **"Keep running"** can be set for a project that shouldn't sleep.
 
-This works as long as the computer is on. After switching it off, V6 and V7
+This works as long as the computer is on. After switching it off, V7 and V8
 below apply. Closing or saving a frozen program wakes it first. Also here: a
 question before shutting down with unsaved work, and a fix for two Browsers
 overwriting each other's cookies (checked).
 
-**V6 and V7, logged projects.** Three ways were compared:
+**V7 and V8, logged projects.** Three ways were compared:
 
 | Way | What comes back | Choice |
 |---|---|---|
 | Copy every program's memory to the disk | the exact moment, in theory | not now: connections are lost anyway, a new Crimson version couldn't read it, passwords would lie on the disk, hundreds of MB |
-| Remember what was open | programs, windows, places, files, terminal text | V6, for every program |
-| Each program saves its own place | also unsaved text, pictures, tabs, scroll | V7, for Crimson's own |
+| Remember what was open | programs, windows, places, files, terminal text | V7, for every program |
+| Each program saves its own place | also unsaved text, pictures, tabs, scroll | V8, for Crimson's own |
 
 What a resumed project would bring back:
 
 | Program | Comes back | Doesn't |
 |---|---|---|
-| Editor, Paint | the file, unsaved changes, cursor, zoom (V7) | undo |
-| Browser | every tab, its history and place (V7) | typed forms; pages load again |
-| Files, Calendar | where you were (V7) | |
-| Terminal | its text, folder and history (V6) | a running command |
-| Installed and Windows programs | open again, same place and size (V6) | anything they didn't save |
+| Editor, Paint | the file, unsaved changes, cursor, zoom (V8) | undo |
+| Browser | every tab, its history and place (V8) | typed forms; pages load again |
+| Files, Calendar | where you were (V8) | |
+| Terminal | its text, folder and history (V7) | a running command |
+| Installed and Windows programs | open again, same place and size (V7) | anything they didn't save |
 
 Never: downloads on their way, half-sent messages, a game that doesn't save
 itself. The panel says so, by name, before a project is put away. What's logged
 isn't encrypted. If anything goes wrong while saving, the project stays open.
 A sandboxed program comes back sandboxed.
 
-## 3. The Dynamic Desktop (V5)
+## 3. The Dynamic Desktop (V6)
 
 **Today:** the desktop is plain black, and clicks and the wheel on it do nothing.
 
@@ -142,11 +143,11 @@ A sandboxed program comes back sandboxed.
 
 | Question | Suggestion | Needed for |
 |---|---|---|
-| The arrows: next song, or forward in the song? | click for the next song, hold to move in it | V2 |
-| An outside MP3 decoder? | yes, after a look at its licence | V2 |
-| Own files on the desktop for each project? | yes, shared by its desktops | V5 |
-| Is "the same programs, windows, files and unsaved work" enough for a logged project? | yes | V6 |
-| Own Browser sign-ins for each project? | shared first | V6 |
+| The arrows: next song, or forward in the song? | click for the next song, hold to move in it | V3 |
+| An outside MP3 decoder? | yes, after a look at its licence | V3 |
+| Own files on the desktop for each project? | yes, shared by its desktops | V6 |
+| Is "the same programs, windows, files and unsaved work" enough for a logged project? | yes | V7 |
+| Own Browser sign-ins for each project? | shared first | V7 |
 
 ## Decided (by the user, 2026-12-26)
 

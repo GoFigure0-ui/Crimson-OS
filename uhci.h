@@ -7,4 +7,6 @@
    registers it with the USB core. Returns how many were started. */
 int uhci_init_all(void);
 
+void uhci_take_from_bios(void);      /* (Ed11 V2) first of all (usb_take_from_bios) */
+
 #endif

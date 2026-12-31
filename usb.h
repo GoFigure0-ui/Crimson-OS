@@ -24,6 +24,7 @@ struct usb_setup {
 
 #define USB_MAX_DEPTH   5    /* hubs can be chained, but not forever */
 #define USB_MAX_DEVICES 16
+#define USB_HUB_PORTS   16
 #define USB_MAX_HCS     4
 
 struct usb_hc;
@@ -39,20 +40,28 @@ struct usb_device {
     uint8_t  path[USB_MAX_DEPTH];  /* port numbers from the controller down, e.g. 2.2 */
     char     product[41];       /* the device's own name for itself */
     const char *kind;           /* "keyboard", "hub", ... */
+    uint8_t  parts[4][3];       /* (Ed11 V2) its first interfaces: class, subclass, protocol */
+    uint8_t  nparts;
     uint8_t  hub_ports;         /* for hubs */
     bool     in_use;            /* a driver has taken it */
+    bool     here;              /* (Ed11 V2) plugged in: this place in the table is taken */
+    uint8_t  tries[USB_HUB_PORTS];  /* for hubs: how often each port was tried (usb_watch) */
 };
 
 struct usb_hc {
     const char *name;           /* e.g. "UHCI" */
     uint32_t io_base;
     int      root_ports;
-    uint8_t  next_address;
+    uint8_t  tries[8];          /* (Ed11 V2) how often each root port was tried (usb_watch) */
     void    *priv;              /* the controller driver's own data */
 
     /* Resets root port `port` (0-based). True if a device is there and now
        enabled; *speed says how fast it is. */
     bool (*port_reset)(struct usb_hc *hc, int port, enum usb_speed *speed);
+    /* (Ed11 V2) Is something plugged in there? Is the port on, and was something plugged in or out
+       since the last look (or reset)? */
+    bool (*port_connected)(struct usb_hc *hc, int port, bool *enabled, bool *changed);
+    void (*port_off)(struct usb_hc *hc, int port);
     /* A control transfer to endpoint 0. Returns bytes transferred in the
        data stage, or -1 on error. */
     int  (*control)(struct usb_hc *hc, const struct usb_device *dev,
@@ -63,15 +72,17 @@ struct usb_hc {
     /* If a new packet has arrived on the pipe, copies it to buf and returns
        true. Never waits. Safe to call from an interrupt handler. */
     bool (*int_poll)(struct usb_hc *hc, int pipe, void *buf);
+    void (*int_stop)(struct usb_hc *hc, int pipe);      /* (Ed11 V2) the device has gone */
 };
 
+void usb_take_from_bios(void);          /* (Ed11 V2) before the PS/2 keyboard is looked for: with interrupts on, needs no memory */
 void usb_init(void);                    /* call once at boot, after pci_init() and with interrupts on */
+void usb_watch(void);                   /* (Ed11 V2) then this: a thread that notices what's plugged in and pulled out later */
 void usb_register_hc(struct usb_hc *hc);/* for controller drivers */
 
 size_t usb_hc_count(void);
 const struct usb_hc *usb_hc_at(size_t i);
-size_t usb_device_count(void);
-const struct usb_device *usb_device_at(size_t i);
+const struct usb_device *usb_device_at(size_t i);    /* i < USB_MAX_DEVICES; NULL: nothing there */
 
 /* A control transfer with the setup packet's fields as arguments. */
 int usb_control(const struct usb_device *dev, uint8_t type, uint8_t request,

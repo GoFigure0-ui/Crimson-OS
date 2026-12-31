@@ -11,6 +11,8 @@
    keyboard. cfg is its configuration descriptor. */
 bool usbkbd_probe(struct usb_device *dev, const uint8_t *cfg, size_t len);
 
+void usbkbd_remove(const struct usb_device *dev);   /* (Ed11 V2) it was pulled out (nothing happens if it wasn't a keyboard) */
+
 size_t usbkbd_count(void);   /* keyboards in use */
 
 #endif

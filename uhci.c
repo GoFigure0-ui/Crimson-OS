@@ -84,7 +84,7 @@
 #define PID_OUT   0xE1
 
 #define UHCI_MAX   4
-#define CTRL_TDS   40            /* enough for 1 KiB in 8-byte packets, plus setup and status */
+#define CTRL_TDS   128           /* all of CTRL_BUF in 8-byte packets, plus setup and status (it was 40: 304 bytes) */
 #define CTRL_BUF   1024
 #define INT_PIPES  4
 #define INT_BUF    64
@@ -110,7 +110,7 @@ struct uhci {
     struct td *int_td;               /* [INT_PIPES] */
     uint8_t *int_buf;                /* [INT_PIPES][INT_BUF] */
     uint8_t *ctrl_buf;               /* setup packet at +0, data from +64 */
-    int int_used;
+    volatile bool int_used[INT_PIPES];
     uint8_t  int_toggle[INT_PIPES];  /* DATA0/DATA1, alternates every packet */
     uint16_t int_len[INT_PIPES];
     uint32_t int_status[INT_PIPES];  /* status and token to re-queue each pipe's TD with */
@@ -136,7 +136,7 @@ static bool uhci_port_reset(struct usb_hc *hc, int port, enum usb_speed *speed) 
     outw(reg, PORT_RESET);       /* hold reset for 50 ms, as USB requires */
     timer_sleep_ms(50);
     outw(reg, 0);
-    timer_sleep_ms(10);
+    timer_sleep_ms(20);
 
     /* Enable the port. Writing the change bits clears them; writing
        PORT_ENABLED keeps (or turns on) the port. */
@@ -154,6 +154,20 @@ static bool uhci_port_reset(struct usb_hc *hc, int port, enum usb_speed *speed) 
         timer_sleep_ms(10);
     }
     return false;
+}
+
+/* (Ed11 V2) */
+static void uhci_port_off(struct usb_hc *hc, int port) {
+    struct uhci *u = hc->priv;
+    outw((uint16_t)(u->io + REG_PORT + port * 2), 0);
+}
+static bool uhci_port_connected(struct usb_hc *hc, int port, bool *enabled, bool *changed) {
+    struct uhci *u = hc->priv;
+    uint16_t reg = (uint16_t)(u->io + REG_PORT + port * 2), st = inw(reg);
+    *changed = st & PORT_CONN_CHANGE;
+    *enabled = st & PORT_ENABLED;
+    if (*changed) outw(reg, (uint16_t)((st & PORT_ENABLED) | PORT_CONN_CHANGE));      /* (writing it clears it) */
+    return st & PORT_CONNECTED;
 }
 
 /* ---------- Control transfers ---------- */
@@ -243,6 +257,7 @@ static int uhci_control(struct usb_hc *hc, const struct usb_device *dev,
     }
     u->ctrl_qh->element = LINK_TERMINATE;
     barrier();
+    if (result < 0) timer_sleep_ms(10);      /* (Ed11 V2) the controller may be busy with it for one more frame */
     return result;
 }
 
@@ -250,11 +265,12 @@ static int uhci_control(struct usb_hc *hc, const struct usb_device *dev,
 static int uhci_int_start(struct usb_hc *hc, const struct usb_device *dev,
                           uint8_t endpoint, uint16_t max_packet, uint16_t length) {
     struct uhci *u = hc->priv;
-    if (u->int_used >= INT_PIPES) return -1;
+    int p = 0;
+    while (p < INT_PIPES && u->int_used[p]) p++;
+    if (p == INT_PIPES) return -1;
     if (length > INT_BUF) length = INT_BUF;
     if (length > max_packet) length = max_packet;   /* one packet per poll */
     if (length == 0) return -1;
-    int p = u->int_used++;
 
     u->int_status[p] = TD_3_ERRORS | TD_ACTIVE | (dev->speed == USB_LOW ? TD_LOW_SPEED : 0);
     u->int_token[p]  = ((uint32_t)(length - 1) << 21) | ((uint32_t)(endpoint & 0xF) << 15)
@@ -269,12 +285,23 @@ static int uhci_int_start(struct usb_hc *hc, const struct usb_device *dev,
     t->status = u->int_status[p];
     barrier();
     u->int_qh[p].element = phys(t);
+    u->int_used[p] = true;
     return p;
+}
+
+/* (Ed11 V2) Nobody polls it any more; the controller may be busy with it for one more frame. */
+static void uhci_int_stop(struct usb_hc *hc, int p) {
+    struct uhci *u = hc->priv;
+    if (p < 0 || p >= INT_PIPES || !u->int_used[p]) return;
+    u->int_qh[p].element = LINK_TERMINATE;
+    u->int_td[p].status = 0;
+    timer_sleep_ms(10);
+    u->int_used[p] = false;
 }
 
 static bool uhci_int_poll(struct usb_hc *hc, int p, void *buf) {
     struct uhci *u = hc->priv;
-    if (p < 0 || p >= u->int_used) return false;
+    if (p < 0 || p >= INT_PIPES || !u->int_used[p]) return false;
     struct td *t = &u->int_td[p];
     uint32_t st = t->status;
     if (st & TD_ACTIVE) return false;        /* nothing new yet */
@@ -315,11 +342,11 @@ static bool start_controller(const struct pci_device *d) {
     uint32_t leg = pci_config_read32(d->bus, d->slot, d->func, 0xC0);
     pci_config_write32(d->bus, d->slot, d->func, 0xC0, (leg & 0xFFFF0000) | 0x8F00);
 
-    /* Two pages: the frame list, and everything else. */
-    uint32_t mem = pmm_alloc_pages(2);
+    /* Three pages: the frame list, the control transfers' TDs, and everything else. */
+    uint32_t mem = pmm_alloc_pages(3);
     if (!mem) return false;
     uint8_t *page2 = (uint8_t *)(uintptr_t)(mem + PAGE_SIZE);
-    memset(page2, 0, PAGE_SIZE);
+    memset(page2, 0, 2 * PAGE_SIZE);
 
     struct uhci *u = &ctrls[nctrl];
     memset(u, 0, sizeof(*u));
@@ -327,7 +354,7 @@ static bool start_controller(const struct pci_device *d) {
     u->frame_list = (uint32_t *)(uintptr_t)mem;
     u->int_qh     = (struct qh *)(page2 + 0);        /* 4 x 16 bytes */
     u->ctrl_qh    = (struct qh *)(page2 + 64);
-    u->ctrl_td    = (struct td *)(page2 + 128);      /* 40 x 32 = 1280 bytes */
+    u->ctrl_td    = (struct td *)(page2 + PAGE_SIZE); /* 128 x 32 bytes: all of the third */
     u->int_td     = (struct td *)(page2 + 1408);     /* 4 x 32 bytes */
     u->int_buf    = page2 + 1536;                    /* 4 x 64 bytes */
     u->ctrl_buf   = page2 + 2048;                    /* 1 KiB */
@@ -364,15 +391,40 @@ static bool start_controller(const struct pci_device *d) {
     u->hc.name         = "UHCI";
     u->hc.io_base      = io;
     u->hc.root_ports   = 2;
-    u->hc.next_address = 1;
     u->hc.priv         = u;
     u->hc.port_reset   = uhci_port_reset;
+    u->hc.port_connected = uhci_port_connected;
+    u->hc.port_off     = uhci_port_off;
+    u->hc.int_stop     = uhci_int_stop;
     u->hc.control      = uhci_control;
     u->hc.int_start    = uhci_int_start;
     u->hc.int_poll     = uhci_int_poll;
     nctrl++;
     usb_register_hc(&u->hc);
     return true;
+}
+
+/* (Ed11 V2) Before anything else touches USB, or the keyboard ports: the BIOS lets go of every UHCI
+   controller. Until then it plays a PS/2 keyboard and mouse with the USB ones, behind our back
+   (from "SMIs"), and it can freeze the whole PC if the EHCI controller is taken from it first. */
+void uhci_take_from_bios(void) {
+    for (size_t i = 0; i < pci_device_count(); i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (d->class_code != 0x0C || d->subclass != 0x03 || d->prog_if != 0x00) continue;
+        uint32_t leg = pci_config_read32(d->bus, d->slot, d->func, 0xC0);
+        pci_config_write32(d->bus, d->slot, d->func, 0xC0, (leg & 0xFFFF0000) | 0x8F00);   /* no emulation, no SMIs */
+        if (!pci_bar_is_io(d->bar[4]) || pci_bar_address(d->bar[4]) == 0) continue;
+        uint16_t io = (uint16_t)pci_bar_address(d->bar[4]);
+        uint32_t cmd = pci_config_read32(d->bus, d->slot, d->func, 0x04);
+        pci_config_write32(d->bus, d->slot, d->func, 0x04, (cmd & 0xFFFF) | 0x0001);
+        outw((uint16_t)(io + REG_INTR), 0);
+        outw((uint16_t)(io + REG_CMD), 0);                                                 /* stopped */
+        for (int k = 0; k < 10 && !(inw((uint16_t)(io + REG_STS)) & STS_HALTED); k++) timer_sleep_ms(1);
+        outw((uint16_t)(io + REG_CMD), CMD_HCRESET);
+        wait_cmd_clear(io, CMD_HCRESET, 50);
+        cmd = pci_config_read32(d->bus, d->slot, d->func, 0x04);
+        pci_config_write32(d->bus, d->slot, d->func, 0x04, cmd & 0xFFFF & ~4u);            /* and out of memory until we start it */
+    }
 }
 
 int uhci_init_all(void) {

@@ -54,6 +54,14 @@ static void print_device(const struct usb_device *d) {
     kprint(d->kind);
     if (d->hub_ports) { kprint(", "); kprint_dec(d->hub_ports); kprint(" ports"); }
     else if (d->in_use) kprint(" (in use)");
+    if (d->nparts > 1) {                       /* (Ed11 V2) what it says it is: 3.1.1 a keyboard, 3.1.2 a mouse */
+        kprint(" ");
+        for (int i = 0; i < d->nparts; i++) {
+            kputc(i ? '+' : '[');
+            for (int k = 0; k < 3; k++) { if (k) kputc('.'); kprint_dec(d->parts[i][k]); }
+        }
+        kputc(']');
+    }
     kputc('\n');
 }
 
@@ -68,9 +76,9 @@ void cmd_usb_list(const char *args) {
         kprint(" controller (USB 1.1), I/O "); kprint_hex(hc->io_base);
         kprint(", "); kprint_dec((uint32_t)hc->root_ports); kprint(" ports\n");
         bool none = true;
-        for (size_t i = 0; i < usb_device_count(); i++) {
+        for (size_t i = 0; i < USB_MAX_DEVICES; i++) {
             const struct usb_device *d = usb_device_at(i);
-            if (d->hc != hc) continue;
+            if (!d || d->hc != hc) continue;
             print_device(d);
             none = false;
         }

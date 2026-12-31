@@ -25,6 +25,8 @@ static inline uint32_t pci_bar_address(uint32_t bar) {
 }
 
 void   pci_init(void);                         /* scans the bus; call once at boot */
+void pci_all_quiet(void);        /* (Ed11 V2) before a restart: none reads or writes memory any more */
+void pci_no_interrupts(void);    /* (Ed11 V2) none of the devices may interrupt: we look at them ourselves */
 size_t pci_device_count(void);
 const struct pci_device *pci_device_at(size_t i);   /* NULL if out of range */
 /* First device of a given kind, e.g. (0x0C, 0x03, 0x00) for a UHCI USB

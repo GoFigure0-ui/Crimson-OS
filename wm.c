@@ -39,6 +39,7 @@
 #include "monitor.h"
 #include "security.h"
 #include "sound.h"
+#include "hotkeys.h"
 
 #define C_BG    0x000000
 #define C_FG    0xC2C3C7
@@ -1781,6 +1782,41 @@ bool wm_start(void) {
     return true;
 }
 
+/* ---------- Shortcuts (Ed11 V2, hotkeys.c) ---------- */
+static volatile uint8_t hk_queue[8];
+static volatile unsigned hk_head, hk_tail;
+void wm_hotkey(int what) {
+    uint64_t f = irq_save();
+    if (hk_head - hk_tail < 8) hk_queue[hk_head++ % 8] = (uint8_t)what;
+    irq_restore(f);
+    wake();
+}
+/* The next window (way 1) or the one before (-1), in the taskbar's order. */
+static void switch_window(int way) {
+    int i = focused >= 0 ? focused : way > 0 ? -1 : MAX_WINDOWS;
+    for (int n = 0; n < MAX_WINDOWS; n++) {
+        i = (i + way + MAX_WINDOWS) % MAX_WINDOWS;
+        if (wins[i].used) { focus_window(i); return; }
+    }
+}
+static void handle_hotkeys(void) {
+    while (hk_tail != hk_head) {
+        int what = hk_queue[hk_tail++ % 8];
+        if (ask_open) continue;                              /* first the answer */
+        if (what == WM_MENU) {
+            show_sidebar(!sb_open);
+            if (sb_open) { sb_hot = 0; sb_reveal(); compose_sidebar(); }
+            continue;
+        }
+        if (sb_open) show_sidebar(false);
+        if (what == WM_NEXT || what == WM_BEFORE) { switch_window(what == WM_NEXT ? 1 : -1); continue; }
+        if (focused < 0 || !wins[focused].used || wins[focused].minimized) continue;
+        if (what == WM_CLOSE) close_window(focused);
+        else if (what == WM_MINIMIZE) minimize_window(focused);
+        else if (what == WM_MAXIMIZE) toggle_maximize(focused);
+    }
+}
+
 void wm_run(void) {
     thread_set_console(NULL);
     thread_set_name("desktop");
@@ -1794,6 +1830,7 @@ void wm_run(void) {
         irq_restore(f);
 
         handle_mouse();
+        handle_hotkeys();
         if (ask.state == 1 && !ask_open) show_ask();
         if (ask_open) { char k; while (ask_open && (k = console_take_key(ask_keys))) ask_key(k); }
         if (sb_open) { char k; while (sb_open && (k = console_take_key(sb_keys))) sb_key(k); }

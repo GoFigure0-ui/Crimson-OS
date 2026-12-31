@@ -22,6 +22,8 @@
 #include "keyboard.h"
 #include "timer.h"
 #include "string.h"
+#include "thread.h"
+#include "hotkeys.h"
 
 #define MAX_KEYBOARDS 2
 #define REPEAT_DELAY  (TIMER_HZ / 2)    /* 500 ms before a held key repeats */
@@ -73,7 +75,6 @@ bool usbkbd_ctrl_held(void) {
     for (int i = 0; i < MAX_KEYBOARDS; i++) if (keyboards[i].dev && (keyboards[i].mods & MOD_CTRL)) return true;
     return false;
 }
-static volatile size_t keyboard_count = 0;
 static bool polling = false;
 
 /* Usage codes 0x1E-0x38 (top row and punctuation), US layout */
@@ -113,12 +114,27 @@ static bool in_report(const uint8_t *r, uint8_t usage) {
     return false;
 }
 
+/* (Ed11 V2) The shortcuts see each key first. */
+#define MOD_ALT  0x44
+#define MOD_GUI  0x88                   /* the Windows key, or a Mac's Cmd */
+static bool shortcut(uint8_t usage, bool down, uint8_t mods) {
+    enum hotkey h = usage == 0x2B ? HK_TAB : usage == 0x2C ? HK_SPACE : usage == U_ENTER || usage == U_KP_ENTER ? HK_ENTER
+                  : usage == 0x3D ? HK_F4 : usage == 0x42 ? HK_F9 : usage == 0x43 ? HK_F10
+                  : usage == U_UP ? HK_UP : usage == U_DOWN ? HK_DOWN : usage == U_LEFT ? HK_LEFT : usage == U_RIGHT ? HK_RIGHT : HK_OTHER;
+    return hotkey_key(h, down, mods & MOD_ALT, mods & MOD_SHIFT);
+}
+
 static void handle_report(struct keyboard *k, const uint8_t *r) {
     if (r[2] == 0x01) return;   /* "too many keys at once": ignore this report */
+    if ((r[0] ^ k->mods) & MOD_GUI) hotkey_key(HK_WINDOWS, r[0] & MOD_GUI, false, false);
+    if ((k->mods & MOD_ALT) && !(r[0] & MOD_ALT)) hotkey_key(HK_NONE, false, false, false);   /* Alt was let go */
     k->mods = r[0];
+    for (int i = 2; i < 8; i++)
+        if (k->prev[i] >= 0x04 && !in_report(r, k->prev[i])) shortcut(k->prev[i], false, r[0]);
     for (int i = 2; i < 8; i++) {
         uint8_t u = r[i];
         if (u >= 0x04 && !in_report(k->prev, u)) {
+            if (shortcut(u, true, r[0])) { k->held = 0; continue; }
             press(u, r[0]);
             k->held = u;
             k->repeat_at = timer_ticks() + REPEAT_DELAY;
@@ -130,8 +146,9 @@ static void handle_report(struct keyboard *k, const uint8_t *r) {
 
 /* Runs 100 times a second, from the timer interrupt. */
 static void usbkbd_poll(void) {
-    for (size_t i = 0; i < keyboard_count; i++) {
+    for (size_t i = 0; i < MAX_KEYBOARDS; i++) {
         struct keyboard *k = &keyboards[i];
+        if (!k->dev) continue;
         uint8_t report[8];
         if (k->dev->hc->int_poll(k->dev->hc, k->pipe, report)) handle_report(k, report);
         if (k->held && (int32_t)(timer_ticks() - k->repeat_at) >= 0) {
@@ -142,7 +159,9 @@ static void usbkbd_poll(void) {
 }
 
 bool usbkbd_probe(struct usb_device *dev, const uint8_t *cfg, size_t len) {
-    if (keyboard_count >= MAX_KEYBOARDS) return false;
+    struct keyboard *k = NULL;
+    for (int i = 0; i < MAX_KEYBOARDS && !k; i++) if (!keyboards[i].dev) k = &keyboards[i];
+    if (!k) return false;
 
     /* Look for a boot keyboard interface (class 3 = HID, subclass 1 = boot,
        protocol 1 = keyboard) and its interrupt IN endpoint. */
@@ -167,12 +186,10 @@ bool usbkbd_probe(struct usb_device *dev, const uint8_t *cfg, size_t len) {
             int pipe = dev->hc->int_start(dev->hc, dev, ep & 0x0F, max_packet, 8);
             if (pipe < 0) return false;
 
-            struct keyboard *k = &keyboards[keyboard_count];
             memset(k, 0, sizeof(*k));
-            k->dev = dev;
             k->pipe = pipe;
             __asm__ volatile ("" ::: "memory");
-            keyboard_count++;                 /* only now can the poller see it */
+            k->dev = dev;                     /* only now can the poller see it */
             dev->in_use = true;
             if (!polling) polling = timer_on_tick(usbkbd_poll);
             return true;
@@ -181,4 +198,22 @@ bool usbkbd_probe(struct usb_device *dev, const uint8_t *cfg, size_t len) {
     return false;
 }
 
-size_t usbkbd_count(void) { return keyboard_count; }
+size_t usbkbd_count(void) {
+    size_t n = 0;
+    for (int i = 0; i < MAX_KEYBOARDS; i++) if (keyboards[i].dev) n++;
+    return n;
+}
+
+/* (Ed11 V2) It was pulled out: whatever was held is let go. */
+void usbkbd_remove(const struct usb_device *dev) {
+    for (int i = 0; i < MAX_KEYBOARDS; i++) {
+        struct keyboard *k = &keyboards[i];
+        if (k->dev != dev) continue;
+        uint64_t f = irq_save();
+        static const uint8_t none[8];
+        handle_report(k, none);
+        k->dev = NULL;
+        irq_restore(f);
+        dev->hc->int_stop(dev->hc, k->pipe);
+    }
+}

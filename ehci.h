@@ -12,4 +12,8 @@ int ehci_hand_over_to_companions(void);
 /* How many EHCI controllers couldn't be handed over (no companions). */
 int ehci_without_companions(void);
 
+void ehci_hand_over_again(void);      /* (Ed11 V2) ports it took back; usb_watch calls this */
+
+void ehci_give_back(void);            /* (Ed11 V2) to the BIOS, before a restart */
+
 #endif

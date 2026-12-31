@@ -5,8 +5,15 @@
 #include "ata.h"
 #include "pmm.h"
 #include "string.h"
+#include "memmap.h"
 
-#define RAM_DISK_SECTORS 4096          /* 2 MiB */
+/* 2 MiB. (Ed11 V2) From a USB stick it's all there is for your files, so it gets an eighth
+   of the free memory, up to 256 MiB. */
+static uint32_t ram_disk_sectors(void) {
+    uint32_t pages = memmap_from_usb() ? pmm_free_page_count() / 8 : 0;
+    if (pages > (256u << 20) / PAGE_SIZE) pages = (256u << 20) / PAGE_SIZE;
+    return pages * (PAGE_SIZE / 512) < 4096 ? 4096 : pages * (PAGE_SIZE / 512);
+}
 
 static const struct ata_drive *disk = NULL;
 static uint8_t *ram = NULL;
@@ -14,6 +21,7 @@ static uint32_t sectors = 0;
 static const char *last_error = "no error";
 
 bool bdev_open_disk(void) {
+    if (memmap_from_usb()) return false;       /* (Ed11 V2) never this PC's own */
     disk = ata_first_disk();
     if (!disk) return false;
     sectors = disk->sectors;
@@ -23,12 +31,15 @@ bool bdev_open_disk(void) {
 }
 
 bool bdev_open_ram(void) {
-    uint32_t pages = RAM_DISK_SECTORS * 512 / PAGE_SIZE;
-    uint32_t addr = pmm_alloc_pages(pages);
-    if (!addr) return false;
+    uint32_t size = ram_disk_sectors(), addr;
+    while (!(addr = pmm_alloc_pages(size / (PAGE_SIZE / 512)))) {      /* (it has to be in one piece) */
+        if (size <= 4096) return false;
+        size = size / 2 < 4096 ? 4096 : size / 2 & ~7u;
+    }
+    uint32_t pages = size / (PAGE_SIZE / 512);
     ram = (uint8_t *)(uintptr_t)addr;
     memset(ram, 0, (size_t)pages * PAGE_SIZE);
-    sectors = RAM_DISK_SECTORS;
+    sectors = size;
     disk = NULL;
     return true;
 }

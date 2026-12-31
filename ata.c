@@ -10,6 +10,7 @@
    interrupts (IRQ 14/15 stay masked), which keeps it short. */
 
 #include "ata.h"
+#include "memmap.h"
 #include "io.h"
 #include "ahci.h"
 #include "thread.h"
@@ -231,14 +232,18 @@ const char *ata_error_string(enum ata_result r) {
         case ATA_ERR_RANGE:   return "sector number is past the end of the disk";
         case ATA_ERR_TIMEOUT: return "the disk stopped responding";
         case ATA_ERR_DEVICE:  return "the disk reported an error";
+        case ATA_ERR_OFF_LIMITS: return "Crimson OS runs from a USB stick, so this PC's own disks are off-limits";
         default:              return "unknown error";
     }
 }
 
 /* ---------- Locked entry points ----------
    Threads may call these at the same time; each takes the lock around
-   the real work above. */
+   the real work above.
+   (Ed11 V2) Everything that reads or writes a disk comes through here, so
+   this is where a PC's own disks are kept safe from a live USB stick. */
 enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t count, void *buf) {
+    if (memmap_from_usb()) return ATA_ERR_OFF_LIMITS;
     mutex_lock(&disk_lock);
     enum ata_result result = ata_read_many_unlocked(d, lba, count, buf);
     mutex_unlock(&disk_lock);
@@ -246,6 +251,7 @@ enum ata_result ata_read_many(const struct ata_drive *d, uint32_t lba, uint32_t 
 }
 
 enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t count, const void *buf) {
+    if (memmap_from_usb()) return ATA_ERR_OFF_LIMITS;
     mutex_lock(&disk_lock);
     enum ata_result result = ata_write_many_unlocked(d, lba, count, buf);
     mutex_unlock(&disk_lock);
@@ -253,6 +259,7 @@ enum ata_result ata_write_many(const struct ata_drive *d, uint32_t lba, uint32_t
 }
 
 enum ata_result ata_flush(const struct ata_drive *d) {
+    if (memmap_from_usb()) return ATA_ERR_OFF_LIMITS;
     mutex_lock(&disk_lock);
     enum ata_result result = ata_flush_unlocked(d);
     mutex_unlock(&disk_lock);

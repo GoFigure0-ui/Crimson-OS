@@ -87,6 +87,28 @@ void pci_init(void) {
     }
 }
 
+/* (Ed11 V2) We look at every PCI device ourselves (the network, sound, USB, disks), so none
+   needs to interrupt: a real PC's BIOS may have left one that does, sharing a line with the
+   keyboard's or the serial port's, and nobody would ever answer it. Bridges are left as they are. */
+void pci_no_interrupts(void) {
+    for (size_t i = 0; i < device_count; i++) {
+        const struct pci_device *d = &devices[i];
+        if (d->class_code == 0x06) continue;
+        uint32_t cmd = pci_config_read32(d->bus, d->slot, d->func, 0x04);
+        pci_config_write32(d->bus, d->slot, d->func, 0x04, (cmd & 0xFFFF) | 0x0400);
+    }
+}
+
+/* (Ed11 V2) Before a restart: no device may go on writing to memory, where the next start would find it. */
+void pci_all_quiet(void) {
+    for (size_t i = 0; i < device_count; i++) {
+        const struct pci_device *d = &devices[i];
+        if (d->class_code == 0x06 || d->class_code == 0x03) continue;      /* (bridges, and the screen) */
+        uint32_t cmd = pci_config_read32(d->bus, d->slot, d->func, 0x04);
+        pci_config_write32(d->bus, d->slot, d->func, 0x04, cmd & 0xFFFF & ~4u);
+    }
+}
+
 size_t pci_device_count(void) { return device_count; }
 
 const struct pci_device *pci_device_at(size_t i) {

@@ -32,6 +32,8 @@ void start_kernel(uint32_t entry, uint32_t info) __attribute__((noreturn));
 
 extern uint8_t  boot_drive;      /* the CD drive's BIOS number */
 extern uint32_t bi_pvd_lba;      /* where the CD's volume descriptor is */
+extern uint8_t  from_usb;        /* (Ed11 V2) 1: this "CD" is a USB stick, with 512-byte sectors */
+extern uint8_t  live;            /* 1: leave the PC's own disks alone */
 
 /* ---------- Memory the loader uses ----------
    All below 1 MiB, which Crimson OS keeps to itself (pmm.c), so anything left
@@ -42,13 +44,14 @@ extern uint32_t bi_pvd_lba;      /* where the CD's volume descriptor is */
 #define MB_MMAP_MAX    128       /* entries (24 bytes each: to 0x10D00) */
 #define MB_MODS_ADDR   0x10E00   /* the module list (16 bytes each) */
 #define MB_NAME_ADDR   0x11000   /* the loader's name, then the module names */
+#define MB_CMD_ADDR    0x11F00   /* (Ed11 V2) the kernel's command line */
 #define E820_ADDR      0x12000   /* one memory map entry from the BIOS */
 #define DAP_ADDR       0x12100   /* a disk address packet (CD reads) */
 #define SCRATCH_ADDR   0x13000   /* 8 KB: the start of the kernel file */
 #define VBE_INFO_ADDR  0x16000   /* the graphics card's VBE information (512 bytes) */
 #define VBE_MODE_ADDR  0x16200   /* one screen mode's details (256 bytes) */
 #define DISK_BUF_ADDR  0x20000   /* CD sectors arrive here first ... */
-#define DISK_BUF_SECTS 16        /* ... up to 16 of them (32 KB) */
+#define DISK_BUF_SECTS 31        /* ... up to 31 of them (62 KB; 124 of a stick's sectors, and a BIOS takes at most 127) */
 #define SECTOR         2048      /* bytes in a CD sector */
 
 #define SEG(a) ((uint16_t)((uint32_t)(a) >> 4))    /* real-mode segment ... */
@@ -265,10 +268,10 @@ static void cd_read_sectors(uint32_t lba, uint32_t count) {
         volatile struct dap *d = (volatile struct dap *)DAP_ADDR;
         d->size = 0x10;
         d->zero = 0;
-        d->count = (uint16_t)count;
+        d->count = (uint16_t)(from_usb ? count * 4 : count);
         d->off = OFF(DISK_BUF_ADDR);
         d->seg = SEG(DISK_BUF_ADDR);
-        d->lba = lba;
+        d->lba = from_usb ? (uint64_t)lba * 4 : lba;
         struct bios_regs r = {0};
         r.eax = 0x4200;
         r.edx = boot_drive;
@@ -277,11 +280,11 @@ static void cd_read_sectors(uint32_t lba, uint32_t count) {
         bios_int(0x13, &r);
         if (!(r.eflags & CARRY)) return;
         if (attempt == 2) {
-            print("\nCD read failed at sector ");
+            print(from_usb ? "\nUSB stick: read failed at sector " : "\nCD read failed at sector ");
             print_dec(lba);
             print(", BIOS error ");
             print_hex((r.eax >> 8) & 0xFF);
-            fail("the CD couldn't be read");
+            fail(from_usb ? "the USB stick couldn't be read" : "the CD couldn't be read");
         }
         struct bios_regs reset = {0};       /* reset the drive and try again */
         reset.edx = boot_drive;
@@ -541,9 +544,27 @@ static uint32_t room_after(const struct mb_mmap_entry *map, uint32_t n, uint32_t
     return sum > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)sum;
 }
 
+/* (Ed11 V2) Keys while it loads, which can take minutes from a slow stick:
+   N: without the AI's files (also halfway), Q: without the sound card. */
+static bool skip_ai, no_sound;
+static void look_at_keys(void) {
+    for (int i = 0; i < 16; i++) {
+        struct bios_regs r = {0};
+        r.eax = 0x0100;                                  /* is there a key? */
+        bios_int(0x16, &r);
+        if (r.eflags & 0x40) return;                     /* (the zero flag: no) */
+        r = (struct bios_regs){0};
+        bios_int(0x16, &r);                              /* take it */
+        char c = (char)(r.eax & 0xDF);                   /* (small letters as capitals) */
+        if (c == 'N') skip_ai = true;
+        if (c == 'Q' && !no_sound) { no_sound = true; print("\n  (without the sound card)\n"); }
+    }
+}
+
 /* Copies a file from the CD to `dest`, showing how far it's got. Updates
-   the percentage only when it changes (each update is a trip to the BIOS). */
-static void load_with_progress(const struct iso_file *f, const char *label, uint32_t dest) {
+   the percentage only when it changes (each update is a trip to the BIOS).
+   False if it was skipped on the way. */
+static bool load_with_progress(const struct iso_file *f, const char *label, uint32_t dest, bool required) {
     const uint32_t step = 1024 * 1024;                   /* 1 MB at a time */
     int shown = -1;
     for (uint32_t done = 0; ; ) {
@@ -559,7 +580,9 @@ static void load_with_progress(const struct iso_file *f, const char *label, uint
             print("%");
             shown = pct;
         }
-        if (done == f->size) break;
+        if (done == f->size) return true;
+        look_at_keys();
+        if (skip_ai && !required) return false;
         uint32_t len = f->size - done < step ? f->size - done : step;
         cd_read(f->lba, done, (void *)(uintptr_t)(dest + done), len);
         done += len;
@@ -588,6 +611,8 @@ static uint32_t load_modules(const struct mb_mmap_entry *map, uint32_t map_n, ui
             if (m->required) { print(m->path); fail(" isn't on the CD"); }
             continue;                                   /* e.g. a CD without the AI */
         }
+        look_at_keys();
+        if (skip_ai && !m->required) { print("  "); print(m->name); print(": skipped\n"); continue; }
         uint32_t at = find_room(map, map_n, cursor, f.size);
         if (at && !m->required && room_after(map, map_n, at + f.size) < KEEP_FREE) at = 0;
         if (at == 0) {
@@ -600,7 +625,7 @@ static uint32_t load_modules(const struct mb_mmap_entry *map, uint32_t map_n, ui
             continue;
         }
 
-        load_with_progress(&f, m->name, at);
+        if (!load_with_progress(&f, m->name, at, m->required)) { print("  skipped\n"); continue; }
         print("  (");
         print_dec(f.size >> 10);
         print(" KB at ");
@@ -851,6 +876,7 @@ _Static_assert(sizeof(struct multiboot_info) == 120, "Multiboot info must match 
 _Static_assert(sizeof(struct bios_regs) == 36, "stage2.s's REGS_SIZE must match");
 
 #define MB_FLAG_MEM  (1u << 0)
+#define MB_FLAG_CMD  (1u << 2)
 #define MB_FLAG_MODS (1u << 3)
 #define MB_FLAG_MMAP (1u << 6)
 #define MB_FLAG_NAME (1u << 9)
@@ -879,6 +905,7 @@ static void basic_memory(const struct mb_mmap_entry *map, uint32_t n, uint32_t *
 
 void loader_main(void) {
     print("Stage 2: 32-bit protected mode.\n");
+    if (live) print("Starting from a USB stick: this PC's own disks are left alone.\n");
 
     const char *how = enable_a20();
     if (!how) fail("couldn't switch on the A20 line");
@@ -912,7 +939,7 @@ void loader_main(void) {
     static const char name[] = "Crimson OS loader";
     char *strings = (char *)MB_NAME_ADDR;
     memcpy(strings, name, sizeof name);
-    print("Files:\n");
+    print("Files (press N to start without the AI, Q to start without the sound card):\n");
     struct mb_module *mods = (struct mb_module *)MB_MODS_ADDR;
     uint32_t mods_n = load_modules(map, map_n, page_up(kernel_end), mods, strings + sizeof name);
 
@@ -928,6 +955,15 @@ void loader_main(void) {
     mbi->mods_addr = MB_MODS_ADDR;
     mbi->boot_loader_name = MB_NAME_ADDR;
     mbi->flags = MB_FLAG_MEM | MB_FLAG_MODS | MB_FLAG_MMAP | MB_FLAG_NAME;
+    /* What the kernel should know, as words (memmap_option): "usb": it then leaves
+       the PC's own disks alone; "noai", "nosound": you skipped them. */
+    char *words = (char *)MB_CMD_ADDR;
+    words[0] = 0;
+    if (live)     { memcpy(words, "usb ", 5); words += 4; }
+    if (skip_ai)  { memcpy(words, "noai ", 6); words += 5; }
+    if (no_sound) { memcpy(words, "nosound ", 9); }
+    mbi->cmdline = MB_CMD_ADDR;
+    mbi->flags |= MB_FLAG_CMD;
 
     struct screen s;
     if (choose_screen(&s)) {

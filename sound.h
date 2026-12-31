@@ -16,6 +16,9 @@ bool sound_init(void);                          /* at boot, after pci_init */
 bool sound_ready(void);
 const char *sound_card(void);                   /* e.g. "Intel HD Audio, codec 1af4:0022" */
 int  sound_outputs(void);                       /* sockets it plays through */
+void sound_show_outputs(void);                       /* (Ed11 V2) the shell's `sound outputs`, `sound test`, `sound use <n>` */
+void sound_test_outputs(void);
+bool sound_use_output(int n);
 int  sound_volume(void);                        /* 0-100 */
 void sound_set_volume(int v);
 

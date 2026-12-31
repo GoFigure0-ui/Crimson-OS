@@ -20,6 +20,7 @@
 #include "mouse.h"
 #include "timer.h"
 #include "string.h"
+#include "thread.h"
 
 #define MAX_MICE 2
 #define REQ_GET_DESCRIPTOR 0x06
@@ -47,7 +48,6 @@ struct mouse {
 };
 
 static struct mouse mice[MAX_MICE];
-static volatile size_t mouse_count = 0;
 static bool polling = false;
 
 /* ---------- Reading the report descriptor ---------- */
@@ -136,7 +136,10 @@ static bool parse(struct mouse *m, const uint8_t *d, size_t len) {
         i += 1 + (size_t)size;
     }
     m->report_id = chosen_id;
-    return m->x.found && m->y.found && m->x.size <= 32 && m->y.size <= 32;
+    /* (Ed11 V2) A report is at most 64 bytes: a field said to be past that isn't read. */
+    if (m->buttons.found && m->buttons.offset + m->buttons.size > 512) m->buttons.size = 0;
+    if (m->wheel.found && (m->wheel.size > 32 || m->wheel.offset + m->wheel.size > 512)) m->wheel.found = false;
+    return m->x.found && m->y.found && m->x.size <= 32 && m->y.size <= 32 && m->x.offset + m->x.size <= 512 && m->y.offset + m->y.size <= 512;
 }
 
 /* ---------- Reading reports ---------- */
@@ -170,8 +173,9 @@ static void handle_report(struct mouse *m, const uint8_t *r) {
 }
 
 static void usbmouse_poll(void) {
-    for (size_t i = 0; i < mouse_count; i++) {
+    for (size_t i = 0; i < MAX_MICE; i++) {
         struct mouse *m = &mice[i];
+        if (!m->dev) continue;
         uint8_t report[64];
         memset(report, 0, sizeof report);
         if (m->dev->hc->int_poll(m->dev->hc, m->pipe, report)) handle_report(m, report);
@@ -180,7 +184,9 @@ static void usbmouse_poll(void) {
 
 /* ---------- Taking the device ---------- */
 bool usbmouse_probe(struct usb_device *dev, const uint8_t *cfg, size_t len) {
-    if (mouse_count >= MAX_MICE) return false;
+    struct mouse *slot = NULL;
+    for (int i = 0; i < MAX_MICE && !slot; i++) if (!mice[i].dev) slot = &mice[i];
+    if (!slot) return false;
 
     /* Find a HID interface (class 3) that isn't a keyboard, its HID
        descriptor (which says how long the report descriptor is) and its
@@ -227,11 +233,10 @@ bool usbmouse_probe(struct usb_device *dev, const uint8_t *cfg, size_t len) {
 
             int pipe = dev->hc->int_start(dev->hc, dev, ep & 0x0F, max_packet, max_packet);
             if (pipe < 0) return false;
-            m.dev = dev;
             m.pipe = pipe;
-            mice[mouse_count] = m;
+            *slot = m;
             __asm__ volatile ("" ::: "memory");
-            mouse_count++;             /* only now can the poller see it */
+            slot->dev = dev;           /* only now can the poller see it */
             dev->in_use = true;
             dev->kind = m.x.relative ? "mouse" : "tablet";
             mouse_register(m.x.relative ? (m.wheel.found ? "USB mouse with wheel" : "USB mouse")
@@ -241,4 +246,17 @@ bool usbmouse_probe(struct usb_device *dev, const uint8_t *cfg, size_t len) {
         }
     }
     return false;
+}
+
+/* (Ed11 V2) It was pulled out: its buttons are let go. */
+void usbmouse_remove(const struct usb_device *dev) {
+    for (int i = 0; i < MAX_MICE; i++) {
+        struct mouse *m = &mice[i];
+        if (m->dev != dev) continue;
+        uint64_t f = irq_save();
+        m->dev = NULL;
+        mouse_moved(0, 0, 0, 0);
+        irq_restore(f);
+        dev->hc->int_stop(dev->hc, m->pipe);
+    }
 }

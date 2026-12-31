@@ -78,6 +78,10 @@ static bool load(void) {
     if (b->loaded) return true;
     uint32_t start, end;
     if (!memmap_module_find(b->module, &start, &end)) {
+        if (memmap_option("noai")) {           /* (Ed11 V2) */
+            kprint("Crimson OS was started without the AI (N was pressed while it loaded). Restart to have it.\n");
+            return false;
+        }
         kprint("The AI model for '"); kprint(b->what);
         kprint("' isn't loaded: either this CD was built without it, or\n"
                "the computer has too little memory (both models need about 1 GB).\n");

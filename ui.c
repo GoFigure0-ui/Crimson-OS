@@ -131,6 +131,39 @@ void ui_boot_start(void) {
     gfx_text((sw - (int)(sizeof hint - 1) * FONT_W) / 2, sh - 2 * FONT_H, hint, 0x5F5E5A, C_BG, 0);
 }
 
+static const char *volatile step = "";
+static volatile uint32_t step_since;
+static void draw_step(const char *what, uint32_t seconds) {
+    char line[48];
+    int n = 0, y = tagline_y + 3 * FONT_H;
+    while (what[n] && n < 32) { line[n] = what[n]; n++; }
+    if (seconds) {
+        line[n++] = ' ';
+        if (seconds >= 100) line[n++] = (char)('0' + seconds / 100 % 10);
+        if (seconds >= 10) line[n++] = (char)('0' + seconds / 10 % 10);
+        line[n++] = (char)('0' + seconds % 10);
+        line[n++] = ' '; line[n++] = 's';
+    }
+    line[n] = '\0';
+    gfx_fill(0, y, sw, FONT_H, C_BG);
+    gfx_text((sw - n * FONT_W) / 2, y, line, 0x5F5E5A, C_BG, 0);
+}
+/* From the timer: a step that takes long counts its seconds. If they stop too, it's not
+   just the step but the whole PC that hangs. */
+static void step_tick(void) {
+    uint32_t t = timer_ticks() - step_since;
+    if (step[0] && t >= 4 * TIMER_HZ && t % TIMER_HZ == 0) draw_step(step, t / TIMER_HZ);
+}
+void ui_boot_step(const char *what) {
+    static bool ticking;
+    if (!on) return;
+    step = "";
+    draw_step(what, 0);
+    step_since = timer_ticks();
+    step = what;
+    if (!ticking) ticking = timer_on_tick(step_tick);
+}
+
 /* Keep the boot screen up for at least 7.2 seconds in all, so it can be
    enjoyed (and S held for safe mode). */
 void ui_boot_wait(void) {

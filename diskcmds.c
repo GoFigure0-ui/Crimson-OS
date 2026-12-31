@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include "diskcmds.h"
 #include "ata.h"
+#include "memmap.h"
 #include "console.h"
 #include "string.h"
 #include "security.h"
@@ -54,7 +55,8 @@ void cmd_disk_list(const char *args) {
             kprint(", ");
             kprint_dec(d->sectors / 2048);  /* 2048 sectors = 1 MiB */
             kprint(" MiB");
-            if (d == first) kprint("  <- used by the disk commands");
+            if (memmap_from_usb()) kprint("  (left alone: Crimson OS runs from a USB stick)");   /* (Ed11 V2) */
+            else if (d == first) kprint("  <- used by the disk commands");
         }
         kputc('\n');
     }

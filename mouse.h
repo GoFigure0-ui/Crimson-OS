@@ -16,6 +16,8 @@
 void mouse_register(const char *kind);
 /* A relative mouse: moved by dx, dy (y grows downwards). */
 void mouse_moved(int dx, int dy, uint8_t buttons, int wheel);
+/* (Ed11 V2) The keyboard as a mouse (hotkeys.c); its button is its own. */
+void mouse_keys(int dx, int dy, uint8_t buttons);
 /* An absolute one (a tablet): x out of 0..max_x, y out of 0..max_y. */
 void mouse_moved_to(uint32_t x, uint32_t max_x, uint32_t y, uint32_t max_y, uint8_t buttons, int wheel);
 

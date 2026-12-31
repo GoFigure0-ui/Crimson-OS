@@ -1374,7 +1374,7 @@ Edition 11 is the Desktop edition. Its plan and the user's drawings are in `plan
 
 **`play`** can now play a whole folder (`play /songs`), pauses at once, and takes n and b for the next song and back. Back goes to the start of the song, or to the one before in its first three seconds. When a second song starts, the first one pauses. The songs still have to be `.wav`, and `play` still runs in a terminal: closing that stops the music, also when it was started with `bg` (such a terminal couldn't be closed before). File names can't have spaces in Crimson OS, so a `_` in one is shown as a space.
 
-**Getting songs in:** the Browser and `fetch` still keep only the first 4 MB of a file. That's about 20 seconds of a CD-quality `.wav`, or 3 minutes in mono at 22,050 Hz and 8 bits. Bigger downloads and MP3 come in the next version.
+**Getting songs in:** the Browser and `fetch` still keep only the first 4 MB of a file. That's about 20 seconds of a CD-quality `.wav`, or 3 minutes in mono at 22,050 Hz and 8 bits. Bigger downloads and MP3 come in a later version.
 
 **How it works** (`sound.c`): each band is a filter in whole numbers (`tools/mkeq.py` works them out while building). A new setting comes in gradually, so it doesn't click. When the bands together would be too loud, a limiter turns everything down instead of letting it crackle. The levels are only measured while a program looks at them.
 
@@ -1389,3 +1389,38 @@ Edition 11 is the Desktop edition. Its plan and the user's drawings are in `plan
 - Two songs at once: the recording has only the second one, until the first is told to go on.
 - By ear, by the user in UTM: no crackling, also while moving the sliders fast during `tune`.
 - Not on a real PC.
+
+## Crimson OS on a USB stick (Edition 11 V2)
+
+There's now an image for USB sticks (`make usb` makes `crimson-usb.img`), started by Crimson OS's own loader. It's for PCs that start the older way ("BIOS" or "legacy"), with a 64-bit processor.
+
+**The PC's own disks are left alone.** When Crimson OS started from a stick, the kernel refuses every read and write of the disks inside the PC, in the one place they all go through (`ata.c`). `disks` still lists them. `format yes` only erases your files in memory, and a blank disk isn't set up by itself any more. From a CD, nothing has changed.
+
+**Your files are kept in memory**, up to 256 MB (an eighth of the free memory), and are gone when you switch off. That also goes for your settings and installed programs.
+
+**Making the stick** erases everything on it: write `crimson-usb.img` to the whole stick, not to a partition or as a file. Don't use the ISO for this: it starts from a stick too, but if the PC shows the stick as a CD, Crimson OS uses the PC's disk. How it works is in `boot/README.md`.
+
+**The first start on a real PC** (28 December 2026, an Intel Atom N2800 from about 2012) got to the desktop, and showed what was missing. Since then:
+
+- **Skip the AI:** press N while it loads (it took quite a while on that PC), or Q to leave out the sound card.
+- **USB devices can come and go.** They were only looked for once, at the start. Now a thread looks twice a second (devices behind a hub: once a second).
+- **A mouse plugged into a keyboard** works, and so should receivers for a wireless pair: that's one USB device which is both, and Crimson OS stopped looking after the keyboard. `usb` lists what such a device says it is.
+- **The desktop works without a mouse.** `keys` lists the shortcuts: Alt+Tab for the next window, Alt+Space for the menu, Alt+arrows to move the pointer, Alt+Enter to click, Alt+F4, F9 and F10 to close, minimize and maximize.
+- **The start screen says what it's busy with**, because the start hung once on that PC, with the sound card switched on in the BIOS. See below for the likely cause. PCI devices are now also told not to interrupt before anything else, and finding out what's on the sound card has a time limit.
+
+**The second try** (test 2, the same day): the mouse, the shortcuts and a start with the sound card on all worked, but nothing was heard. Since then:
+
+- **Every sound chip is used.** A PC can have two, one for its jacks and one for HDMI; Crimson OS took the first that had any output. Now it plays on the jacks and speakers that are really there, on every chip.
+- **`sound outputs`** lists them, **`sound test`** plays on each by itself (one beep on the first, two on the second), and **`sound use <number>`** picks one until the next start.
+- **Starting after a restart:** the PC sometimes hung at "USB". The likely cause, not proven: until it's told to stop, the BIOS plays a PS/2 keyboard and mouse with the USB ones, behind Crimson OS's back, and USB was taken from it in an order that can freeze the PC. Now the USB 1.1 controllers come first, then the USB 2.0 one, all before anything else looks for a keyboard; and `reboot` gives USB back to the BIOS, stops every device and resets the whole PC. (So the first hang was probably this too, not the sound card's interrupt.)
+- **The Intel 82574L network card**, which that PC has. In test 4 it was found but saw no cable: what talks to the cable is a chip of its own on a real card, and has to be started. `net` now says what it sees, and a cable can be plugged in at any time.
+
+**The third try** (test 4, 30 December): the first sound on a real PC, from the green jack at the back; it had indeed been playing to the HDMI chip. Several restarts in a row worked.
+
+**The fourth try** (test 5, the same day): `tune` plays from the green jack. The network saw no cable at first, but that was a dead wall port: on one that works, the PC got an address, reached the internet, and opened **Crimson OS's first web page on a real PC** (`http://example.com`). The firewall kept out what else is said on a real network.
+
+**No sound over HDMI:** the HDMI sound chip is found, but the graphics chip also has to be told to send sound along with the picture, and Crimson OS has no driver for it (it uses the picture the BIOS set up).
+
+**Not yet:** keeping files on the stick; PCs that only start with UEFI; keyboards and mice on USB 3 controllers; Wi-Fi. On processors without a built-in random number generator (RDRAND, from about 2012 on), `https` pages don't load, because Crimson OS doesn't make keys it can't trust.
+
+**Checked** on the real PC above, as told there (test 5 is this version), and in QEMU: a stick on USB 2.0 with a USB 1.1 keyboard, on a machine like a 2010 PC with 4 and 8 GB; IDE and SATA disks that were blank or held files, byte for byte the same afterwards, also after `format yes` and `secwrite`, and when the PC shows the stick as a CD; the CD; the GRUB image on a stick; a 1024 x 768 screen.

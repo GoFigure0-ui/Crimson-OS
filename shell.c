@@ -4,8 +4,11 @@
 
 #include "memcmds.h"
 #include "crash.h"
+#include "pci.h"
+#include "ehci.h"
 #include "pcicmds.h"
 #include "usbcmds.h"
+#include "hotkeys.h"
 #include "diskcmds.h"
 #include "fscmds.h"
 #include "memmap.h"
@@ -174,13 +177,28 @@ static void cmd_shutdown(const char *args) {
 
 static void cmd_reboot(const char *args) {
     while (*args == ' ') args++;
+    if (strcmp(args, "safe") == 0 && memmap_from_usb()) {     /* (Ed11 V2) nothing would remember it */
+        kprint("From a USB stick: type 'reboot', then hold S while Crimson OS starts.\n");
+        return;
+    }
     if (strcmp(args, "safe") == 0) { security_request_safe(); kprint("The next start will be in safe mode.\n"); }
     else if (*args) { kprint("usage: reboot   or   reboot safe\n"); return; }
     save_files();
     kprint("Rebooting...\n");
     __asm__ volatile ("cli");
 
-    /* 1. Ask the keyboard controller to pulse the CPU reset line, if there
+    /* (Ed11 V2) This order: on a real PC the keyboard controller may reset only the CPU, and the next
+       start then finds the USB and sound controllers still at work.
+       1. No device goes on using memory; then the chipset's reset register (port 0xCF9), found on
+          most PCs: everything starts afresh. */
+    ehci_give_back();
+    pci_all_quiet();
+    outb(0xCF9, 0x02);
+    for (volatile int i = 0; i < 100000; i++) { }
+    outb(0xCF9, 0x06);                /* "full reset", now */
+    for (volatile int i = 0; i < 50000000; i++) { }
+
+    /* 2. Ask the keyboard controller to pulse the CPU reset line, if there
           is one (reads of 0xFF mean nothing is there). Wait for it to be
           ready, but not forever. */
     if (inb(0x64) != 0xFF) {
@@ -188,11 +206,6 @@ static void cmd_reboot(const char *args) {
         outb(0x64, 0xFE);
         for (volatile int i = 0; i < 1000000; i++) { }  /* give it a moment */
     }
-
-    /* 2. The chipset's reset register (port 0xCF9), found on most PCs. */
-    outb(0xCF9, 0x02);
-    outb(0xCF9, 0x06);                /* "full reset", now */
-    for (volatile int i = 0; i < 1000000; i++) { }
 
     /* 3. Last resort: load an empty IDT and cause an interrupt. The CPU
           can't find any handler, not even for the resulting double fault,
@@ -465,6 +478,7 @@ static const struct command commands[] = {
     { "firewall", "what the firewall lets in, and what it has blocked", cmd_firewall },
     { "HARDWARE COMMANDS", NULL, NULL},
     { "pci",    "list the devices on the PCI bus",   cmd_pci_list },
+    { "keys", "use the desktop without a mouse: the shortcuts", cmd_keys },   /* (Ed11 V2) */
     { "usb",    "list USB controllers and devices",  cmd_usb_list },
     { "mouse",  "show the mouse, where the pointer is and the buttons", cmd_mouse },
 };

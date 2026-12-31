@@ -63,10 +63,36 @@ static void save_loader_name(void) {
 
 const char *memmap_loader_name(void) { return loader_name; }
 
+/* (Ed11 V2) The kernel's command line: words from the loader (or grub.cfg), like
+   "usb". Copied at once, like the name. */
+#define MB_FLAG_CMD (1 << 2)
+static char command_line[128];
+static bool from_usb;
+static void save_command_line(void) {
+    if (!(info->flags & MB_FLAG_CMD) || !info->cmdline) return;
+    const char *s = (const char *)(uintptr_t)info->cmdline;
+    size_t i = 0;
+    for (; s[i] && i < sizeof command_line - 1; i++) command_line[i] = s[i];
+    command_line[i] = '\0';
+    from_usb = memmap_option("usb");
+}
+bool memmap_option(const char *word) {
+    for (const char *p = command_line; *p; ) {
+        const char *w = word;
+        while (*w && *p == *w) { p++; w++; }
+        if (!*w && (!*p || *p == ' ')) return true;
+        while (*p && *p != ' ') p++;
+        while (*p == ' ') p++;
+    }
+    return false;
+}
+bool memmap_from_usb(void) { return from_usb; }
+
 bool memmap_init(uint32_t magic, uint32_t info_addr) {
     if (magic != MULTIBOOT_BOOTLOADER_MAGIC) return false;
     info = (const struct multiboot_info *)(uintptr_t)info_addr;
     save_loader_name();
+    save_command_line();
     return (info->flags & MB_FLAG_MMAP) != 0;
 }
 

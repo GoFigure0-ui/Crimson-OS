@@ -32,6 +32,17 @@ bi_file_lba:    .long 0          /* first CD sector (2 KB each) of loader.bin */
 bi_file_len:    .long 0          /* its length in bytes */
 bi_checksum:    .long 0          /* (unused) */
     .org 64                      /* bytes 24-63: reserved */
+/* (Ed11 V2) From a USB stick, boot/mbr.s loads us instead of the BIOS, and
+   sets this to 1: its sectors are 512 bytes, so 4 to each of the CD's. */
+.global from_usb
+from_usb:       .byte 0
+/* 1: tell Crimson OS to leave the PC's own disks alone. mbr.s sets it too; in the
+   image for sticks it's always 1 (tools/mkusb.py), because a BIOS may show a stick
+   as a CD, and then mbr.s never runs. */
+.global live
+live:           .byte 0
+    .org 68
+                .ascii "MYL1"    /* so mbr.s can tell it's really us */
 
 start1:
     /* Some BIOSes jump to 07C0:0000 rather than 0000:7C00. Both are the
@@ -62,7 +73,7 @@ start1:
 
     mov bi_file_lba, %eax
     inc %eax
-    mov %eax, dap_lba
+    mov %eax, next_lba
     movw $(0x8400 >> 4), dap_seg /* stage 2 goes to 0840:0000 = 0x8400 */
 
     /* Read them, 16 sectors (32 KB) at a time, with INT 13h function 42h:
@@ -74,7 +85,15 @@ read_loop:
     jbe 2f
     mov $16, %eax
 2:  mov %ax, chunk
-    mov %ax, dap_count
+    movzwl %ax, %eax
+    mov next_lba, %ebx
+    cmpb $0, from_usb
+    je 9f
+    shl $2, %eax                 /* a stick: 4 times as many, 4 times as far */
+    shl $2, %ebx
+9:  mov %ax, dap_count
+    mov %ebx, dap_lba
+    movl $0, dap_lba + 4
     movw $0, dap_off
     mov $dap, %si
     mov boot_drive, %dl
@@ -83,7 +102,7 @@ read_loop:
     jc disk_error
 
     movzwl chunk, %eax
-    add %eax, dap_lba            /* next sector to read */
+    add %eax, next_lba           /* next sector to read */
     shl $7, %ax                  /* chunk x 2048 bytes / 16 = segment step */
     add %ax, dap_seg
     movzwl chunk, %eax
@@ -257,6 +276,7 @@ boot_drive:     .byte 0
 chunk:          .word 0
 .align 4
 sectors_left:   .long 0
+next_lba:       .long 0          /* in CD sectors, also from a stick */
 
 /* The "disk address packet" INT 13h function 42h reads from. */
 dap:            .byte 0x10, 0    /* its size, then a zero */
@@ -266,7 +286,7 @@ dap_seg:        .word 0          /* ... and segment */
 dap_lba:        .long 0, 0       /* first sector (64-bit) */
 
 msg_hello:      .asciz "Crimson OS loader\n"
-msg_disk_error: .asciz "Couldn't read the CD. BIOS error "
+msg_disk_error: .asciz "Couldn't read the CD or USB stick. BIOS error "
 msg_no_stage2:  .asciz "loader.bin has no stage 2 (was the CD built with -boot-info-table?)\n"
 msg_bad_stage2: .asciz "Stage 2 didn't load completely.\n"
 .global msg_newline

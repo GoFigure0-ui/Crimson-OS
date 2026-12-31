@@ -9,6 +9,7 @@
 #include "fs.h"
 #include "console.h"
 #include "string.h"
+#include "memmap.h"
 #include "timer.h"
 #include "heap.h"
 #include "security.h"
@@ -247,7 +248,8 @@ void cmd_fs_save(const char *args) {
 void cmd_fs_format(const char *args) {
     if (!security_shell_typed("format")) return;          /* (Ed9 V3.1) never from a script */
     if (strcmp(args, "yes") != 0) {
-        kprint("This erases every file on the disk. Type 'format yes' to go ahead.\n");
+        if (memmap_from_usb()) kprint("This erases your files in memory, never this PC's own disks. Type 'format yes' to go ahead.\n");
+        else kprint("This erases every file on the disk. Type 'format yes' to go ahead.\n");
         return;
     }
     enum fs_result r = fs_format();

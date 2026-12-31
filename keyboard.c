@@ -10,6 +10,7 @@
 #include "isr.h"
 #include "io.h"
 #include "console.h"
+#include "hotkeys.h"
 
 #define KBD_DATA    0x60
 #define KBD_STATUS  0x64
@@ -69,6 +70,22 @@ static void keyboard_irq(struct registers *regs) {
     uint8_t sc = inb(KBD_DATA);  /* must read it, or no further IRQs arrive */
 
     if (sc == SC_EXTENDED) { extended = true; return; }
+    if (sc == 0xAA && !extended && !shift) {   /* (Ed11 V2) not Shift let go but "I've just been plugged in": nothing is held */
+        alt = ctrl = false;
+        hotkey_key(HK_NONE, false, false, false);
+        return;
+    }
+    /* (Ed11 V2) The shortcuts see each key first. */
+    {
+        uint8_t k = sc & 0x7F;
+        bool down = !(sc & 0x80);
+        if (extended ? k == 0x5B || k == 0x5C : false) { extended = false; hotkey_key(HK_WINDOWS, down, false, false); return; }
+        if (k == SC_ALT && !down) hotkey_key(HK_NONE, false, false, false);
+        enum hotkey h = extended ? (k == SC_EXT_UP ? HK_UP : k == SC_EXT_DOWN ? HK_DOWN : k == SC_EXT_LEFT ? HK_LEFT : k == SC_EXT_RIGHT ? HK_RIGHT : k == 0x1C ? HK_ENTER : HK_OTHER)
+                                 : (k == 0x0F ? HK_TAB : k == 0x39 ? HK_SPACE : k == 0x1C ? HK_ENTER : k == 0x3E ? HK_F4 : k == 0x43 ? HK_F9 : k == 0x44 ? HK_F10 : HK_OTHER);
+        bool modifier = k == SC_ALT || k == SC_CTRL || (!extended && (k == SC_LSHIFT || k == SC_RSHIFT));
+        if (!modifier && !(extended && k == SC_LSHIFT) && hotkey_key(h, down, alt, shift)) { extended = false; return; }
+    }
     if (extended) {
         extended = false;
         if ((sc & 0x7F) == SC_CTRL) { ctrl = !(sc & 0x80); return; }   /* right Ctrl */

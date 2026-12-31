@@ -101,8 +101,13 @@ static volatile uint32_t *rirb;           /* two words per answer */
 static unsigned corb_n, rirb_n, corb_wp, rirb_rp;
 static bool immediate;                    /* the CORB didn't answer: one at a time instead */
 
+/* (Ed11 V2) Finding out what's on the card takes a moment in QEMU, but a real card that answers slowly, or
+   not at all, could keep the PC waiting for minutes at the boot screen. So there's an end to it. */
+static uint32_t give_up_at;
+static bool gave_up;
 static bool cmd(uint32_t verb, uint32_t *resp) {
     *resp = 0;
+    if (gave_up || (int32_t)(timer_ticks() - give_up_at) >= 0) { gave_up = true; return false; }
     if (immediate) {
         if (!wait_for(ICIS, 16, 1, 0, 20)) return false;
         w16(ICIS, 2);                                 /* (clear "answer ready") */
@@ -177,10 +182,13 @@ static bool rings_start(void) {
 enum { W_OUT = 0, W_IN = 1, W_MIXER = 2, W_SELECTOR = 3, W_PIN = 4 };
 struct widget { uint8_t nid, type, nconn; uint32_t caps, pincaps, config; uint8_t conn[16]; };
 static struct widget widgets[MAX_W];
-static int nwidgets, codec_addr = -1, afg;
+static int nwidgets, afg;
 static uint32_t afg_out_amp, afg_in_amp;
 static char card_name[64] = "none";
-static int outputs;                                    /* pins set up to play */
+static int outputs;                                    /* pins that play */
+/* (Ed11 V2) Every output found, on every chip: a PC can have two (the jacks', and the graphics card's for HDMI). */
+static struct out { uint8_t codec, pin, dac; bool digital, on; uint32_t vendor, config, pincaps; } outs[12];
+static int nouts;
 
 static struct widget *widget_of(int nid) {
     for (int i = 0; i < nwidgets; i++) if (widgets[i].nid == nid) return &widgets[i];
@@ -210,9 +218,10 @@ static void read_connections(int c, struct widget *w) {
 }
 
 /* A path from widget nid back to a DAC: path[0] = nid ... path[len-1] = the DAC. */
+static int steps_left;                    /* (Ed11 V2) wrong answers can look like a maze with millions of ways */
 static bool find_dac(int nid, int depth, uint8_t *path, int *len) {
     struct widget *w = widget_of(nid);
-    if (!w || depth > 5) return false;
+    if (!w || depth > 5 || --steps_left < 0) return false;
     path[depth] = (uint8_t)nid;
     if (w->type == W_OUT) { *len = depth + 1; return true; }
     if (depth > 0 && w->type != W_MIXER && w->type != W_SELECTOR) return false;
@@ -232,16 +241,18 @@ static void amp_on(int c, struct widget *w, bool output, int index) {
     verb(c, w->nid, 0x3, payload);
 }
 
-static bool setup_codec(int c) {
+/* Reads one chip, and opens the way from its DACs to all its outputs. */
+static void setup_codec(int c) {
     uint32_t vendor = param(c, 0, 0x00);
-    if (!vendor) return false;
+    if (!vendor) return;
     uint32_t sub = param(c, 0, 0x04);
     int start = (int)((sub >> 16) & 0xFF), count = (int)(sub & 0xFF);
     afg = 0;
     for (int n = start; n < start + count; n++)
         if ((param(c, n, 0x05) & 0xFF) == 1) { afg = n; break; }
-    if (!afg) return false;
+    if (!afg) return;
     verb(c, afg, 0x705, 0);                           /* the group: fully on (D0) */
+    timer_sleep_ms(20);                               /* (Ed11 V2: a real one needs a moment to wake up) */
     afg_out_amp = param(c, afg, 0x12);
     afg_in_amp = param(c, afg, 0x0D);
     sub = param(c, afg, 0x04);
@@ -260,43 +271,66 @@ static bool setup_codec(int c) {
         read_connections(c, w);
         if (w->caps & (1u << 10)) verb(c, n, 0x705, 0);   /* (each part that can sleep: awake) */
     }
+    timer_sleep_ms(20);
 
-    /* Each output pin that's really there (line out, speaker,
-       headphones; anything output-capable if none says so). */
-    outputs = 0;
-    for (int pass = 0; pass < 2 && !outputs; pass++)
-        for (int i = 0; i < nwidgets; i++) {
-            struct widget *pin = &widgets[i];
-            if (pin->type != W_PIN || !(pin->pincaps & (1u << 4))) continue;
-            uint32_t connect = pin->config >> 30, device = (pin->config >> 20) & 0xF;
-            if (pass == 0 && (connect == 1 || device > 2)) continue;
-            uint8_t path[8];
-            int len = 0;
-            if (!find_dac(pin->nid, 0, path, &len)) continue;
-            for (int k = 0; k < len; k++) {
-                struct widget *w = widget_of(path[k]);
-                if (k + 1 < len && w->nconn > 1 && w->type != W_MIXER)   /* this step's input: the next one */
-                    for (int j = 0; j < w->nconn; j++) if (w->conn[j] == path[k + 1]) { verb(c, w->nid, 0x701, (uint32_t)j); break; }
-                if (w->caps & (1u << 2)) amp_on(c, w, true, 0);
-                if (w->type == W_MIXER && (w->caps & (1u << 1)) && k + 1 < len)
-                    for (int j = 0; j < w->nconn; j++) if (w->conn[j] == path[k + 1]) amp_on(c, w, false, j);
-            }
-            verb(c, pin->nid, 0x707, 0x40 | (((pin->config >> 20) & 0xF) == 2 ? 0x80 : 0));   /* out (+ headphone drive) */
-            if (pin->pincaps & (1u << 16)) verb(c, pin->nid, 0x70C, 2);                      /* external amplifier on */
-            struct widget *dac = widget_of(path[len - 1]);
-            verb(c, dac->nid, 0x706, STREAM_TAG << 4);                                       /* listen to our stream */
-            verb(c, dac->nid, 0x2, FMT_48K_16_STEREO);
-            outputs++;
+    for (int i = 0; i < nwidgets && nouts < (int)(sizeof outs / sizeof outs[0]); i++) {
+        struct widget *pin = &widgets[i];
+        if (pin->type != W_PIN || !(pin->pincaps & (1u << 4))) continue;
+        uint8_t path[8];
+        int len = 0;
+        steps_left = 5000;
+        if (!find_dac(pin->nid, 0, path, &len)) continue;
+        for (int k = 0; k < len; k++) {
+            struct widget *w = widget_of(path[k]);
+            if (k + 1 < len && w->nconn > 1 && w->type != W_MIXER)   /* this step's input: the next one */
+                for (int j2 = 0; j2 < w->nconn; j2++) if (w->conn[j2] == path[k + 1]) { verb(c, w->nid, 0x701, (uint32_t)j2); break; }
+            if (w->caps & (1u << 2)) amp_on(c, w, true, 0);
+            if (w->type == W_MIXER && (w->caps & (1u << 1)) && k + 1 < len)
+                for (int j2 = 0; j2 < w->nconn; j2++) if (w->conn[j2] == path[k + 1]) amp_on(c, w, false, j2);
         }
-    if (!outputs) return false;
-    codec_addr = c;
+        if (pin->pincaps & (1u << 16)) verb(c, pin->nid, 0x70C, 2);                      /* external amplifier on */
+        struct widget *dac = widget_of(path[len - 1]);
+        verb(c, dac->nid, 0x706, STREAM_TAG << 4);                                       /* listen to our stream */
+        verb(c, dac->nid, 0x2, FMT_48K_16_STEREO);
+        bool digital = (pin->caps | dac->caps) & (1u << 9);
+        if (digital) verb(c, dac->nid, 0x70D, 1);
+        outs[nouts++] = (struct out){ (uint8_t)c, pin->nid, dac->nid, digital, false, vendor, pin->config, pin->pincaps };
+    }
+}
+
+/* Switches on the outputs that play (only = -1), or just one of them: its pin, and the DAC behind it
+   gets our stream. The rest are off. */
+static void switch_outputs(int only) {
+    for (int i = 0; i < nouts; i++) {
+        const struct out *o = &outs[i];
+        bool on = only < 0 ? o->on : i == only, dac = false;
+        for (int k = 0; k < nouts; k++)                       /* (several outputs can share a DAC) */
+            if (outs[k].codec == o->codec && outs[k].dac == o->dac && (only < 0 ? outs[k].on : k == only)) dac = true;
+        verb(o->codec, o->pin, 0x707, !on ? 0 : 0x40 | (((o->config >> 20) & 0xF) == 2 || (o->pincaps & 8) ? 0x80 : 0));   /* out (+ headphone drive, if it has that) */
+        verb(o->codec, o->dac, 0x706, dac ? STREAM_TAG << 4 : 0);
+    }
+}
+
+/* Which of them play: the jacks and speakers that are really there; if there are none, any that
+   aren't digital; and only then HDMI and the like. */
+static bool good_out(const struct out *o, int pass) {
+    uint32_t connect = o->config >> 30, device = (o->config >> 20) & 0xF;
+    return pass == 2 || (!o->digital && (pass == 1 || (connect != 1 && device <= 2)));
+}
+static void choose_outputs(void) {
+    outputs = 0;
+    for (int pass = 0; pass < 3 && !outputs; pass++)
+        for (int i = 0; i < nouts; i++) if (good_out(&outs[i], pass)) { outs[i].on = true; outputs++; }
+    const struct out *first = NULL;
+    switch_outputs(-1);
+    for (int i = 0; i < nouts; i++) if (outs[i].on && !first) first = &outs[i];
+    if (!first) return;
     static const char hex[] = "0123456789abcdef";
     const char *head = "Intel HD Audio, codec ";
     size_t k = 0;
     for (; head[k]; k++) card_name[k] = head[k];
-    for (int s = 28; s >= 0; s -= 4) { card_name[k++] = hex[(vendor >> s) & 15]; if (s == 16) card_name[k++] = ':'; }
+    for (int sh = 28; sh >= 0; sh -= 4) { card_name[k++] = hex[(first->vendor >> sh) & 15]; if (sh == 16) card_name[k++] = ':'; }
     card_name[k] = '\0';
-    return true;
 }
 
 /* ---------- The stream ---------- */
@@ -358,6 +392,8 @@ struct voice {
 };
 static struct voice voices[VOICES];
 static volatile uint32_t tone_freq, tone_left, tone_total, tone_phase;   /* the beep */
+static volatile int tone_sides = 3;       /* 1 left, 2 right */
+static volatile bool testing;             /* (`sound test`) whatever you set the volume, left and right to */
 static volatile uint64_t played_frames;
 
 /* (Ed11 V1) What you set: how loud, left and right, and the equalizer (dB, -12 to 12). */
@@ -424,7 +460,7 @@ static void mix(int16_t *out, uint32_t frames) {
         any |= now_step[b] != 0;
     }
     if (looking && timer_ticks() - looked_at > TIMER_HZ) { looking = false; memset(meter, 0, sizeof meter); memset(peak, 0, sizeof peak); memset(late, 0, sizeof late); }
-    int32_t to_l = gain_for(left), to_r = gain_for(right), from_l = gain_l, from_r = gain_r;
+    int32_t to_l = testing ? 32000 : gain_for(left), to_r = testing ? 32000 : gain_for(right), from_l = gain_l, from_r = gain_r;
     bool glide = to_l != from_l || to_r != from_r;             /* (a new volume comes in over this piece, not at once: no click) */
     int32_t high[SOUND_BANDS] = { 0 };
     for (uint32_t f = 0; f < frames; f++) {
@@ -444,7 +480,8 @@ static void mix(int16_t *out, uint32_t frames) {
             if (tone_left < fade) s = s * (int32_t)tone_left / (int32_t)fade;
             tone_phase += (uint32_t)((uint64_t)tone_freq * 0x100000000ull / RATE);
             tone_left--;
-            l += s; r += s;
+            if (tone_sides & 1) l += s;
+            if (tone_sides & 2) r += s;
         }
         if (any) {
             l *= 256; r *= 256;
@@ -503,8 +540,13 @@ static void mix(int16_t *out, uint32_t frames) {
     }
 }
 
+/* (Ed11 V2) Out of the processor's cache, for a card that doesn't look there. */
+static void to_memory(const void *p, uint32_t n) {
+    for (uintptr_t a = (uintptr_t)p & ~(uintptr_t)63; a < (uintptr_t)p + n; a += 64) __asm__ volatile ("clflush (%0)" :: "r"(a) : "memory");
+    __asm__ volatile ("mfence" ::: "memory");
+}
 static void fill(void) {
-    uint32_t lpib = r32(sd + SD_LPIB) % RING;
+    uint32_t lpib = r32(sd + SD_LPIB) % RING & ~(uint32_t)(FRAME - 1);
     uint32_t ahead = (wp + RING - lpib) % RING;
     if (ahead > 2 * LEAD) { wp = (lpib + FRAME * 64) % RING; ahead = FRAME * 64; }   /* (fell behind: start again just ahead) */
     if (ahead >= LEAD) return;
@@ -512,6 +554,7 @@ static void fill(void) {
     while (n) {
         uint32_t room = RING - wp, k = n < room ? n : room;
         mix((int16_t *)(ring + wp), k / FRAME);
+        to_memory(ring + wp, k);
         wp = (wp + k) % RING;
         n -= k;
     }
@@ -544,9 +587,16 @@ bool sound_init(void) {
     if (!d || pci_bar_is_io(d->bar[0]) || !pci_bar_address(d->bar[0])) return false;
     if ((d->bar[0] & 6) == 4 && d->bar[1]) return false;      /* (64-bit, above 4 GB: not mapped) */
     uint32_t cmdreg = pci_config_read32(d->bus, d->slot, d->func, 0x04);
-    pci_config_write32(d->bus, d->slot, d->func, 0x04, (cmdreg | 0x6) & ~0x400u);   /* memory + bus master */
+    pci_config_write32(d->bus, d->slot, d->func, 0x04, (cmdreg & 0xFFFF) | 0x406);   /* memory + bus master, no interrupts */
     hda = (volatile uint8_t *)(uintptr_t)pci_bar_address(d->bar[0]);
 
+    give_up_at = timer_ticks() + 5 * TIMER_HZ;
+    if (d->vendor_id == 0x8086) {                             /* (Ed11 V2) it reads memory as the processor left it, not an older copy */
+        uint32_t v = pci_config_read32(d->bus, d->slot, d->func, 0x44);
+        pci_config_write32(d->bus, d->slot, d->func, 0x44, v & ~7u);                  /* TCSEL: ordinary traffic */
+        v = pci_config_read32(d->bus, d->slot, d->func, 0x78);
+        pci_config_write32(d->bus, d->slot, d->func, 0x78, (v & 0xFFFFu) & ~(1u << 11));   /* no "no snoop" */
+    }
     w32(INTCTL, 0);                                           /* no interrupts: the thread looks */
     w8(CORBCTL, 0); w8(RIRBCTL, 0);
     w32(GCTL, r32(GCTL) & ~1u);                                /* reset... */
@@ -564,9 +614,16 @@ bool sound_init(void) {
         w8(CORBCTL, 0); w8(RIRBCTL, 0);
         immediate = true;
     }
-    for (int c = 0; c < 15 && codec_addr < 0; c++)
+    for (int c = 0; c < 15; c++)
         if (codecs & (1u << c)) setup_codec(c);
-    if (codec_addr < 0) return false;
+    if (!gave_up) choose_outputs();
+    if (gave_up) {
+        w8(CORBCTL, 0); w8(RIRBCTL, 0);
+        nouts = outputs = 0;
+        kprint("The sound card doesn't answer properly: going on without it.\n");
+        return false;
+    }
+    if (!outputs) return false;
     if (!stream_start()) return false;
     ready = true;
     thread_create("sound", sound_thread, NULL);
@@ -577,6 +634,63 @@ bool sound_init(void) {
 bool sound_ready(void) { return ready; }
 const char *sound_card(void) { return ready ? card_name : "none"; }
 int  sound_outputs(void) { return outputs; }
+
+/* ---------- `sound outputs`, `sound test` (Ed11 V2) ----------
+   For a real PC where nothing is heard: what the card says it has, and a tone on each output by itself. */
+static struct mutex codec_lock = MUTEX_INIT;
+static void ask_again(void) { give_up_at = timer_ticks() + 3 * TIMER_HZ; gave_up = false; }
+static void print_hex(uint32_t v, int digits) { while (digits--) kputc("0123456789abcdef"[(v >> (4 * digits)) & 15]); }
+static void print_out(int i) {
+    static const char *const colour[16] = { "", "black ", "grey ", "blue ", "green ", "red ", "orange ", "yellow ", "purple ", "pink ", "", "", "", "", "white ", "" };
+    static const char *const device[16] = { "line out", "speaker", "headphones", "CD", "S/PDIF", "HDMI or other digital", "modem", "modem", "line in",
+                                            "aux", "microphone", "telephone", "S/PDIF in", "digital in", "?", "other" };
+    static const char *const there[4] = { "jack", "not connected", "built in", "jack and built in" };
+    const struct out *o = &outs[i];
+    uint32_t c = o->config, place = (c >> 24) & 0xF;
+    kprint("  "); kprint_dec((uint32_t)i + 1); kprint(o->on ? ". [plays] " : ". [quiet] ");
+    kprint(colour[(c >> 12) & 15]); kprint(there[c >> 30]);
+    kprint(place == 1 ? " at the back, " : place == 2 ? " at the front, " : ", ");
+    kprint(device[(c >> 20) & 15]);
+    if (o->pincaps & 4) {                                      /* it can tell whether something is plugged in */
+        if (o->pincaps & 2) { verb(o->codec, o->pin, 0x709, 0); timer_sleep_ms(20); }
+        if (verb(o->codec, o->pin, 0xF09, 0) >> 31) kprint(", plugged in");   /* (a real jack with a headset in it said no: so "empty" isn't said) */
+    }
+    kprint("  (chip "); kprint_dec(o->codec); kputc(' '); print_hex(o->vendor >> 16, 4); kputc(':'); print_hex(o->vendor & 0xFFFF, 4);
+    kprint(", pin "); print_hex(o->pin, 2); kprint(", dac "); print_hex(o->dac, 2); kprint(", "); print_hex(c, 8); kprint(")\n");
+}
+void sound_show_outputs(void) {
+    mutex_lock(&codec_lock);
+    ask_again();
+    for (int i = 0; i < nouts; i++) print_out(i);
+    mutex_unlock(&codec_lock);
+}
+void sound_test_outputs(void) {
+    mutex_lock(&codec_lock);
+    testing = true;
+    tone_sides = 1;                            /* (a phone's headset in a PC's jack: the same on both sides can cancel out) */
+    for (int i = 0; i < nouts; i++) {
+        ask_again();
+        switch_outputs(i);
+        print_out(i);
+        for (int b = 0; b <= i; b++) { sound_beep(523, 180); thread_sleep_ticks(TIMER_HZ / 8); }   /* as many beeps as its number */
+        thread_sleep_ticks(TIMER_HZ / 2);
+    }
+    tone_sides = 3;
+    testing = false;
+    ask_again();
+    switch_outputs(-1);
+    mutex_unlock(&codec_lock);
+}
+bool sound_use_output(int n) {
+    if (n < 1 || n > nouts) return false;
+    mutex_lock(&codec_lock);
+    ask_again();
+    for (int k = 0; k < nouts; k++) outs[k].on = k == n - 1;
+    switch_outputs(-1);
+    outputs = 1;
+    mutex_unlock(&codec_lock);
+    return true;
+}
 int  sound_volume(void) { return volume; }
 static int within(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 void sound_set_volume(int v) { volume = within(v, 0, 100); }

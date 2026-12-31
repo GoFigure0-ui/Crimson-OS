@@ -973,6 +973,8 @@ static void network_thread(void *arg) {
     thread_protect();
     thread_set_name("network");
     dhcp_start();
+    uint32_t looked = timer_ticks();
+    bool link = e1000_link_up();
     for (;;) {
         size_t n;
         for (int k = 0; k < 512 && (n = e1000_receive(frame_in, sizeof frame_in)) > 0; k++) {
@@ -984,6 +986,13 @@ static void network_thread(void *arg) {
             if (type == ETH_IP) receive_ip(frame_in + sizeof *e, n - sizeof *e);
             else if (type == ETH_ARP) receive_arp(frame_in + sizeof *e, n - sizeof *e);
         }
+        if (timer_ticks() - looked >= TIMER_HZ) {          /* (Ed11 V2) a cable plugged in: ask for an address at once */
+            looked = timer_ticks();
+            e1000_watch_link();
+            bool now = e1000_link_up();
+            if (now && !link) dhcp_start();                /* (or maybe it's another network now) */
+            link = now;
+        }
         dhcp_tick();
         tcp_tick();
         thread_sleep_ticks(1);
@@ -994,7 +1003,7 @@ void net_init(void) {
     if (!e1000_init()) return;
     have_card = true;
     e1000_mac(my_mac);
-    kprint("Network card ready (Intel e1000); asking for an address.\n");
+    kprint("Network card ready ("); kprint(e1000_name()); kprint("); asking for an address.\n");
     thread_create("network", network_thread, NULL);
 }
 
@@ -1007,12 +1016,20 @@ static void print_mac(const uint8_t m[6]) {
 void cmd_net(const char *args) {
     (void)args;
     if (!have_card) {
-        kprint("No network card found. Crimson OS knows the Intel e1000 (in UTM: Network ->\n"
+        kprint("No network card found. Crimson OS knows the Intel e1000 and 82574L (in UTM: Network ->\n"
                "Emulated Network Card -> Intel Gigabit Ethernet (e1000), mode Shared Network).\n");
         return;
     }
-    kprint("Card:        Intel e1000, address "); print_mac(my_mac);
-    kprint(e1000_link_up() ? "  (cable connected)\n" : "  (no link)\n");
+    kprint("Card:        "); kprint(e1000_name()); kprint(", address "); print_mac(my_mac);
+    if (e1000_link_up()) { kprint("  (cable connected, "); kprint_dec((uint32_t)e1000_speed()); kprint(" Mb/s)\n"); }
+    else {
+        kprint("  (no cable noticed)\n");
+        uint32_t st; uint16_t id, control, stat;
+        if (e1000_cable_report(&st, &id, &control, &stat)) {      /* (Ed11 V2) for finding out why, on a real PC */
+            kprint("Cable:       nothing at the other end, or still agreeing on a speed (that takes a few seconds)\n             card ");
+            kprint_hex(st); kprint(", PHY "); kprint_hex(id); kprint(" "); kprint_hex(control); kprint(" "); kprint_hex(stat); kputc('\n');
+        }
+    }
     if (!configured) {
         kprint("Address:     none yet (asking DHCP");
         kprint(dhcp_state == D_REQUEST ? ": got an offer)\n" : ")\n");

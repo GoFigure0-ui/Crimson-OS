@@ -268,6 +268,11 @@ boot/loader.o: boot/loader.c
 boot/loader.bin: $(LOADER_OBJS) boot/loader.ld
 	$(LOADER_LD) -T boot/loader.ld -o $@ $(LOADER_OBJS)
 
+# (Ed11 V2) The first sector, for when the image is on a USB stick. It runs at 0x600.
+boot/mbr.bin: boot/mbr.s
+	$(LOADER_AS) $< -o boot/mbr.o
+	$(LOADER_LD) -Ttext 0x600 -e _start --oformat binary -o $@ boot/mbr.o
+
 # ---------- The CD ----------
 # myos.iso boots with MyOS's own loader. It holds the kernel, the programs
 # and (if built) the AI's files, under the names the loader looks for.
@@ -276,7 +281,7 @@ boot/loader.bin: $(LOADER_OBJS) boot/loader.ld
 # -b: the boot file; -no-emul-boot: start it as a program, not a floppy
 # image; -boot-load-size 4: the BIOS loads 4 x 512 bytes (stage 1);
 # -boot-info-table: write where loader.bin is into its bytes 8-63.
-myos.iso: boot/loader.bin myos.bin apps.bin $(AI_LIST)
+myos.iso: boot/loader.bin boot/mbr.bin tools/mkusb.py myos.bin apps.bin $(AI_LIST)
 	rm -rf isodir
 	mkdir -p isodir/boot
 	cp boot/loader.bin isodir/boot/loader.bin
@@ -288,6 +293,13 @@ myos.iso: boot/loader.bin myos.bin apps.bin $(AI_LIST)
 	xorriso -as mkisofs -quiet -l -R -J -o $@ \
 		-b boot/loader.bin -c boot/boot.cat -no-emul-boot -boot-load-size 4 -boot-info-table \
 		isodir
+	python3 -I tools/mkusb.py $@ boot/mbr.bin
+
+# (Ed11 V2) The same, for USB sticks: `make usb`. It never touches the PC's own disks.
+crimson-usb.img: myos.iso boot/mbr.bin tools/mkusb.py
+	python3 -I tools/mkusb.py myos.iso boot/mbr.bin $@
+usb: crimson-usb.img
+.PHONY: usb
 
 # The same CD booted by GRUB instead (as up to Edition 7): `make iso-grub`.
 # MyOS works with either; grub.cfg loads the same files by the same names.
@@ -318,6 +330,6 @@ debug: myos.iso
 
 clean:
 	rm -rf *.o myos.bin myos.iso isodir qemu.log apps.bin apps/build
-	rm -rf boot/*.o boot/loader.bin myos-grub.iso isodir-grub
+	rm -rf boot/*.o boot/loader.bin boot/mbr.bin crimson-usb.img myos-grub.iso isodir-grub
 
 .PHONY: all run run-grub debug clean iso-grub

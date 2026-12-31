@@ -36,6 +36,7 @@
 #include <stdbool.h>
 #include "fs.h"
 #include "blockdev.h"
+#include "memmap.h"
 #include "console.h"
 #include "string.h"
 #include "heap.h"
@@ -1404,6 +1405,9 @@ static void fs_init_unlocked(void) {
     if (bdev_open_disk()) {
         if (mount_disk()) return;
         kprint("Until then, files are kept in memory and are lost at power off.\n");
+    } else if (memmap_from_usb()) {            /* (Ed11 V2) */
+        kprint("Running from a USB stick: this PC's own disks are left alone.\n");
+        kprint("Your files are kept in memory, and are lost at power off.\n");
     } else {
         kprint("No hard disk found: files are kept in memory and are lost at power off.\n");
     }

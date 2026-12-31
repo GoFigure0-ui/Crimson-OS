@@ -6,8 +6,8 @@ Crimson OS's own bootloader, in this folder. Up to Ed7 V4.1 it started with GRUB
 kernel can't tell the difference, except in `about`, which names the loader.
 
 The loader is for PCs that start the old way ("BIOS" or "legacy" boot),
-from a CD. That's how QEMU and the UTM machine start by default. It
-doesn't do UEFI-only machines, or USB sticks.
+from a CD or (since Edition 11 V2) a USB stick. That's how QEMU and the UTM
+machine start by default. It doesn't do UEFI-only machines.
 
 ## What happens, step by step
 
@@ -58,6 +58,37 @@ in graphics mode, only the serial port shows them. If something goes
 wrong, the loader says what and stops, e.g. `Can't start Crimson OS: /boot/myos.bin
 isn't on the CD`.
 
+## From a USB stick (Edition 11 V2)
+
+`myos.iso` works on both. A CD's first 32 KB are unused, and that's exactly where
+a PC looks on a stick, so `tools/mkusb.py` puts `mbr.s` there, with a partition
+table (some BIOSes only start a stick that has one).
+
+1. The BIOS copies the stick's first 512 bytes (`mbr.s`) to `0x7C00`. It moves
+   itself to `0x0600`, reads stage 1 to `0x7C00`, sets its `from_usb` byte, and
+   jumps there. From then on it's the same loader.
+2. Sectors on a stick are 512 bytes, not 2048, so with `from_usb` set the loader
+   asks the BIOS for four times as many, four times as far.
+3. The loader gives the kernel the word `usb` on its command line. Crimson OS then
+   leaves the PC's own disks alone (`ata.c` refuses every read and write), and
+   keeps your files in memory. `grub.cfg` does the same for the GRUB image.
+
+**`make usb` makes `crimson-usb.img`, the image to use for a stick.** It's the same,
+except that the loader always says `usb`. That matters because some PCs can show a
+stick as a CD: then `mbr.s` never runs, and with the ISO Crimson OS would think it's in
+a CD drive and use the PC's disk.
+
+## Keys while it loads (Edition 11 V2)
+
+The AI's files are about 290 MB, which can take minutes from a stick on an old PC.
+
+- **N** starts Crimson OS without the AI, also when it's halfway through loading it.
+- **Q** starts it without the sound card.
+
+After that, the start screen names what it's busy with, small under the logo. A step
+that takes longer than 4 seconds counts them. If the seconds stop as well, the whole PC
+hangs, not just that step.
+
 ## Where things are in memory
 
 | Address             | What                                                 |
@@ -70,7 +101,8 @@ isn't on the CD`.
 | `0x10E00`           | its list of files                                    |
 | `0x11000`           | the loader's name, then the files' names             |
 | `0x16000`, `0x16200`| the graphics card's VBE information, the mode's details |
-| `0x20000`-`0x27FFF` | CD sectors arrive here first, 32 KB at a time        |
+| `0x11F00`           | the kernel's command line (`usb`, `noai`, `nosound`) |
+| `0x20000`-`0x2F7FF` | CD sectors arrive here first, 62 KB at a time        |
 | `0x100000` (1 MiB)  | the kernel, then the files                           |
 
 Everything the kernel is handed (apart from the files themselves) is below

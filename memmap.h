@@ -33,4 +33,9 @@ bool memmap_module_find(const char *name, uint32_t *start, uint32_t *end);
    or "an unknown bootloader" if it gave none. */
 const char *memmap_loader_name(void);
 
+/* (Ed11 V2) Crimson OS runs from a USB stick: the PC's own disks are left alone. */
+bool memmap_from_usb(void);
+/* A word on the kernel's command line: "noai", "nosound" (keys pressed while the loader was busy). */
+bool memmap_option(const char *word);
+
 #endif

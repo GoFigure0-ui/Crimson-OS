@@ -48,6 +48,9 @@
 #define LEGSUP_OS_OWNED   (1u << 24)
 
 static int no_companions = 0;
+#define EHCI_MAX 4
+static struct { uintptr_t op; uint32_t ports; const struct pci_device *dev; uint8_t eecp; } given[EHCI_MAX];   /* (Ed11 V2) the controllers whose ports we gave away */
+static int ngiven;
 
 static uint32_t rd(uintptr_t base, uint32_t off) { return *(volatile uint32_t *)(base + off); }
 static void wr(uintptr_t base, uint32_t off, uint32_t v) { *(volatile uint32_t *)(base + off) = v; }
@@ -72,11 +75,25 @@ static bool hand_over(const struct pci_device *d) {
     if (eecp >= 0x40) {
         uint32_t leg = pci_config_read32(d->bus, d->slot, d->func, eecp);
         if ((leg & 0xFF) == 1) {                          /* capability 1 = legacy support */
+            if ((leg & LEGSUP_OS_OWNED) && (leg & LEGSUP_BIOS_OWNED)) {
+                /* (Ed11 V2) Our mark from before a restart is still there (the chipset keeps it), so the
+                   BIOS wouldn't notice it being set again: take it away first. */
+                leg &= ~LEGSUP_OS_OWNED;
+                pci_config_write32(d->bus, d->slot, d->func, eecp, leg);
+                timer_sleep_ms(20);
+            }
             pci_config_write32(d->bus, d->slot, d->func, eecp, leg | LEGSUP_OS_OWNED);
+            uint32_t now = leg;
             for (int i = 0; i < 100; i++) {               /* the BIOS gets up to 1 s */
-                if (!(pci_config_read32(d->bus, d->slot, d->func, eecp) & LEGSUP_BIOS_OWNED)) break;
+                now = pci_config_read32(d->bus, d->slot, d->func, eecp);
+                if (!(now & LEGSUP_BIOS_OWNED)) break;
                 timer_sleep_ms(10);
             }
+            if (now & LEGSUP_BIOS_OWNED)                  /* (Ed11 V2) it doesn't answer: then we take it */
+                pci_config_write32(d->bus, d->slot, d->func, eecp, (leg | LEGSUP_OS_OWNED) & ~LEGSUP_BIOS_OWNED);
+            if (d->vendor_id == 0x8086 && d->device_id == 0x27CC)
+                pci_config_write32(d->bus, d->slot, d->func, 0x70, 0);   /* (Ed11 V2) this chipset (ICH7, NM10) has more SMIs of its own */
+            if (ngiven < EHCI_MAX) { given[ngiven].dev = d; given[ngiven].eecp = eecp; }
             pci_config_write32(d->bus, d->slot, d->func, (uint8_t)(eecp + 4), 0);   /* no SMIs */
         }
     }
@@ -95,6 +112,7 @@ static bool hand_over(const struct pci_device *d) {
         uint32_t v = rd(op, off) & ~(uint32_t)PORT_W1C;
         wr(op, off, v | PORT_POWER | PORT_OWNER);
     }
+    if (ngiven < EHCI_MAX) { given[ngiven].op = op; given[ngiven++].ports = ports; }
     return true;
 }
 
@@ -106,6 +124,28 @@ int ehci_hand_over_to_companions(void) {
     }
     if (n) timer_sleep_ms(100);   /* give devices time to reconnect on the companions */
     return n;
+}
+
+/* (Ed11 V2) Before a restart: stopped, and it's the BIOS's again. It may start out confused otherwise.
+   No waiting here: interrupts are off. */
+void ehci_give_back(void) {
+    for (int i = 0; i < ngiven; i++) {
+        wr(given[i].op, OP_CMD, rd(given[i].op, OP_CMD) & ~CMD_RUN);
+        if (!given[i].dev) continue;
+        const struct pci_device *d = given[i].dev;
+        uint32_t leg = pci_config_read32(d->bus, d->slot, d->func, given[i].eecp);
+        pci_config_write32(d->bus, d->slot, d->func, given[i].eecp, leg & ~LEGSUP_OS_OWNED);
+    }
+}
+
+/* (Ed11 V2) When a device is pulled out, the EHCI controller can take its port back:
+   then what's plugged in next wouldn't be seen. */
+void ehci_hand_over_again(void) {
+    for (int i = 0; i < ngiven; i++)
+        for (uint32_t p = 0; p < given[i].ports; p++) {
+            uint32_t v = rd(given[i].op, OP_PORTSC + 4 * p);
+            if (v != 0xFFFFFFFF && !(v & PORT_OWNER)) wr(given[i].op, OP_PORTSC + 4 * p, (v & ~(uint32_t)PORT_W1C) | PORT_POWER | PORT_OWNER);
+        }
 }
 
 int ehci_without_companions(void) { return no_companions; }

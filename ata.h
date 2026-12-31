@@ -30,6 +30,7 @@ enum ata_result {
     ATA_ERR_RANGE,       /* sector number past the end of the disk */
     ATA_ERR_TIMEOUT,     /* the drive stopped responding */
     ATA_ERR_DEVICE,      /* the drive reported an error */
+    ATA_ERR_OFF_LIMITS,  /* (Ed11 V2) running from a USB stick: the PC's own disks are left alone */
 };
 
 void ata_init(void);                           /* safe to call more than once; needs the page allocator */

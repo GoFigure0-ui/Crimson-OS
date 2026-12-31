@@ -12,7 +12,7 @@
 
 static volatile uint32_t ticks = 0;
 
-#define MAX_TICK_CALLBACKS 4
+#define MAX_TICK_CALLBACKS 8
 static void (*tick_callbacks[MAX_TICK_CALLBACKS])(void);
 
 static void timer_irq(struct registers *regs) {

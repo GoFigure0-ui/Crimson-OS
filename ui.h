@@ -10,6 +10,7 @@ void ui_init(void);
 /* Once the timer runs: the logo slides up and settles. Boot messages then
    show quietly at the bottom until ui_boot_finish() brings up the desktop. */
 void ui_boot_start(void);
+void ui_boot_step(const char *what);   /* (Ed11 V2) what it's busy with, small under the logo: if it ever hangs, you can see where */
 void ui_boot_wait(void);          /* (Ed7 V10) until the boot screen has had its time */
 void ui_boot_finish(void);
 
