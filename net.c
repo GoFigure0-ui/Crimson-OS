@@ -28,6 +28,7 @@
 #include <stdbool.h>
 #include "net.h"
 #include "e1000.h"
+#include "entropy.h"
 #include "console.h"
 #include "string.h"
 #include "thread.h"
@@ -479,7 +480,7 @@ bool net_resolve(const char *name, uint32_t *ip, const char **why) {
    what came in, in order. The firewall lets a TCP packet in only if it
    belongs to one of these. Each one belongs to a program (or the kernel,
    for 'fetch'); a program's are closed when it ends. */
-#define TCP_MAX   16
+#define TCP_MAX   32              /* (Ed11 V3: 16 before. Their memory is only taken while they're open) */
 #define TCP_RX    (256 * 1024)            /* (a power of two) what may be on its way to us at once: over a
                                           connection with a delay, one TCP_RX per round trip is the most that comes */
 #define TCP_WS    3                       /* our window is told in units of 8 bytes (RFC 7323), if they do that too */
@@ -979,6 +980,7 @@ static void network_thread(void *arg) {
         size_t n;
         for (int k = 0; k < 512 && (n = e1000_receive(frame_in, sizeof frame_in)) > 0; k++) {
             frames_in++;
+            entropy_event(3);
             bytes_in += (uint32_t)n;
             if (n < sizeof(struct eth)) continue;
             const struct eth *e = (const struct eth *)frame_in;

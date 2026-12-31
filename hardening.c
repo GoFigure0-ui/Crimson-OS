@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include "hardening.h"
 #include "console.h"
+#include "entropy.h"
 
 static bool has_nx, has_smep, has_smap;
 
@@ -67,6 +68,18 @@ void hardening_init(void) {
     uint32_t max_leaf = a;
     cpuid(1, 0, &a, &b, &c, &d);
     has_rdrand = c & (1u << 30);
+    if (has_rdrand) {                             /* (Ed11 V3) does it really work? Some gave only ones after sleeping */
+        uint64_t last = 0;
+        int fine = 0;
+        for (int i = 0; i < 16; i++) {
+            uint64_t r = 0;
+            unsigned char ok;
+            __asm__ volatile ("rdrand %0; setc %1" : "=r"(r), "=qm"(ok));
+            if (ok && r && r != ~0ull && r != last) fine++;
+            last = r;
+        }
+        if (fine < 12) has_rdrand = false;        /* (then entropy.c does it) */
+    }
     cpuid(0x80000000, 0, &a, &b, &c, &d);
     if (a >= 0x80000001) { cpuid(0x80000001, 0, &a, &b, &c, &d); has_nx = d & (1u << 20); }
     if (max_leaf >= 7) { cpuid(7, 0, &a, &b, &c, &d); has_smep = b & (1u << 7); has_smap = b & (1u << 20); }
@@ -98,15 +111,16 @@ void hardening_init(void) {
     __stack_chk_guard &= ~(uintptr_t)0xFF;        /* a zero byte stops string overflows from copying past it */
 }
 
+bool cpu_has_rdrand(void) { return has_rdrand; }
 bool random_strong(void *out, size_t len) {
-    if (!has_rdrand) return false;
+    if (!has_rdrand) return entropy_get(out, len);           /* (Ed11 V3) */
     uint8_t *o = out;
     while (len) {
         uint64_t r = 0;
         unsigned char ok = 0;
         for (int tries = 0; tries < 10 && !ok; tries++)      /* (Intel: retry up to 10 times) */
             __asm__ volatile ("rdrand %0; setc %1" : "=r"(r), "=qm"(ok));
-        if (!ok) return false;
+        if (!ok || r == 0 || r == ~0ull) return false;       /* (some processors once gave only ones after sleeping) */
         size_t n = len < 8 ? len : 8;
         for (size_t i = 0; i < n; i++) o[i] = (uint8_t)(r >> (8 * i));
         o += n; len -= n;

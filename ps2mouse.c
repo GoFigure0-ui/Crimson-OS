@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include "ps2mouse.h"
 #include "mouse.h"
+#include "entropy.h"
 #include "io.h"
 #include "isr.h"
 
@@ -64,6 +65,7 @@ static void mouse_irq(struct registers *r) {
     int dx = packet[1] - ((packet[0] << 4) & 0x100);
     int dy = packet[2] - ((packet[0] << 3) & 0x100);
     int wheel = size == 4 ? (int8_t)(packet[3] << 4) >> 4 : 0;   /* low 4 bits, signed */
+    entropy_mouse(dx, dy);
     mouse_moved(dx, -dy, packet[0] & 0x07, wheel);   /* the mouse counts y upwards */
 }
 

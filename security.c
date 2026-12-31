@@ -15,6 +15,7 @@
 #include "signing.h"
 #include "blockdev.h"
 #include "hardening.h"
+#include "entropy.h"
 
 #define NAME_LEN 32
 
@@ -167,10 +168,7 @@ static bool load_key(void) {
     /* A new one: from the CPU's random generator if it has one, else as
        unpredictable as Crimson OS can make it. */
     if (!random_strong(machine_key, sizeof machine_key))
-        for (int i = 0; i < 4; i++) {
-            uint64_t r = random64() ^ ((uint64_t)timer_ticks() << 32);
-            memcpy(machine_key + 8 * i, &r, 8);
-        }
+        entropy_best(machine_key);             /* (Ed11 V3: a pool of timings, not just the clock) */
     memset(sec, 0, sizeof sec);
     memcpy(sec, KEY_MAGIC, 8);
     memcpy(sec + 8, machine_key, 32);

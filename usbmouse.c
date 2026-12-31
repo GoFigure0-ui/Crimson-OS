@@ -21,6 +21,7 @@
 #include "timer.h"
 #include "string.h"
 #include "thread.h"
+#include "entropy.h"
 
 #define MAX_MICE 2
 #define REQ_GET_DESCRIPTOR 0x06
@@ -163,11 +164,16 @@ static void handle_report(struct mouse *m, const uint8_t *r) {
     }
     int wheel = -get(r, &m->wheel);              /* HID: positive = away from you = up */
     if (m->x.relative) {
+        entropy_mouse(get(r, &m->x), get(r, &m->y));
         mouse_moved(get(r, &m->x), get(r, &m->y), buttons, wheel);
     } else {
         int32_t x = get(r, &m->x), y = get(r, &m->y);
         if (x < 0) x = 0;
         if (y < 0) y = 0;
+        static int32_t lx, ly;                   /* (in screen-sized steps, as a mouse's) */
+        int32_t sx = m->x.max > 0 ? (int32_t)((int64_t)x * 1280 / m->x.max) : 0, sy = m->y.max > 0 ? (int32_t)((int64_t)y * 720 / m->y.max) : 0;
+        entropy_mouse(sx - lx, sy - ly);
+        lx = sx; ly = sy;
         mouse_moved_to((uint32_t)x, (uint32_t)m->x.max, (uint32_t)y, (uint32_t)m->y.max, buttons, wheel);
     }
 }

@@ -27,8 +27,10 @@ bool cpu_has_smap(void);
 uint64_t random64(void);
 
 /* (Ed8 V4) Random numbers good enough for encryption keys: straight from
-   the CPU's own generator (RDRAND). False if the CPU has none, or it
-   failed; nothing weaker is passed off instead. */
+   the CPU's own generator (RDRAND), or (Ed11 V3) from entropy.c if it has
+   none; there the mouse has to be moved a little first. False if there
+   aren't any (yet); nothing weaker is passed off instead. */
+bool cpu_has_rdrand(void);
 bool random_strong(void *out, size_t len);
 
 /* RFLAGS.AC: with SMAP on, the kernel may touch user memory only while

@@ -162,8 +162,9 @@ void (*web_cookie_in)(const struct web_url *u, const char *value);
 /* Waits for data in short steps (up to 20 s), asking web_poll() in between
    whether to stop. -31 = nothing came; -1000 = stopped. */
 static long recv_some(struct conn *c, void *buf, long len) {
-    for (long waited = 0; ; waited += 100) {
-        long n = net_recv(c->sock, buf, len, 100);
+    long step = web_poll ? 30 : 100;                  /* (Ed11 V3: 100 before; the page scrolls in between) */
+    for (long waited = 0; ; waited += step) {
+        long n = net_recv(c->sock, buf, len, step);
         if (n != -31) return n;
         if (web_poll && web_poll()) { stopping = 1; return -1000; }
         if (waited >= 20000) return -31;
@@ -198,6 +199,12 @@ static void tls_error(struct web_page *pg, const char *what, int r) {
 /* Once: the random-number generator and the trusted roots. 0 = ready. */
 static int tls_setup(struct web_page *pg) {
     if (tls_ready) return 0;
+    unsigned char any;
+    if (random_bytes(&any, 1) != 0) {                          /* (Ed11 V3) */
+        snprintf(pg->error, sizeof pg->error, "https needs secret keys, and this computer has no random number generator to make them. "
+                 "Crimson OS makes them from how you move the mouse: move it quickly in all directions for about ten seconds, then try again.");
+        return -1;
+    }
     if (psa_crypto_init() != PSA_SUCCESS) { snprintf(pg->error, sizeof pg->error, "Couldn't start the encryption library."); return -1; }
     mbedtls_entropy_init(&entropy);
     mbedtls_ctr_drbg_init(&drbg);
@@ -221,6 +228,24 @@ static void close_conn(struct conn *c) {
     c->spare_n = 0;
 }
 
+/* (Ed11 V3) Every program that opens 30 connections in ten seconds is stopped by Crimson OS, which asks
+   you about it. The Browser is no exception, so it keeps count itself: pictures and the like wait when
+   20 were opened in the last ten seconds (pool_conn). The rest is for pages. */
+#define PACE_MS  10500
+#define PACE_MAX 20
+static long opened_at[32];
+static int opened_n;
+static int opened_lately(void) {
+    int n = 0;
+    for (int i = 0; i < 32 && i < opened_n; i++) if (uptime_ms() - opened_at[i] < PACE_MS) n++;
+    return n;
+}
+static int connect_counted(const struct web_url *u) {
+    opened_at[opened_n++ % 32] = uptime_ms();
+    if (opened_n >= 64) opened_n -= 32;
+    return net_connect(u->host, u->port);
+}
+
 /* Opens the connection (and the encryption, for https). 0 = ready. */
 static int open_conn(struct conn *c, const struct web_url *u, struct web_page *pg) {
     c->enc = 0;
@@ -230,9 +255,9 @@ static int open_conn(struct conn *c, const struct web_url *u, struct web_page *p
     c->port = u->port;
     c->https = u->https;
     if (web_breathe) web_breathe();
-    c->sock = net_connect(u->host, u->port);
+    c->sock = connect_counted(u);
     if (web_breathe) web_breathe();
-    while (c->sock == -35 && web_close_idle(-1)) c->sock = net_connect(u->host, u->port);   /* (none left: give up our own idle ones) */
+    while (c->sock == -35 && web_close_idle(-1)) c->sock = connect_counted(u);   /* (none left: give up our own idle ones) */
     if (c->sock < 0) { snprintf(pg->error, sizeof pg->error, "Couldn't connect to %s: %s.", u->host, error_text(c->sock)); return -1; }
     c->open = 1;
     if (!u->https) return 0;
@@ -260,6 +285,19 @@ static int open_conn(struct conn *c, const struct web_url *u, struct web_page *p
             snprintf(pg->error, sizeof pg->error, "REFUSED: %s couldn't prove it is who it says:\n%s"
                      "(This is what a fake or broken site looks like, so Crimson OS won't show it.)", u->host, why);
             pg->refused = 1;
+            struct date_time now;
+            int dates = !(flags & ~(uint32_t)(MBEDTLS_X509_BADCERT_FUTURE | MBEDTLS_X509_BADCERT_EXPIRED));
+            if (dates && date_time(&now) != 0) {
+                snprintf(pg->error, sizeof pg->error, "REFUSED: this computer's clock can't be read, so nobody can tell whether the certificate of %s is still valid.\n"
+                         "Set it in the Terminal, like this: date 2026-12-31 18:30\nThen try again.", u->host);
+                pg->refused = 2;
+            } else if (dates) {   /* (Ed11 V3) all is well but the dates: often it's this computer's clock */
+                snprintf(pg->error, sizeof pg->error, "REFUSED: the certificate of %s %s on this computer's date, %d-%02d-%02d %02d:%02d.\n"
+                         "If that isn't right, this computer's clock is wrong. Set it in the Terminal, like this: date 2026-12-31 18:30\nThen try again.\n"
+                         "(If the date is right, this is what a fake or broken site looks like, so Crimson OS won't show it.)",
+                         u->host, flags & MBEDTLS_X509_BADCERT_FUTURE ? "isn't valid yet" : "has run out", now.year, now.month, now.day, now.hour, now.minute);
+                pg->refused = 2;
+            }
         } else tls_error(pg, "The secure connection failed", r);
         mbedtls_ssl_free(&c->ssl); mbedtls_ssl_config_free(&c->conf);
         net_close(c->sock); c->open = 0;
@@ -607,12 +645,14 @@ int web_in_site(const char *host, const char *site) {
     return a == b || host[a - b - 1] == '.';
 }
 
+static void bad_forget(void);
 int web_send(const char *address, const char *post, struct web_page *pg, void (*note)(const char *)) {
     pg->error[0] = pg->secure[0] = pg->type[0] = 0;
     pg->status = 0; pg->refused = 0; pg->stopped = 0; pg->body = 0; pg->body_len = pg->len = 0; pg->moved = 0;
     free(pg->unpacked); pg->unpacked = 0;
     stopping = 0;
     if (!pg->data && !(pg->data = malloc(WEB_PAGE_MAX))) { snprintf(pg->error, sizeof pg->error, "Not enough memory."); return -1; }
+    if (!post) bad_forget();
     struct web_url u;
     if (!web_parse_url(address, &u)) { snprintf(pg->error, sizeof pg->error, "That doesn't look like a web address."); return -1; }
     long start = uptime_ms();
@@ -672,8 +712,30 @@ int web_send(const char *address, const char *post, struct web_page *pg, void (*
 }
 
 /* ---------- A page's pictures and stylesheets (kept-open connections) ---------- */
-#define POOL 4
+#define POOL 6
 static struct conn pool[POOL];
+
+/* (Ed11 V3) Servers that couldn't be reached, or were refused. Without this, a page with 60
+   pictures on one of them tried 60 times, and the watchdog took it for an attack. After two
+   failures in a row it's left alone for 15 s, or until a page is opened. */
+static struct { char host[256]; int port, https, fails; long when; char why[200]; } bad[8];
+static void bad_forget(void) { memset(bad, 0, sizeof bad); }
+static int bad_find(const struct web_url *u) {
+    for (int i = 0; i < 8; i++) if (bad[i].fails && bad[i].port == u->port && bad[i].https == u->https && !strcmp(bad[i].host, u->host)) return i;
+    return -1;
+}
+static void bad_note(const struct web_url *u, const char *why) {
+    int i = bad_find(u);
+    if (i < 0) {                                   /* a free place, or the oldest */
+        i = 0;
+        for (int k = 0; k < 8; k++) if (!bad[k].fails || (bad[i].fails && bad[k].when < bad[i].when)) i = k;
+        snprintf(bad[i].host, sizeof bad[i].host, "%s", u->host);
+        bad[i].port = u->port; bad[i].https = u->https; bad[i].fails = 0;
+    }
+    bad[i].fails++;
+    bad[i].when = uptime_ms();
+    snprintf(bad[i].why, sizeof bad[i].why, "%s", why);
+}
 
 static struct conn *pool_conn(const struct web_url *u, struct web_page *pg, int *reused) {
     struct conn *free_one = 0, *oldest = 0;
@@ -683,15 +745,27 @@ static struct conn *pool_conn(const struct web_url *u, struct web_page *pg, int 
         if (!c->open && !free_one) free_one = c;
         if (c->open && (!oldest || c->last < oldest->last)) oldest = c;
     }
+    int b = bad_find(u);
+    if (b >= 0 && uptime_ms() - bad[b].when > 15000) { bad[b].fails = 0; b = -1; }
+    if (b >= 0 && bad[b].fails >= 2) { snprintf(pg->error, sizeof pg->error, "%s", bad[b].why); return 0; }
+    while (opened_lately() >= PACE_MAX) {          /* (Ed11 V3) not so fast */
+        if (web_poll && web_poll()) { stopping = 1; return 0; }
+        if (web_breathe) web_breathe();
+        sleep_ms(30);
+    }
     struct conn *c = free_one ? free_one : oldest;
     close_conn(c);
     *reused = 0;
-    if (open_conn(c, u, pg)) return 0;
+    if (open_conn(c, u, pg)) {                     /* the server's fault? Not when you interrupted it, or this computer had none left */
+        if (!stopping && c->sock != -33 && c->sock != -35 && c->sock != -36) bad_note(u, pg->error);
+        return 0;
+    }
+    if (b >= 0) bad[b].fails = 0;
     c->last = uptime_ms();
     return c;
 }
 
-/* (One at a time: a goodbye nobody answers takes 2 s. All tabs share 16 connections.) */
+/* (One at a time: a goodbye nobody answers takes 2 s. All programs share 32 connections.) */
 int web_close_idle(long ms) {
     for (int i = 0; i < POOL; i++)
         if (pool[i].open && uptime_ms() - pool[i].last > ms) { close_conn(&pool[i]); return 1; }
@@ -752,7 +826,10 @@ int web_resource(const char *address, const char *page_url, struct web_page *pg,
         for (int attempt = 0; attempt < 2; attempt++) {
             int reused;
             struct conn *c = pool_conn(&u, pg, &reused);
-            if (!c) return -1;
+            if (!c) {
+                if (stopping) { pg->stopped = 1; snprintf(pg->error, sizeof pg->error, "Stopped."); }   /* (Ed11 V3: so it's tried again later) */
+                return -1;
+            }
             static char req[12288];
             int n = request(req, sizeof req, &u, 0, 1, first_party, accept, page_url);
             if (n < 0) { snprintf(pg->error, sizeof pg->error, "The address and cookies are too long."); return -1; }

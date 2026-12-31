@@ -1424,3 +1424,26 @@ There's now an image for USB sticks (`make usb` makes `crimson-usb.img`), starte
 **Not yet:** keeping files on the stick; PCs that only start with UEFI; keyboards and mice on USB 3 controllers; Wi-Fi. On processors without a built-in random number generator (RDRAND, from about 2012 on), `https` pages don't load, because Crimson OS doesn't make keys it can't trust.
 
 **Checked** on the real PC above, as told there (test 5 is this version), and in QEMU: a stick on USB 2.0 with a USB 1.1 keyboard, on a machine like a 2010 PC with 4 and 8 GB; IDE and SATA disks that were blank or held files, byte for byte the same afterwards, also after `format yes` and `secwrite`, and when the PC shows the stick as a CD; the CD; the GRUB image on a stick; a 1024 x 768 screen.
+
+## https without a random number generator (Edition 11 V3)
+
+https needs secret keys that nobody can guess. Newer processors have a generator for that (RDRAND, from about 2012 on). Without one, https was off, as on the real PC of V2. Now Crimson OS makes the keys from the person at the computer (`entropy.c`).
+
+**What you do:** move the mouse, quickly and in all directions, for about ten seconds after each start. Much of that happens by itself. If https is needed before there's enough, the Browser says what to do. `random` shows how far it is. On processors with a generator, nothing changes.
+
+**What's counted** is only what steady motion can't explain: movements clearly outside the range of the six before, each different one only once, and keys pressed at an uneven pace (64 at most). Each counts as one bit, and 256 are needed. Drifting sticks, gadgets that go round and round and devices that type by themselves don't get there. A gadget built to look like a person would.
+
+**Timings are mixed in, but count for nothing.** The first version did count how long the memory chips take to answer, and tested that strictly. In its review, a made-up computer without any chance in it passed the test: its regular beats together looked random. No test can tell the two apart.
+
+**Also:**
+- No weak stand-ins any more: `crypto.getRandomValues` in a page and `rand_s` in a Windows program fail when there's nothing secure to give. They used to get guessable numbers.
+- A processor whose generator doesn't work is noticed at the start, and treated as one without.
+- Moving the mouse on a page could bring up the watchdog, as if the Browser were attacking someone; it was seen on Wikipedia's front page. While a slow picture was on its way, every movement threw its connection away and opened another. Now moving the mouse and scrolling don't stop a picture for its first two seconds, the Browser keeps six connections instead of four, and it leaves a server that doesn't answer alone after two tries.
+- The Browser keeps count of its connections, and lets pictures wait when it has opened 20 in ten seconds. So it stays under the watchdog's 30 by itself. The kernel has no exception for it: the watchdog treats all programs the same.
+- The watchdog's question to a program that's in a sandbox already, like a tab, offers to stop it, not to sandbox it. At most 32 connections can be open at once instead of 16.
+- The watchdog's "Quit it" ended only the thread that was caught, so a program with several threads went on. Now the whole program ends.
+- The date clock was read without a lock, so two threads at once could get each other's values.
+
+**The clock has to be right too.** A certificate is valid from one date to another. The first real PC's clock was behind, so every site was refused. Now the Browser says when only the dates don't fit, and shows the computer's date. `date` shows the date and time, and `date 2026-12-31 18:30` sets them, in the computer's own clock. Only a person can set it, not a script or a program: with the clock set back, certificates that have run out would look good again. Certificates go by UTC, so if the clock keeps local time, one that's only hours old can be refused. There's still no "continue anyway".
+
+**Checked** in QEMU, on a processor without a generator: refused with an explanation at first; steady movements and 200 evenly typed keys added at most 10, perfect circles stopped at 197; a model of a lively hand got there, and then https pages opened. On the real PC (Intel Atom N2800), a few seconds of mouse were enough, and once its clock was set, https pages opened: Wikipedia, and the BBC's news. Moving the mouse and scrolling while they loaded brought up no warning. Four reviews; what they found is fixed.

@@ -14,4 +14,10 @@ bool rtc_read(struct rtc_time *t);
 /* Reads the date (Ed7 V3, for the calendar). */
 bool rtc_read_date(struct rtc_date *d);
 
+/* (Ed11 V3) Sets the chip's date and time: false if they make no sense or it didn't take them. */
+bool rtc_set(const struct rtc_date *d, const struct rtc_time *t);
+void cmd_date(const char *args);     /* the shell's `date` */
+
+uint8_t cmos_read(uint8_t reg);      /* (Ed11 V3) one of the chip's registers; entropy.c listens to its beat */
+
 #endif

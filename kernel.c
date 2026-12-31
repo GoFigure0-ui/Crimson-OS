@@ -17,6 +17,7 @@
 #include "usbkbd.h"
 #include "gfx.h"
 #include "ui.h"
+#include "entropy.h"
 #include "mouse.h"
 #include "ps2mouse.h"
 #include "thread.h"
@@ -73,6 +74,7 @@ void kernel_main(uint32_t magic, uint32_t info_addr) {
     ui_boot_step("Memory");
     memory_init();    /* page allocator + kmalloc heap */
     thread_init();    /* from here on, several threads can take turns */
+    if (!cpu_has_rdrand()) entropy_start();   /* (Ed11 V3) random numbers for keys, on processors without a generator */
     ui_boot_step("USB");
     usb_init();       /* USB controllers, hubs and keyboards */
     usb_watch();      /* (Ed11 V2) and what's plugged in later */

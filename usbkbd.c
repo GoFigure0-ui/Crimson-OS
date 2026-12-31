@@ -24,6 +24,7 @@
 #include "string.h"
 #include "thread.h"
 #include "hotkeys.h"
+#include "entropy.h"
 
 #define MAX_KEYBOARDS 2
 #define REPEAT_DELAY  (TIMER_HZ / 2)    /* 500 ms before a held key repeats */
@@ -134,6 +135,7 @@ static void handle_report(struct keyboard *k, const uint8_t *r) {
     for (int i = 2; i < 8; i++) {
         uint8_t u = r[i];
         if (u >= 0x04 && !in_report(k->prev, u)) {
+            entropy_key(u);
             if (shortcut(u, true, r[0])) { k->held = 0; continue; }
             press(u, r[0]);
             k->held = u;

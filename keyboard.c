@@ -11,6 +11,7 @@
 #include "io.h"
 #include "console.h"
 #include "hotkeys.h"
+#include "entropy.h"
 
 #define KBD_DATA    0x60
 #define KBD_STATUS  0x64
@@ -70,6 +71,18 @@ static void keyboard_irq(struct registers *regs) {
     uint8_t sc = inb(KBD_DATA);  /* must read it, or no further IRQs arrive */
 
     if (sc == SC_EXTENDED) { extended = true; return; }
+    {   /* (Ed11 V3) A key pressed by a person; the repeats of a held one are the keyboard's. */
+        static uint8_t down[32];                     /* a bit for each key that's held */
+        static uint8_t pause;                        /* the Pause key sends six bytes, none of them a key's */
+        uint32_t k = (sc & 0x7F) | (extended ? 0x80 : 0);
+        bool shift_too = extended && (k == (0x80 | SC_LSHIFT) || k == (0x80 | SC_RSHIFT));      /* (sent along with the arrows) */
+        if (sc == 0xE1) pause = 3;
+        if (pause) pause--;
+        else if (!shift_too) {
+            if (sc & 0x80) down[k / 8] &= (uint8_t)~(1u << k % 8);
+            else { if (!(down[k / 8] & 1u << k % 8)) entropy_key(k); down[k / 8] |= (uint8_t)(1u << k % 8); }
+        }
+    }
     if (sc == 0xAA && !extended && !shift) {   /* (Ed11 V2) not Shift let go but "I've just been plugged in": nothing is held */
         alt = ctrl = false;
         hotkey_key(HK_NONE, false, false, false);

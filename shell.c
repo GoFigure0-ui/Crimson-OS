@@ -9,6 +9,8 @@
 #include "pcicmds.h"
 #include "usbcmds.h"
 #include "hotkeys.h"
+#include "entropy.h"
+#include "rtc.h"
 #include "diskcmds.h"
 #include "fscmds.h"
 #include "memmap.h"
@@ -478,6 +480,8 @@ static const struct command commands[] = {
     { "firewall", "what the firewall lets in, and what it has blocked", cmd_firewall },
     { "HARDWARE COMMANDS", NULL, NULL},
     { "pci",    "list the devices on the PCI bus",   cmd_pci_list },
+    { "random", "where secret keys come from, and whether there's enough for https", cmd_random },   /* (Ed11 V3) */
+    { "date", "the date and time; date 2026-12-31 18:30 sets them", cmd_date },   /* (Ed11 V3) */
     { "keys", "use the desktop without a mouse: the shortcuts", cmd_keys },   /* (Ed11 V2) */
     { "usb",    "list USB controllers and devices",  cmd_usb_list },
     { "mouse",  "show the mouse, where the pointer is and the buttons", cmd_mouse },

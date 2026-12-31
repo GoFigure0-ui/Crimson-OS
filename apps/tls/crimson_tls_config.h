@@ -12,7 +12,7 @@
 #undef MBEDTLS_PSA_CRYPTO_STORAGE_C
 #undef MBEDTLS_THREADING_C
 
-/* Randomness: only from the CPU's generator, via the kernel (random_bytes). */
+/* Randomness: only from the kernel (random_bytes): the CPU's generator, or the mouse and keys (entropy.c). */
 #define MBEDTLS_NO_PLATFORM_ENTROPY
 #define MBEDTLS_ENTROPY_HARDWARE_ALT
 

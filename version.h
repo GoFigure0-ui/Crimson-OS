@@ -4,6 +4,6 @@
 #define VERSION_H
 
 #define OS_EDITION "11"
-#define OS_VERSION "V2"
+#define OS_VERSION "V3"
 
 #endif

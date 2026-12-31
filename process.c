@@ -1537,8 +1537,9 @@ static bool watchdog(struct process *p, const char *why) {
     if (p->trusted) return true;
     char text[200], line[120];
     size_t n = 0;
+    for (const char *t = p->tab ? "A tab in the program \"" : "The program \""; *t; t++) text[n++] = *t;
     for (const char *t = p->name; *t; t++) text[n++] = *t;
-    for (const char *t = " "; *t; t++) text[n++] = *t;
+    for (const char *t = "\" "; *t; t++) text[n++] = *t;
     for (const char *t = why; *t && n < sizeof text - 80; t++) text[n++] = *t;
     for (const char *t = ".\nIt's paused. Programs that do this may be spying or causing damage."; *t && n < sizeof text - 1; t++) text[n++] = *t;
     text[n] = '\0';
@@ -1549,13 +1550,16 @@ static bool watchdog(struct process *p, const char *why) {
     security_alert(p->name, line);
     /* (Ed9 V3.1) "Let it continue" first: Esc (the last button) sandboxes it. */
     static const char *const buttons[3] = { "Let it continue", "Quit it", "Sandbox it" };
-    int c = wm_ask("CRIMSON OS WATCHDOG", text, buttons, 3, 2);
+    static const char *const inside[2] = { "Let it continue", "Stop it" };      /* (Ed11 V3) it's in a sandbox already */
+    int c = p->sandboxed ? wm_ask("CRIMSON OS WATCHDOG", text, inside, 2, 1) : wm_ask("CRIMSON OS WATCHDOG", text, buttons, 3, 2);
     if (c == 0) { p->trusted = true; security_log(p->name, "the watchdog was told to let it continue (by you)", true); return true; }
     if (c == 1) {
         security_log(p->name, "quit by the watchdog (your choice)", true);
         p->exit_code = 137;
-        thread_exit();
+        p->exited = true;
+        proc_exit(p);                             /* (Ed11 V3) every thread of it: before, only the one that was caught ended */
     }
+    if (p->sandboxed) return false;               /* (no desktop to ask on) */
     p->sandboxed = true;                          /* the default, and with no desktop */
     p->nhanded = 0;
     make_sandbox_folder(p->name);
@@ -1628,11 +1632,11 @@ static uint64_t sys_files_inner(struct process *p, struct registers *r) {
             for (const char *t = abs; *t && k < sizeof what - 1; t++) what[k++] = *t;
             what[k] = '\0';
             note(p, what);
-            if (++p->w_opened == W_OPENED && !watchdog(p, "is opening a great many files quickly")) return DENIED;
+            if (++p->w_opened == W_OPENED && !watchdog(p, "is opening many files in a short time")) return DENIED;
         }
         if (r->rax == SYS_DIR_LIST && user_writable(p, r->rsi, 8) && *(uint64_t *)(uintptr_t)r->rsi == 0) {
             p->listed++;
-            if (++p->w_listed == W_LISTED && !watchdog(p, "is looking through a great many folders quickly")) return DENIED;
+            if (++p->w_listed == W_LISTED && !watchdog(p, "is looking through many folders in a short time")) return DENIED;
         }
         if (r->rax == SYS_FILE_WRITE || r->rax == SYS_FILE_WRITE_AT || r->rax == SYS_FILE_TRUNCATE) {
             p->wrote++;
@@ -2258,7 +2262,7 @@ static uint64_t sys_net_connect(struct process *p, struct registers *r) {
     note(p, what);
     security_log(p->name, what, true);
     window_roll(p);
-    if (++p->w_conns == W_CONNS && !watchdog(p, "is making a great many connections quickly")) return (uint64_t)-36;
+    if (++p->w_conns == W_CONNS && !watchdog(p, "is opening many connections in a short time")) return (uint64_t)-36;
     uint32_t ip;
     const char *why = "";
     if (!net_resolve(host, &ip, &why)) return (uint64_t)-34;

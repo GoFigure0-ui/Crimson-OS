@@ -833,12 +833,11 @@ static JSValue g_randomBytes(JSContext *ctx, JSValueConst this_val, int argc, JS
     if (n < 0 || n > 65536) return JS_ThrowRangeError(ctx, "at most 65536 random bytes at once");
     unsigned char *b = malloc((size_t)n + 1);
     if (!b) return JS_ThrowOutOfMemory(ctx);
-    static int warned;
     for (int at = 0; at < n; at += 4096) {             /* (4096 at a time) */
         int k = n - at < 4096 ? n - at : 4096;
-        if (random_bytes(b + at, k) < 0) {             /* no generator in this CPU: a weak stand-in, and a warning */
-            for (int i = 0; i < k; i++) b[at + i] = (unsigned char)(random_number() ^ (unsigned)uptime_ms());
-            if (!warned && js_hooks.console) { warned = 1; js_hooks.console(1, "This computer's CPU has no random number generator: crypto.getRandomValues isn't secure here."); }
+        if (random_bytes(b + at, k) < 0) {             /* (Ed11 V3: a page may make keys with these, so no weak stand-in) */
+            free(b);
+            return JS_ThrowInternalError(ctx, "there are no secure random numbers yet: move the mouse for about ten seconds, then load the page again");
         }
     }
     JSValue a = JS_NewArray(ctx);

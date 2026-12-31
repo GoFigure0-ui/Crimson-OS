@@ -20,8 +20,7 @@ static const uint32_t K[64] = {
 
 static uint32_t ror(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
-static void block(uint32_t h[8], const uint8_t *b) {
-    uint32_t w[64];
+static void block(uint32_t h[8], const uint8_t *b, uint32_t w[64]) {
     for (int i = 0; i < 16; i++) w[i] = (uint32_t)b[4 * i] << 24 | (uint32_t)b[4 * i + 1] << 16 | (uint32_t)b[4 * i + 2] << 8 | b[4 * i + 3];
     for (int i = 16; i < 64; i++) {
         uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
@@ -41,7 +40,8 @@ void sha256(const void *data, size_t len, uint8_t out[32]) {
     uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
     const uint8_t *p = data;
     size_t left = len;
-    while (left >= 64) { block(h, p); p += 64; left -= 64; }
+    uint32_t w[64];
+    while (left >= 64) { block(h, p, w); p += 64; left -= 64; }
     uint8_t last[128];
     memset(last, 0, sizeof last);
     memcpy(last, p, left);
@@ -49,9 +49,11 @@ void sha256(const void *data, size_t len, uint8_t out[32]) {
     size_t n = left + 1 + 8 <= 64 ? 64 : 128;
     uint64_t bits = (uint64_t)len * 8;
     for (int i = 0; i < 8; i++) last[n - 1 - i] = (uint8_t)(bits >> (8 * i));
-    block(h, last);
-    if (n == 128) block(h, last + 64);
+    block(h, last, w);
+    if (n == 128) block(h, last + 64, w);
     for (int i = 0; i < 8; i++) { out[4 * i] = (uint8_t)(h[i] >> 24); out[4 * i + 1] = (uint8_t)(h[i] >> 16); out[4 * i + 2] = (uint8_t)(h[i] >> 8); out[4 * i + 3] = (uint8_t)h[i]; }
+    memset(w, 0, sizeof w); memset(last, 0, sizeof last); memset(h, 0, sizeof h);   /* (Ed11 V3: secret keys go through here) */
+    __asm__ volatile ("" :: "r"(w), "r"(last), "r"(h) : "memory");
 }
 
 enum sign_result signing_check(const char *name, const void *data, size_t len) {

@@ -399,7 +399,7 @@ static WINAPI size_t wcrtomb_(char *s, WORD wc, void *state) {
 }
 static WINAPI int rand_s_(unsigned *v) {
     if (!v) return 22;                               /* EINVAL */
-    if (random_bytes(v, sizeof *v) < 0) *v = random_number() ^ (unsigned)uptime_ms() * 2654435761u;
+    if (random_bytes(v, sizeof *v) < 0) { *v = 0; return 22; }   /* (Ed11 V3: programs make keys with this, so nothing weaker is passed off) */
     return 0;
 }
 /* (Ed9 V10) strtod and atof: decimal numbers (with an exponent), "inf"

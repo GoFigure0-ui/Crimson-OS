@@ -1986,9 +1986,24 @@ static int poll_events(void) {
     return 0;
 }
 
-/* While a picture loads: anything you do stops it (and is then done). */
+/* While a picture loads: anything you do stops it (and is then done). (Ed11 V3) But not just moving the
+   mouse or scrolling, for the first 2 s: a stopped picture's connection can't be used again, so moving the
+   mouse over a page with slow pictures opened ten a second, and the watchdog took it for an attack.
+   Scrolling goes on meanwhile (breathe). */
+static long picture_since;
+static int is_moving(struct msg *m) {
+    if (m->type != M_EVENT || m->len < (long)sizeof(struct event)) return 0;
+    int t = ((struct event *)MSG_DATA(m))->type;
+    return t == EVENT_MOUSE_MOVE || t == EVENT_WHEEL;
+}
 static int idle_poll(void) {
-    if (as_tab) return input_waiting();
+    if (as_tab) {
+        if (uptime_ms() - picture_since > 2000) return input_waiting();
+        breathe();
+        tab_pump();
+        for (struct queued *e = q_first; e; e = e->next) if (is_input(e->m) && !is_moving(e->m)) return 1;
+        return 0;
+    }
     if (stashed) return 1;
     if (wait_event(&stash, 0)) { stashed = 1; return 1; }
     return 0;
@@ -2237,7 +2252,7 @@ static void open_page(const char *where, const char *post, int remember) {
         }
         if (r && pg.stopped) {
             web_poll = 0; set_loading(0);
-            if (!T->awake) show_problem("Stopped", "The page was stopped before it came. Press R (or Ctrl+R) to try again.");
+            if (!T->awake) show_problem("Stopped", "The page was stopped before it came. Click R above (or press Ctrl+R) to try again.");
             snprintf(T->status, sizeof T->status, "Stopped.");
             text_box_set(&address, T->url);
             draw_all();
@@ -2246,8 +2261,8 @@ static void open_page(const char *where, const char *post, int remember) {
         if (r) {
             web_poll = 0; set_loading(0);
             snprintf(T->url, sizeof T->url, "%s", pg.url[0] ? pg.url : want);
-            show_problem(pg.refused ? "Not a safe site" : "Can't open this page", pg.error);
-            snprintf(T->status, sizeof T->status, "%s", pg.refused ? "REFUSED: the site couldn't prove who it is." : "The page couldn't be loaded.");
+            show_problem(pg.refused == 2 ? "Is the clock right?" : pg.refused ? "Not a safe site" : "Can't open this page", pg.error);
+            snprintf(T->status, sizeof T->status, "%s", pg.refused == 2 ? "REFUSED: the site's certificate doesn't fit this computer's date." : pg.refused ? "REFUSED: the site couldn't prove who it is." : "The page couldn't be loaded.");
             T->bad = 1;
         } else {
             snprintf(T->url, sizeof T->url, "%s", pg.url);
@@ -2645,7 +2660,7 @@ static int load_one_picture(void) {
         if (!web_resolve(T->base[0] ? T->base : T->url, src, url, sizeof url) || !is_web(url)) return 1;
         web_poll = idle_poll;
         cookies_enabled = set.cookies;
-        long t0 = uptime_ms();
+        long t0 = picture_since = uptime_ms();
         web_referrer = T->refer;
         int r = web_resource(url, T->url, &res, "image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.5", 6L << 20);
         web_poll = 0;
@@ -4110,11 +4125,15 @@ static void placeholder(void) {
     if (T->crashed && T->stopped_by_you) {
         text_at(16, y + 16, "This tab was stopped.", 0xC0392B, 80);
         text_at(16, y + 40, "Its page had stopped answering, and you chose to stop it. Your other tabs, and the Browser, are fine.", 0x555555, 120);
-        text_at(16, y + 60, "Press R (or Ctrl+R) to load it again.", 0x555555, 80);
+        text_at(16, y + 60, "Click R above (or press Ctrl+R) to load it again.", 0x555555, 80);
+    } else if (T->crashed == 2) {                  /* (Ed11 V3) */
+        text_at(16, y + 16, "This tab was stopped.", 0xC0392B, 80);
+        text_at(16, y + 40, "Your other tabs, and the Browser, are fine.", 0x555555, 120);
+        text_at(16, y + 60, "Click R above (or press Ctrl+R) to load it again.", 0x555555, 80);
     } else if (T->crashed) {
         text_at(16, y + 16, "This tab stopped working.", 0xC0392B, 80);
         text_at(16, y + 40, "Its page made the Browser's page engine fail. Your other tabs, and the Browser, are fine.", 0x555555, 120);
-        text_at(16, y + 60, "Press R (or Ctrl+R) to load it again.", 0x555555, 80);
+        text_at(16, y + 60, "Click R above (or press Ctrl+R) to load it again.", 0x555555, 80);
     } else text_at(16, y + 16, "Loading...", 0x888888, 20);
     int sy = pic.height - STATUS_H;
     block(0, sy, pic.width, STATUS_H, 0x111111);
@@ -4306,7 +4325,7 @@ static void tab_ended(int chan, int how) {
     t->loading = 0;
     if (t->sleeping) { t->sleeping = 0; t->awake = 0; draw_all(); return; }
     t->awake = 0;
-    t->crashed = 1;
+    t->crashed = how == TAB_CRASHED ? 1 : 2;                      /* (2: stopped, by you in the watchdog's question or the Monitor) */
     t->ping_at = 0;
     snprintf(t->status, sizeof t->status, how == TAB_CRASHED ? "This tab's page made the Browser's page engine fail (see `crashes`)." :
              t->stopped_by_you ? "Stopped: it wasn't answering." : "This tab's process was stopped.");

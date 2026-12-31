@@ -22,7 +22,7 @@ struct web_page {
     char *body; long body_len;
     char  secure[400];      /* "TLSv1.3, ..., certificate for ..." or "" if not encrypted */
     char  error[700];       /* why it failed, if it did */
-    int   refused;          /* 1 = the site couldn't prove who it is */
+    int   refused;          /* 1 = the site couldn't prove who it is; 2 = only the dates don't fit (this computer's clock?) */
     int   stopped;          /* 1 = web_poll() said stop */
     long  ms;               /* how long it took */
     long  connect_ms, wait_ms;   /* (Ed10 V7) of ms: connecting (and the TLS handshake), then waiting for the first byte */
